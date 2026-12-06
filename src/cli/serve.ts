@@ -11,6 +11,7 @@ import { openDb } from "../db/db";
 import { Repo } from "../db/repo";
 import { seedDefaults } from "../db/seed";
 import { seedDemoOrganization } from "../db/demoOrg";
+import { seedDemoClearingOrganization } from "../db/demoClearing";
 import { buildAdapters, MockSender, type EmailSender, type PipelineContext, type SendExtras } from "../pipeline/adapters";
 import { GmailClient } from "../ingestion/gmailClient";
 import { GmailSender } from "../ingestion/sender";
@@ -58,6 +59,11 @@ async function main(): Promise<void> {
   if (process.env.SEED_DEMO_ORG === "1") {
     const demo = seedDemoOrganization(repo);
     log(`serve: demo organization #${demo.organizationId} ${demo.created ? "seeded" : "present"}`);
+  }
+  // DEMO CLEARING: opt-in Kilindini Clearing demo, seeded alongside the others.
+  if (process.env.SEED_DEMO_CLEARING === "1") {
+    const clearing = await seedDemoClearingOrganization(repo);
+    log(`serve: demo clearing organization #${clearing.organizationId} ${clearing.created ? "seeded" : "present"}`);
   }
 
   // Keep track of where the active client came from. An environment-only

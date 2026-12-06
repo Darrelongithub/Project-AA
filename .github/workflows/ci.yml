@@ -60,6 +60,13 @@ jobs:
       - name: Tests
         run: npm test
 
+      # Synthetic classifier regression gate: 100 generated messages, 30 held
+      # out, accuracy >= 90% and auto-send precision >= 95%. It writes no
+      # database rows and does not touch the product allow-list or the 0.70
+      # confidence floor.
+      - name: Evaluate (synthetic)
+        run: npm run eval:synthetic
+
       - name: Simulate
         run: npm run simulate
 
