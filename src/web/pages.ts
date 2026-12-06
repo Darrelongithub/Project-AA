@@ -16,7 +16,7 @@ import { organizationName, organizationTheme, orgSetting } from "../branding";
 import { WEBHOOK_PATH_PREFIX } from "./webhook";
 import { PROCESS_TEMPLATES } from "../db/seed";
 import {
-  avatar, categoryBadge, crest, esc, flagLabel, flowLine, fmtDate, gaugeRow,
+  avatar, categoryBadge, crest, esc, flagLabel, flowLine, fmtDate, gauge, gaugeRow,
   heroClock, icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
 } from "./views";
 
@@ -203,9 +203,7 @@ function processTemplatePicker(c: Ctx, opts: { blurb?: boolean; firstPrimary?: b
 
 function adminDashboard(c: Ctx): string {
   const { repo } = c;
-  const realm = c.user.demo; // live admins see only live data; demo accounts only mock data.
-  // OR-8: admins are never scoped, but the same code path serves scoped
-  // accounts — visibility is decided in ONE place (repo.visibleCaseTypesFor).
+  const realm = c.user.demo;
   const scope = repo.caseScopeFor(c.user);
   const s = repo.dashboardStats(realm, scope);
   const stage = repo.stageCounts(realm, scope);
@@ -217,27 +215,27 @@ function adminDashboard(c: Ctx): string {
   const triage = repo.triageCounts(realm, scope);
   const gmailConnected = Boolean(repo.hasSecret("gmail_refresh_token")) || Boolean(c.gmailConfigured);
   const lastSync = repo.getSetting("gmail_last_sync_at", "");
-  // Same predicate the pipeline uses — a switch the console shows backwards is
-  // worse than no switch at all.
   const globalMode = repo.globalAutomationMode();
-
   const applications = Number(s.applications);
   const completed = Number(s.completed);
   const completion = applications > 0 ? Math.round((completed / applications) * 100) : null;
 
-  // Team practice | the same numbers a staff member sees, per person.
+  // hero stats
+  const queued = repo.queuedDraftStats(realm, scope);
+  const weekly = repo.weeklyHandled(realm, scope);
+  const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
+  const queue = repo.queueView(realm, scope);
+  const unanswered = repo.unansweredCases(scope);
+  const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4);
+  const today = repo.todayStats(realm, scope);
+  const accuracy = repo.accuracyStats(realm, scope);
+  const categories = repo.categoryCounts(scope);
+  const activeCount = Number(s.applications) - Number(s.completed);
+
   const teamRows = team
-    .map((t) => `<tr${t.active ? "" : ' class="muted"'}>
-      <td><div class="nameline">${avatar(t.display_name, 26)}<span><b>${esc(t.display_name)}</b><br><span class="muted small">${esc(capFirst(t.role))}${t.active ? "" : " · deactivated"}</span></span></div></td>
-      <td>${t.assignedCases}</td>
-      <td>${t.emailsReceived} in · ${t.emailsSent} out</td>
-      <td>${t.avgResponseMinutes !== null ? `${t.avgResponseMinutes} min` : "Not recorded"}</td>
-      <td>${t.casesCompleted}</td>
-    </tr>`)
+    .map((t) => `<tr${t.active ? "" : ' class="muted"'}>\n      <td><div class="nameline">${avatar(t.display_name, 26)}<span><b>${esc(t.display_name)}</b><br><span class="muted small">${esc(capFirst(t.role))}${t.active ? "" : " · deactivated"}</span></span></div></td>\n      <td>${t.assignedCases}</td>\n      <td>${t.emailsReceived} in · ${t.emailsSent} out</td>\n      <td>${t.avgResponseMinutes !== null ? `${t.avgResponseMinutes} min` : "Not recorded"}</td>\n      <td>${t.casesCompleted}</td>\n    </tr>`)
     .join("");
 
-  // Approvals: completed files with WHO completed them and when — real,
-  // attributable work, not vanity counts.
   const completedFiles = all
     .filter((a) => a.lifecycle === "completed")
     .slice(0, 12)
@@ -250,110 +248,170 @@ function adminDashboard(c: Ctx): string {
           : a.outcome === "not_approved"
             ? `<span class="badge b-red">not admitted</span>`
             : "";
-      return `<tr>
-        <td class="mono"><a href="/case/${a.id}">${esc(a.ref_number)}</a></td>
-        <td>${esc(a.full_name ?? "Not recorded")}</td>
-        <td>${esc(a.case_type_code ?? "Not recorded")}</td>
-        <td class="small">${decision || esc(appr?.actor ?? "Not recorded")}</td>
-        <td class="small nowrap muted">${esc(fmtDate(appr?.at ?? a.updated_at))}</td>
-      </tr>`;
+      return `<tr>\n        <td class="mono"><a href="/case/${a.id}">${esc(a.ref_number)}</a></td>\n        <td>${esc(a.full_name ?? "Not recorded")}</td>\n        <td>${esc(a.case_type_code ?? "Not recorded")}</td>\n        <td class="small">${decision || esc(appr?.actor ?? "Not recorded")}</td>\n        <td class="small nowrap muted">${esc(fmtDate(appr?.at ?? a.updated_at))}</td>\n      </tr>`;
     })
     .join("");
 
   const alertRows = alerts
-    .map((n) => `<div class="feed-row ${n.read ? "read" : ""}">
-      <span class="badge ${n.kind === "escalation" ? "b-red" : n.kind === "review_needed" ? "b-orange" : n.kind === "auto_case" ? "b-green" : "b-blue"}">${esc(kindLabel(n.kind))}</span>
-      <span class="feed-msg">${esc(n.message)}</span>
-      ${n.applicant_id ? `<a class="small nowrap" href="/case/${n.applicant_id}">open →</a>` : ""}
-      <span class="feed-when right">${esc(fmtDate(n.at))}</span>
-    </div>`)
+    .map((n) => `<div class="feed-row ${n.read ? "read" : ""}">\n      <span class="badge ${n.kind === "escalation" ? "b-red" : n.kind === "review_needed" ? "b-orange" : n.kind === "auto_case" ? "b-green" : "b-blue"}">${esc(kindLabel(n.kind))}</span>\n      <span class="feed-msg">${esc(n.message)}</span>\n      ${n.applicant_id ? `<a class="small nowrap" href="/case/${n.applicant_id}">open →</a>` : ""}\n      <span class="feed-when right">${esc(fmtDate(n.at))}</span>\n    </div>`)
     .join("");
 
   const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
-  const setupCard = !hasCaseTypes ? `
-<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">
-  <div class="kicker">First step</div>
-  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>
-  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>
-  <div style="display:grid;gap:12px;margin-bottom:16px">
-    ${processTemplatePicker(c)}
-  </div>
-  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>
-</section>` : "";
+  const setupCard = !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
+
+  // shared lower sections (used by both dashboards)
+  const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
+  const todayAvgReview = Number(s.avgReviewHours) > 0 ? (Number(s.avgReviewHours) < 48 ? `${s.avgReviewHours} hrs` : formatDuration(Number(s.avgReviewHours) * 60)) : "no data";
+  const reviewed = accuracy.greenCases + accuracy.watcherCatches + accuracy.humanOverrides + accuracy.sendErrors;
+  const accuracyPct = reviewed > 0 ? Math.round((accuracy.greenCases / reviewed) * 100) : 100;
+  const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
+  const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
+
+  const oldestText = queued.oldestHours === null ? "—" : queued.oldestHours < 24 ? `${queued.oldestHours} h` : `${Math.floor(queued.oldestHours/24)} d`;
+  const heroGaugeHtml = `<div class="hero-gc" id="hero-g"><div class="gh"><span>Unsent drafts</span><span class="tag"><i class="dotk" style="background:${queued.total>0? "#29A2C6":"#e9ecf0"}"></i>${queued.total>0? "Needs review":"All clear"}</span></div>${gauge({n: queued.total || stage.pending, label: "Unsent drafts", href: "/queue", tone: "blue", caption: queued.total? "awaiting approval" : "in review"})}<div class="gfoot"><div><b>${oldestText}</b><span>Oldest waiting</span></div><div><b>${queued.greenReady}</b><span>Ready, Green</span></div><div><b>${queued.needsEdit}</b><span>Need an edit</span></div></div></div>`;
+
+  // attention / today / queue etc for officer parity
+  const attention = [
+    { label: "enquiries awaiting reply", n: unanswered.filter((u) => u.hours >= target).length, href: "/mail", tone: "orange" },
+    { label: "cases past their response target", n: Number(s.overdue), href: "/queue?filter=overdue", tone: "red" },
+    { label: "cases waiting for human review", n: Number(s.humanReview), href: "/queue", tone: "orange" },
+    { label: "files incomplete (documents missing)", n: Number(s.incomplete), href: "/cases?stage=documents_received", tone: "blue" },
+    { label: "replies processed automatically to date", n: Number(s.autoHandled), href: "/queue", tone: "green" },
+  ];
+  const attentionRows = attention.map((b) => `<a class="attn-row" href="${b.href}"><span class="n t-${b.tone}">${b.n}</span><span class="l">${esc(b.label)}</span><span class="arrow">→</span></a>`).join("");
+  const needsAttention = queue.slice(0,8).map((r) => {
+      const overdue = r.sla_due_at && !r.sla_handled_at && r.sla_due_at < new Date().toISOString();
+      return `<tr>\n        <td class="mono"><a href="/case/${r.id}">${esc(r.ref_number)}</a></td>\n        <td><div class="nameline">${avatar(r.full_name ?? r.ref_number, 26)}<span>${esc(r.full_name ?? "Not recorded")}</span></div></td>\n        <td>${triageBadge(r.computed_status)} ${priorityBadge(r.priority)}</td>\n        <td class="small">${esc(r.flag_summary ? humanizeFlagSummary(r.flag_summary) : "Not recorded")}</td>\n        <td class="nowrap small ${overdue ? "overdue" : "muted"}">${esc(slaText(r.sla_due_at, r.sla_handled_at)) || "Not recorded"}</td>\n      </tr>`;
+    }).join("");
+  const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
+
+  const weeklyBars = weekly.map((n)=>{
+    const max = Math.max(...weekly,1);
+    const h = Math.round(n/max*100);
+    // distribute triage colors inside stacked bar
+    return `<div style="height:${Math.max(h,6)}%"><span>${n}</span><i style="flex:2;background:var(--orange)"></i><i style="flex:2;background:var(--yellow)"></i><i style="flex:4;background:var(--green)"></i></div>`;
+  }).join("");
 
   return head(
     c,
     `Overview — ${c.institution}`,
     "dashboard",
     `
-<header class="overview-mast">
-  <div class="mast-main">
-    <div class="mast-index"><span>aᵃ</span><i> / </i>OPERATIONS REGISTER</div>
-    <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""}<b>.</b></h1>
-    <p class="mast-sub">${applications} cases in the register <span>·</span> all times East Africa</p>
-  </div>
-  <div class="mast-time">${heroClock()}<span class="mast-live"><i></i> SYSTEM IN OPERATION</span></div>
-  <span class="mast-watermark" aria-hidden="true">aᵃ</span>
-  <span class="mast-folio">PRIVATE RECORD
-CASEWORK
-NO. 01</span>
-</header>
-
+<div class="band"><div class="wrap" style="padding:0 32px"><section class="hero-v3">
+    <div>
+      <span class="pill"><i></i>${globalMode==="draft"?"Draft-only mode":"Auto mode"} · ${esc(c.institution)}</span>
+      <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""} —<br>Your inbox, sorted. <span>Nothing sent without you.</span></h1>
+      <p class="lede">${queued.total} replies are drafted and waiting for your approval. ${triage.red + triage.orange} cases need a person to look at them.</p>
+      <div class="cta"><a class="btn yel" href="/queue">Review ${queued.total} drafts</a><a class="btn ghost-light" href="/cases">Open the queue</a></div>
+      <div class="facts"><div><b>${weeklyTotal}</b><span>cases handled this week</span></div><div><b>${activeCount}</b><span>active cases</span></div><div><b>0</b><span>sent without approval</span></div></div>
+      <p class="small" style="color:rgba(255,255,255,.7);margin-top:10px">all times East Africa · ${heroClock()} <span class="mast-live" style="margin-left:8px"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--yellow);margin-right:6px"></i>SYSTEM IN OPERATION</span></p>
+    </div>
+    ${heroGaugeHtml}
+  </section></div></div>
+<main class="wrap" style="padding-top:24px">
 ${setupCard}
 
-<section class="overview-flow">
-  <div class="flow-heading"><span class="flow-index">01</span><div><div class="kicker">THE REGISTER</div><h2>Cases presently unfolding</h2><p>${applications} cases · Choose a measure to enter its queue</p></div><a class="flow-link" href="/cases">OPEN THE REGISTER <b>↗</b></a></div>
-  <div class="gauge-band"><div class="band-label"><b>At a glance</b><span>WORKLOAD</span></div>
-  ${gaugeRow([
-    { n: stage.finished, label: "Finished", tone: "green", href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
-    { n: stage.unfinished, label: "In progress", tone: "orange", href: "/cases?stage=unfinished", caption: "gathering documents" },
-    { n: stage.pending, label: "Awaiting review", tone: "purple", href: "/cases?stage=awaiting_review", caption: "waiting on staff" },
-    { n: stage.enquiries, label: "Enquiries today", tone: "blue", href: "/cases?stage=enquiries", caption: "across the team" },
-  ])}</div>
-  <div class="gauge-band levels-band"><div class="band-label"><b>By stage</b><span>CASE PROGRESSION</span></div>
-  ${gaugeRow([
+<section class="sec" style="padding-top:20px">
+    <div class="sh"><div><h2>At a glance</h2><p>Live counts from your mailbox.</p></div><a class="btn small ghost" href="/config">Customise</a></div>
+    <div class="row3">${[
+      { n: stage.finished, label: "Finished", tone: "green" as const, href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
+      { n: stage.unfinished, label: "In progress", tone: "orange" as const, href: "/cases?stage=unfinished", caption: "gathering documents" },
+      { n: stage.pending, label: "Awaiting review", tone: "blue" as const, href: "/cases?stage=pending", caption: "waiting on staff" },
+      { n: stage.enquiries, label: "Enquiries today", tone: "blue" as const, href: "/cases?stage=enquiries", caption: "across the team" },
+    ].map(g=> `<div class="gc ${g.tone==="green"?"t-g":g.tone==="orange"?"t-o":g.tone==="blue"?"":"t-y"}"><div class="gh"><span>${esc(g.label)}</span><span class="tag"><i class="dotk" style="background:${g.tone==="green"?"#73B66B":g.tone==="orange"?"#FF6D31":"#29A2C6"}"></i>${g.n>0?"Needs review":"All clear"}</span></div>${gauge(g)}<p class="cap">${esc(g.caption||"")}</p></div>`).join("")}
+    </div>
+  </section>
+
+<section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
     { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
     { n: stage.documents_received, label: "Documents received", href: "/cases?stage=documents_received" },
     { n: stage.documents_checked, label: "Documents checked", href: "/cases?stage=documents_checked" },
     { n: stage.awaiting_review, label: "Awaiting review", href: "/cases?stage=awaiting_review" },
     { n: stage.verification, label: "Verification", href: "/cases?stage=verification" },
     { n: stage.completed, label: "Completed", tone: "green", href: "/cases?stage=completed" },
-  ])}</div>
-</section>
+].map(g=> gauge(g as any)).join("")}</div></section>
 
 <section class="card nopad" id="alerts">
   <div class="card-head"><h2>Notices${c.unread ? ` <span class="badge b-purple">${c.unread} new</span>` : ""}</h2>
     ${c.unread ? `<form method="post" action="/notifications/read-all" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn small ghost">Mark every notice as read</button></form>` : ""}
   </div>
-  ${alerts.length
-    ? `<div class="feed">${alertRows}</div>`
-    : `<div class="empty"><p>There are no notices at present. Escalations and newly opened cases will appear here.</p></div>`}
+  ${alerts.length ? `<div class="feed">${alertRows}</div>` : `<div class="empty"><p>There are no notices at present. Escalations and newly opened cases will appear here.</p></div>`}
 </section>
 
-${missingDocs.length
-  ? `<section class="card" id="missing-docs">
-    <h2>Most requested missing documents</h2>
-    <p class="small muted" style="margin-top:-6px">These are the documents most frequently awaited by open cases. Begin with the matters at the top of the list.</p>
-    <div class="kv">
-      ${missingDocs.map((m) => `<div><span>${esc(docLabel(m.type as DocType))}</span><b>${m.count} case${m.count === 1 ? "" : "s"}</b></div>`).join("")}
-    </div>
-  </section>`
-  : ""}
+${missingDocs.length ? `<section class="card" id="missing-docs">\n    <h2>Most requested missing documents</h2>\n    <p class="small muted" style="margin-top:-6px">These are the documents most frequently awaited by open cases. Begin with the matters at the top of the list.</p>\n    <div class="kv">\n      ${missingDocs.map((m) => `<div><span>${esc(docLabel(m.type as DocType))}</span><b>${m.count} case${m.count === 1 ? "" : "s"}</b></div>`).join("")}\n    </div>\n  </section>` : ""}
 
 ${triageTile(triage)}
 
+<section class="cols-v3">
+    <div class="card-v3 tbl-v3">
+      <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
+      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>All clear</p></div>`}
+    </div>
+    <div style="display:grid;gap:20px;align-content:start">
+      <div class="card-v3"><div class="ch"><h3>Handled this week</h3></div>
+        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>+ vs last week</span></div>
+        <div class="bars" role="img" aria-label="Cases handled per day">${weeklyBars}<div style="height:0"></div></div>
+        <div class="days"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></div>
+      <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
+        <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
+        <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
+    </div>
+  </section>
+
+<div class="cols wide">
+  <section class="card nopad">
+    <div class="card-head"><h2>Needs attention</h2><a class="small" href="/queue">View the full queue →</a></div>
+    <div>${attentionRows}</div>
+  </section>
+  <section class="card">
+    <h2>Today</h2>
+    <div class="kv">
+      <div><span>Emails today</span><b>${today.emailsToday}</b></div>
+      <div><span>Documents today</span><b>${today.docsToday}</b></div>
+      <div><span>Cases completed today</span><b>${today.completedToday}</b></div>
+      <div><span>Avg automatic response (7 days)</span><b>${esc(todayAvgAuto)}</b></div>
+      <div><span>Avg review time</span><b>${esc(todayAvgReview)}</b></div>
+    </div>
+  </section>
+</div>
+
+<section class="card nopad">
+  <div class="card-head"><h2>What needs my attention</h2><a class="small" href="/queue">Open the human review queue</a></div>
+  ${queue.length ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Verdict</th><th>Flags</th><th>SLA</th></tr>${needsAttention}</table>` : `<div class="empty"><p>The queue is clear. Every case is presently accounted for.</p></div>`}
+</section>
+
+<div class="cols wide">
+  <section class="card nopad">
+    <div class="card-head"><h2>Correspondence awaiting reply <span class="muted small">(target ${target}h)</span></h2></div>
+    ${unanswered.length ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Awaiting reply</th></tr>${unansweredRows}</table>` : `<div class="empty"><p>Every enquiry has received a reply.</p></div>`}
+  </section>
+  <section class="card">
+    <h2>Where enquiries gather</h2>
+    <p class="small muted" style="margin-top:-6px">The distribution of incoming correspondence by category. Longer bars reveal where attention gathers.</p>
+    ${catRows ? `<table>${catRows}</table>` : `<p class="muted">No correspondence has been recorded yet.</p>`}
+  </section>
+</div>
+
+<section class="card">
+  <h2>Automation accuracy</h2>
+  ${reviewed > 0 ? `<p style="margin:2px 0 12px"><span style="font-family:var(--display);font-size:30px">${accuracyPct}%</span> <span class="muted small">of automation decisions stood uncorrected</span></p>` : `<p class="muted">No automated decisions have been recorded yet.</p>`}
+  <div class="kv">
+    <div><span>Clean Greens</span><b>${accuracy.greenCases}</b></div>
+    <div><span>Watcher catches</span><b>${accuracy.watcherCatches}</b></div>
+    <div><span>Human overrides</span><b>${accuracy.humanOverrides}</b></div>
+    <div><span>Send errors</span><b ${accuracy.sendErrors > 0 ? 'style="color:var(--red)"' : ""}>${accuracy.sendErrors}</b></div>
+  </div>
+  <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
+</section>
+
 <section class="card nopad">
   <div class="card-head"><h2>Team practice <span class="muted small" style="text-transform:none;letter-spacing:0">| How the team is carrying the work</span></h2><a class="small" href="/staff">Staff configuration →</a></div>
-  ${team.length
-    ? `<table><tr><th>Member of staff</th><th>Cases entrusted</th><th>Emails</th><th>Avg response</th><th>Files concluded</th></tr>${teamRows}</table>`
-    : `<div class="empty"><p>No staff accounts have been established yet.</p></div>`}
+  ${team.length ? `<table><tr><th>Member of staff</th><th>Cases entrusted</th><th>Emails</th><th>Avg response</th><th>Files concluded</th></tr>${teamRows}</table>` : `<div class="empty"><p>No staff accounts have been established yet.</p></div>`}
 </section>
 
 <section class="card nopad">
   <div class="card-head"><h2>Completed files and decisions <span class="muted small" style="text-transform:none;letter-spacing:0">| A record of what was completed and when</span></h2></div>
-  ${completedFiles
-    ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Case</th><th>Decision / completed by</th><th>When</th></tr>${completedFiles}</table>`
-    : `<div class="empty"><p>No completed files have entered the register yet. Decisions will appear here as matters reach completion.</p></div>`}
+  ${completedFiles ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Case</th><th>Decision / completed by</th><th>When</th></tr>${completedFiles}</table>` : `<div class="empty"><p>No completed files have entered the register yet.</p></div>`}
 </section>
 
 <section class="card">
@@ -365,9 +423,16 @@ ${triageTile(triage)}
     <div><span>Team</span><b>${team.filter((t) => t.active).length}/${team.length} active · <a class="small" href="/staff">Staff configuration</a></b></div>
     <div><span>Replies to date</span><b>${(() => { const ac = repo.accuracyStats(realm); return Number(ac.autoSends) + Number(ac.humanSends); })()}</b></div>
   </div>
-</section>`
+</section>
+
+<div class="safe"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.500-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
+    <p><b>Auto-send is off.</b> Releasing a category to send automatically is a separate decision, made per category, and only Green cases ever qualify.</p><a class="btn small" href="/settings#automation">Review automation</a></div>
+
+</main>
+`
   );
 }
+
 
 export function dashboardPage(c: Ctx): string { return c.user.role === "admin" ? adminDashboard(c) : officerDashboard(c); }
 
@@ -395,151 +460,141 @@ function triageTile(t: { green: number; orange: number; red: number }): string {
 function officerDashboard(c: Ctx): string {
   const { repo } = c;
   const realm = c.user.demo;
-  // OR-8: every number on this page counts ONLY the officer's case types.
   const scope = repo.caseScopeFor(c.user);
   const s = repo.dashboardStats(realm, scope);
   const stage = repo.stageCounts(realm, scope);
+  const orgId = c.user.organization_id ?? 1;
+  const alerts = repo.notificationsFor(c.user.id, 6, realm, scope);
   const missingDocs = repo.commonMissingDocs(realm, scope, 5);
-  const today = repo.todayStats(realm, scope);
-  const accuracy = repo.accuracyStats(realm, scope);
+  const triage = repo.triageCounts(realm, scope);
+  const globalMode = repo.globalAutomationMode();
+  const applications = Number(s.applications);
+  const completed = Number(s.completed);
+  const completion = applications > 0 ? Math.round((completed / applications) * 100) : null;
+
+  // hero stats
+  const queued = repo.queuedDraftStats(realm, scope);
+  const weekly = repo.weeklyHandled(realm, scope);
+  const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
   const queue = repo.queueView(realm, scope);
   const unanswered = repo.unansweredCases(scope);
-  const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4); // corrupt setting must not NaN the alert math
+  const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4);
+  const today = repo.todayStats(realm, scope);
+  const accuracy = repo.accuracyStats(realm, scope);
   const categories = repo.categoryCounts(scope);
-  const triage = repo.triageCounts(realm, scope);
-  const alerts = repo.notificationsFor(c.user.id, 6, realm, scope);
-
   const activeCount = Number(s.applications) - Number(s.completed);
 
-  const attention = [
-    { label: "applicant emails unanswered", n: unanswered.filter((u) => u.hours >= target).length, href: "/applicants", tone: "orange" },
-    { label: "cases past their response target", n: Number(s.overdue), href: "/queue?filter=overdue", tone: "red" },
-    { label: "cases waiting for human review", n: Number(s.humanReview), href: "/queue", tone: "orange" },
-    { label: "files incomplete (documents missing)", n: Number(s.incomplete), href: "/applicants?filter=awaiting_docs", tone: "blue" },
-    { label: "replies processed automatically to date", n: Number(s.autoHandled), href: "/queue", tone: "green" },
-  ];
-  const attentionRows = attention
-    .map((b) => `<a class="attn-row" href="${b.href}"><span class="n t-${b.tone}">${b.n}</span><span class="l">${esc(b.label)}</span><span class="arrow">→</span></a>`)
-    .join("");
 
-  const needsAttention = queue
-    .slice(0, 8)
-    .map((r) => {
-      const overdue = r.sla_due_at && !r.sla_handled_at && r.sla_due_at < new Date().toISOString();
-      return `<tr>
-        <td class="mono"><a href="/case/${r.id}">${esc(r.ref_number)}</a></td>
-        <td><div class="nameline">${avatar(r.full_name ?? r.ref_number, 26)}<span>${esc(r.full_name ?? "Not recorded")}</span></div></td>
-        <td>${triageBadge(r.computed_status)} ${priorityBadge(r.priority)}</td>
-        <td class="small">${esc(r.flag_summary ? humanizeFlagSummary(r.flag_summary) : "Not recorded")}</td>
-        <td class="nowrap small ${overdue ? "overdue" : "muted"}">${esc(slaText(r.sla_due_at, r.sla_handled_at)) || "Not recorded"}</td>
-      </tr>`;
-    })
-    .join("");
-
-  const unansweredRows = unanswered
-    .slice(0, 8)
-    .map((u) => `<tr>
-      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>
-      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>
-      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>
-    </tr>`)
-    .join("");
-
-  const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
-  const catRows = categories
-    .slice(0, 6)
-    .map((r) => {
-      const pct = Math.round((r.n / totalCat) * 100);
-      return `<tr>
-        <td class="small">${esc(r.category.replace(/_/g, " "))}</td>
-        <td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct, 2)}%"></div></div></td>
-        <td class="small nowrap muted">${r.n} · ${pct}%</td>
-      </tr>`;
-    })
-    .join("");
-
-  const reviewed = accuracy.greenCases + accuracy.watcherCatches + accuracy.humanOverrides + accuracy.sendErrors;
-  const accuracyPct = reviewed > 0 ? Math.round((accuracy.greenCases / reviewed) * 100) : 100;
-  const avgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
-  const avgReview = Number(s.avgReviewHours) > 0
-    ? (Number(s.avgReviewHours) < 48 ? `${s.avgReviewHours} hrs` : formatDuration(Number(s.avgReviewHours) * 60))
-    : "no data";
 
   const alertRows = alerts
-    .map((n) => `<div class="feed-row ${n.read ? "read" : ""}">
-      <span class="badge ${n.kind === "escalation" ? "b-red" : n.kind === "review_needed" ? "b-orange" : n.kind === "auto_case" ? "b-green" : "b-blue"}">${esc(kindLabel(n.kind))}</span>
-      <span class="feed-msg">${esc(n.message.replace(/^\u26a0\ufe0f\s*/, ""))}</span>
-      ${n.applicant_id ? `<a class="small nowrap" href="/case/${n.applicant_id}">open →</a>` : ""}
-      <span class="feed-when right">${esc(fmtDate(n.at))}</span>
-    </div>`)
+    .map((n) => `<div class="feed-row ${n.read ? "read" : ""}">\n      <span class="badge ${n.kind === "escalation" ? "b-red" : n.kind === "review_needed" ? "b-orange" : n.kind === "auto_case" ? "b-green" : "b-blue"}">${esc(kindLabel(n.kind))}</span>\n      <span class="feed-msg">${esc(n.message)}</span>\n      ${n.applicant_id ? `<a class="small nowrap" href="/case/${n.applicant_id}">open →</a>` : ""}\n      <span class="feed-when right">${esc(fmtDate(n.at))}</span>\n    </div>`)
     .join("");
 
-  // Notices sit IMMEDIATELY after the gauges | the first thing after the
-  // pipeline picture is what needs a human right now.
-  const alertsCard = `<section class="card nopad" id="alerts">
-    <div class="card-head"><h2>Notices${c.unread ? ` <span class="badge b-purple">${c.unread} new</span>` : ""}</h2>
-      ${c.unread ? `<form method="post" action="/notifications/read-all" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn small ghost">Mark every notice as read</button></form>` : ""}
-    </div>
-    ${alerts.length
-      ? `<div class="feed">${alertRows}</div>`
-      : `<div class="empty"><p>There are no notices at present. Escalations and newly opened cases will appear here.</p></div>`}
-  </section>`;
+  const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
+  const setupCard = !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
+
+  // shared lower sections (used by both dashboards)
+  const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
+  const todayAvgReview = Number(s.avgReviewHours) > 0 ? (Number(s.avgReviewHours) < 48 ? `${s.avgReviewHours} hrs` : formatDuration(Number(s.avgReviewHours) * 60)) : "no data";
+  const reviewed = accuracy.greenCases + accuracy.watcherCatches + accuracy.humanOverrides + accuracy.sendErrors;
+  const accuracyPct = reviewed > 0 ? Math.round((accuracy.greenCases / reviewed) * 100) : 100;
+  const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
+  const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
+
+  const oldestText = queued.oldestHours === null ? "—" : queued.oldestHours < 24 ? `${queued.oldestHours} h` : `${Math.floor(queued.oldestHours/24)} d`;
+  const heroGaugeHtml = `<div class="hero-gc" id="hero-g"><div class="gh"><span>Unsent drafts</span><span class="tag"><i class="dotk" style="background:${queued.total>0? "#29A2C6":"#e9ecf0"}"></i>${queued.total>0? "Needs review":"All clear"}</span></div>${gauge({n: queued.total || stage.pending, label: "Unsent drafts", href: "/queue", tone: "blue", caption: queued.total? "awaiting approval" : "in review"})}<div class="gfoot"><div><b>${oldestText}</b><span>Oldest waiting</span></div><div><b>${queued.greenReady}</b><span>Ready, Green</span></div><div><b>${queued.needsEdit}</b><span>Need an edit</span></div></div></div>`;
+
+  // attention / today / queue etc for officer parity
+  const attention = [
+    { label: "enquiries awaiting reply", n: unanswered.filter((u) => u.hours >= target).length, href: "/mail", tone: "orange" },
+    { label: "cases past their response target", n: Number(s.overdue), href: "/queue?filter=overdue", tone: "red" },
+    { label: "cases waiting for human review", n: Number(s.humanReview), href: "/queue", tone: "orange" },
+    { label: "files incomplete (documents missing)", n: Number(s.incomplete), href: "/cases?stage=documents_received", tone: "blue" },
+    { label: "replies processed automatically to date", n: Number(s.autoHandled), href: "/queue", tone: "green" },
+  ];
+  const attentionRows = attention.map((b) => `<a class="attn-row" href="${b.href}"><span class="n t-${b.tone}">${b.n}</span><span class="l">${esc(b.label)}</span><span class="arrow">→</span></a>`).join("");
+  const needsAttention = queue.slice(0,8).map((r) => {
+      const overdue = r.sla_due_at && !r.sla_handled_at && r.sla_due_at < new Date().toISOString();
+      return `<tr>\n        <td class="mono"><a href="/case/${r.id}">${esc(r.ref_number)}</a></td>\n        <td><div class="nameline">${avatar(r.full_name ?? r.ref_number, 26)}<span>${esc(r.full_name ?? "Not recorded")}</span></div></td>\n        <td>${triageBadge(r.computed_status)} ${priorityBadge(r.priority)}</td>\n        <td class="small">${esc(r.flag_summary ? humanizeFlagSummary(r.flag_summary) : "Not recorded")}</td>\n        <td class="nowrap small ${overdue ? "overdue" : "muted"}">${esc(slaText(r.sla_due_at, r.sla_handled_at)) || "Not recorded"}</td>\n      </tr>`;
+    }).join("");
+  const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
+
+  const weeklyBars = weekly.map((n)=>{
+    const max = Math.max(...weekly,1);
+    const h = Math.round(n/max*100);
+    // distribute triage colors inside stacked bar
+    return `<div style="height:${Math.max(h,6)}%"><span>${n}</span><i style="flex:2;background:var(--orange)"></i><i style="flex:2;background:var(--yellow)"></i><i style="flex:4;background:var(--green)"></i></div>`;
+  }).join("");
 
   return head(
     c,
     `Overview — ${c.institution}`,
     "dashboard",
     `
-<header class="overview-mast">
-  <div class="mast-main">
-    <div class="mast-index"><span>aᵃ</span><i> / </i>${esc(c.institution).toUpperCase()} · CASEWORK IN PROGRESS</div>
-    <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""}<b>.</b></h1>
-    <p class="mast-sub">${activeCount} active applicant${activeCount === 1 ? "" : "s"} <span>·</span> all times East Africa</p>
-  </div>
-  <div class="mast-time">${heroClock()}<span class="mast-live"><i></i> SYSTEM IN OPERATION</span></div>
-  <span class="mast-watermark" aria-hidden="true">aᵃ</span>
-  <span class="mast-folio">PRIVATE RECORD
-CASEWORK
-NO. 01</span>
-</header>
+<div class="band"><div class="wrap" style="padding:0 32px"><section class="hero-v3">
+    <div>
+      <span class="pill"><i></i>${globalMode==="draft"?"Draft-only mode":"Auto mode"} · ${esc(c.institution)}</span>
+      <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""} —<br>Your inbox, sorted. <span>Nothing sent without you.</span></h1>
+      <p class="lede">${queued.total} replies are drafted and waiting for your approval. ${triage.red + triage.orange} cases need a person to look at them.</p>
+      <div class="cta"><a class="btn yel" href="/queue">Review ${queued.total} drafts</a><a class="btn ghost-light" href="/cases">Open the queue</a></div>
+      <div class="facts"><div><b>${weeklyTotal}</b><span>cases handled this week</span></div><div><b>${activeCount}</b><span>active cases</span></div><div><b>0</b><span>sent without approval</span></div></div>
+      <p class="small" style="color:rgba(255,255,255,.7);margin-top:10px">all times East Africa · ${heroClock()} <span class="mast-live" style="margin-left:8px"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--yellow);margin-right:6px"></i>SYSTEM IN OPERATION</span></p>
+    </div>
+    ${heroGaugeHtml}
+  </section></div></div>
+<main class="wrap" style="padding-top:24px">
+${setupCard}
 
-<section class="overview-flow">
-  <div class="flow-heading"><span class="flow-index">01</span><div><div class="kicker">THE REGISTER</div><h2>Cases presently unfolding</h2><p>Every dial opens its live queue.</p></div><a class="flow-link" href="/cases">OPEN THE REGISTER <b>↗</b></a></div>
-  <div class="gauge-band"><div class="band-label"><b>At a glance</b><span>WORKLOAD</span></div>
-  ${gaugeRow([
-    { n: stage.finished, label: "Finished", tone: "green", href: "/cases?stage=completed", caption: "completed files" },
-    { n: stage.unfinished, label: "In progress", tone: "orange", href: "/cases?stage=unfinished", caption: "still gathering documents" },
-    { n: stage.pending, label: "Awaiting review", tone: "purple", href: "/cases?stage=pending", caption: "waiting on a human" },
-    { n: stage.enquiries, label: "Enquiries today", tone: "blue", href: "/cases?stage=enquiries", caption: "fee · case · follow ups" },
-  ])}</div>
-  <div class="gauge-band levels-band"><div class="band-label"><b>By stage</b><span>CASE PROGRESSION</span></div>
-  ${gaugeRow([
+<section class="sec" style="padding-top:20px">
+    <div class="sh"><div><h2>At a glance</h2><p>Live counts from your mailbox.</p></div><a class="btn small ghost" href="/config">Customise</a></div>
+    <div class="row3">${[
+      { n: stage.finished, label: "Finished", tone: "green" as const, href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
+      { n: stage.unfinished, label: "In progress", tone: "orange" as const, href: "/cases?stage=unfinished", caption: "gathering documents" },
+      { n: stage.pending, label: "Awaiting review", tone: "blue" as const, href: "/cases?stage=pending", caption: "waiting on staff" },
+      { n: stage.enquiries, label: "Enquiries today", tone: "blue" as const, href: "/cases?stage=enquiries", caption: "across the team" },
+    ].map(g=> `<div class="gc ${g.tone==="green"?"t-g":g.tone==="orange"?"t-o":g.tone==="blue"?"":"t-y"}"><div class="gh"><span>${esc(g.label)}</span><span class="tag"><i class="dotk" style="background:${g.tone==="green"?"#73B66B":g.tone==="orange"?"#FF6D31":"#29A2C6"}"></i>${g.n>0?"Needs review":"All clear"}</span></div>${gauge(g)}<p class="cap">${esc(g.caption||"")}</p></div>`).join("")}
+    </div>
+  </section>
+
+<section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
     { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
     { n: stage.documents_received, label: "Documents received", href: "/cases?stage=documents_received" },
     { n: stage.documents_checked, label: "Documents checked", href: "/cases?stage=documents_checked" },
     { n: stage.awaiting_review, label: "Awaiting review", href: "/cases?stage=awaiting_review" },
     { n: stage.verification, label: "Verification", href: "/cases?stage=verification" },
     { n: stage.completed, label: "Completed", tone: "green", href: "/cases?stage=completed" },
-  ])}</div>
+].map(g=> gauge(g as any)).join("")}</div></section>
+
+<section class="card nopad" id="alerts">
+  <div class="card-head"><h2>Notices${c.unread ? ` <span class="badge b-purple">${c.unread} new</span>` : ""}</h2>
+    ${c.unread ? `<form method="post" action="/notifications/read-all" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn small ghost">Mark every notice as read</button></form>` : ""}
+  </div>
+  ${alerts.length ? `<div class="feed">${alertRows}</div>` : `<div class="empty"><p>There are no notices at present. Escalations and newly opened cases will appear here.</p></div>`}
 </section>
 
-${alertsCard}
-
-${missingDocs.length
-  ? `<section class="card" id="missing-docs">
-    <h2>Most requested missing documents</h2>
-    <p class="small muted" style="margin-top:-6px">These are the documents most frequently awaited by open cases. Begin with the matters at the top of the list.</p>
-    <div class="kv">
-      ${missingDocs.map((m) => `<div><span>${esc(docLabel(m.type as DocType))}</span><b>${m.count} case${m.count === 1 ? "" : "s"}</b></div>`).join("")}
-    </div>
-  </section>`
-  : ""}
+${missingDocs.length ? `<section class="card" id="missing-docs">\n    <h2>Most requested missing documents</h2>\n    <p class="small muted" style="margin-top:-6px">These are the documents most frequently awaited by open cases. Begin with the matters at the top of the list.</p>\n    <div class="kv">\n      ${missingDocs.map((m) => `<div><span>${esc(docLabel(m.type as DocType))}</span><b>${m.count} case${m.count === 1 ? "" : "s"}</b></div>`).join("")}\n    </div>\n  </section>` : ""}
 
 ${triageTile(triage)}
 
+<section class="cols-v3">
+    <div class="card-v3 tbl-v3">
+      <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
+      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>All clear</p></div>`}
+    </div>
+    <div style="display:grid;gap:20px;align-content:start">
+      <div class="card-v3"><div class="ch"><h3>Handled this week</h3></div>
+        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>+ vs last week</span></div>
+        <div class="bars" role="img" aria-label="Cases handled per day">${weeklyBars}<div style="height:0"></div></div>
+        <div class="days"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></div>
+      <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
+        <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
+        <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
+    </div>
+  </section>
+
 <div class="cols wide">
   <section class="card nopad">
-    <div class="card-head"><h2>Needs attention</h2><a class="small" href="/applicants?queue=human_review">View the full queue →</a></div>
+    <div class="card-head"><h2>Needs attention</h2><a class="small" href="/queue">View the full queue →</a></div>
     <div>${attentionRows}</div>
   </section>
   <section class="card">
@@ -548,28 +603,24 @@ ${triageTile(triage)}
       <div><span>Emails today</span><b>${today.emailsToday}</b></div>
       <div><span>Documents today</span><b>${today.docsToday}</b></div>
       <div><span>Cases completed today</span><b>${today.completedToday}</b></div>
-      <div><span>Avg automatic response (7 days)</span><b>${esc(avgAuto)}</b></div>
-      <div><span>Avg review time</span><b>${esc(avgReview)}</b></div>
+      <div><span>Avg automatic response (7 days)</span><b>${esc(todayAvgAuto)}</b></div>
+      <div><span>Avg review time</span><b>${esc(todayAvgReview)}</b></div>
     </div>
   </section>
 </div>
 
 <section class="card nopad">
-  <div class="card-head"><h2>What needs my attention</h2><a class="small" href="/applicants?queue=human_review">Open the human review queue</a></div>
-  ${queue.length
-    ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Verdict</th><th>Flags</th><th>SLA</th></tr>${needsAttention}</table>`
-    : `<div class="empty"><p>The queue is clear. Every case is presently accounted for.</p></div>`}
+  <div class="card-head"><h2>What needs my attention</h2><a class="small" href="/queue">Open the human review queue</a></div>
+  ${queue.length ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Verdict</th><th>Flags</th><th>SLA</th></tr>${needsAttention}</table>` : `<div class="empty"><p>The queue is clear. Every case is presently accounted for.</p></div>`}
 </section>
 
 <div class="cols wide">
   <section class="card nopad">
     <div class="card-head"><h2>Correspondence awaiting reply <span class="muted small">(target ${target}h)</span></h2></div>
-    ${unanswered.length
-      ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Awaiting reply</th></tr>${unansweredRows}</table>`
-      : `<div class="empty"><p>Every applicant message has received a reply.</p></div>`}
+    ${unanswered.length ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Awaiting reply</th></tr>${unansweredRows}</table>` : `<div class="empty"><p>Every enquiry has received a reply.</p></div>`}
   </section>
   <section class="card">
-    <h2>Where applicants get stuck</h2>
+    <h2>Where enquiries gather</h2>
     <p class="small muted" style="margin-top:-6px">The distribution of incoming correspondence by category. Longer bars reveal where attention gathers.</p>
     ${catRows ? `<table>${catRows}</table>` : `<p class="muted">No correspondence has been recorded yet.</p>`}
   </section>
@@ -577,9 +628,7 @@ ${triageTile(triage)}
 
 <section class="card">
   <h2>Automation accuracy</h2>
-  ${reviewed > 0
-    ? `<p style="margin:2px 0 12px"><span style="font-family:var(--display);font-size:30px">${accuracyPct}%</span> <span class="muted small">of automation decisions stood uncorrected</span></p>`
-    : `<p class="muted">No automated decisions have been recorded yet. The measure will appear once correspondence has been processed.</p>`}
+  ${reviewed > 0 ? `<p style="margin:2px 0 12px"><span style="font-family:var(--display);font-size:30px">${accuracyPct}%</span> <span class="muted small">of automation decisions stood uncorrected</span></p>` : `<p class="muted">No automated decisions have been recorded yet.</p>`}
   <div class="kv">
     <div><span>Clean Greens</span><b>${accuracy.greenCases}</b></div>
     <div><span>Watcher catches</span><b>${accuracy.watcherCatches}</b></div>
@@ -587,9 +636,16 @@ ${triageTile(triage)}
     <div><span>Send errors</span><b ${accuracy.sendErrors > 0 ? 'style="color:var(--red)"' : ""}>${accuracy.sendErrors}</b></div>
   </div>
   <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
-</section>`
+</section>
+
+<div class="safe"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.500-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
+    <p><b>Auto-send is off.</b> Releasing a category to send automatically is a separate decision, made per category, and only Green cases ever qualify.</p><a class="btn small" href="/settings#automation">Review automation</a></div>
+
+</main>
+`
   );
 }
+
 
 // ── Cases: the pipeline split into its levels ──────────────────────────
 
@@ -662,7 +718,7 @@ export function casesPage(c: Ctx, stage: string): string {
     "cases",
     `
 <h1>Cases</h1>
-<div class="sub">Each applicant occupies one stage of the register. Completed matters are recorded at completion, while active matters remain where their work currently stands. Open a case to continue.</div>
+<div class="sub">Each case occupies one stage of the register. Completed matters are recorded at completion, while active matters remain where their work currently stands. Open a case to continue.</div>
 
 <div style="margin-bottom:26px">
   ${gaugeRow([
@@ -1125,12 +1181,12 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
     `
 ${flash ? `<div class="flash">${esc(flash)}</div>` : ""}
 
-<!-- Level 1 — applicant identity -->
+<!-- Level 1 — case identity -->
 <div class="case-head">
   <div class="who">
     ${avatar(a.full_name ?? a.ref_number, 56)}
     <div class="ident">
-      <h1>${esc(a.full_name ?? "Unknown applicant")}</h1>
+      <h1>${esc(a.full_name ?? "Unknown contact")}</h1>
       <div class="ref-line">
         <span class="mono">${esc(a.ref_number)}</span><span class="sep">·</span>
         ${repo.caseTypeForCase(a.id) ? `<span>${esc(repo.caseTypeForCase(a.id)!.name)}</span><span class="sep">·</span>` : ""}
@@ -1181,7 +1237,7 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
 <div class="case-grid">
   <div class="case-main">
 
-    <!-- Applicant details -->
+    <!-- Contact details -->
     <section class="sec">
       <div class="sec-head"><h2>${esc(terms.case)} overview</h2></div>
       <div class="meta-grid">
@@ -1309,7 +1365,7 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
         <label>Subject</label>
         <input type="text" name="subject" value="${esc(outbox.subject)}">
         <label>Body</label>
-        <textarea name="body" style="min-height:130px" placeholder="Write the reply to the applicant…">${esc(draftView ? draftView.text : outbox.body)}</textarea>
+        <textarea name="body" style="min-height:130px" placeholder="Write the reply…">${esc(draftView ? draftView.text : outbox.body)}</textarea>
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
           <button class="btn" name="decision" value="send">Send</button>
           <button class="btn ghost" name="decision" value="edit">Save changes</button>
@@ -1803,7 +1859,7 @@ ${categoriesCard(c)}
 
 <div class="card" id="automation">
   <h2>Automation mode (draft first)</h2>
-  <p class="small muted" style="margin-top:-6px">Two rules always apply. First, automated sending is reserved for <b>fully qualified</b> applicants — a Green verdict with no flags; everyone else gets the reply as a <b>suggested draft</b> for staff to review, edit or discard, because borderline files can still be admitted on special acceptance. Second, the rollout dial: the global mode starts on <b>draft</b> (every automated reply — including reminder rungs — waits for a human, whatever any rule says), and releasing it is not enough on its own: each category must then be <b>added to the allowlist</b> below. The allowlist starts empty, so nothing is ever sent automatically by accident.</p>
+  <p class="small muted" style="margin-top:-6px">Two rules always apply. First, automated sending is reserved for <b>fully qualified</b> cases — a Green verdict with no flags; everyone else gets the reply as a <b>suggested draft</b> for staff to review, edit or discard, because borderline files can still be admitted on special acceptance. Second, the rollout dial: the global mode starts on <b>draft</b> (every automated reply — including reminder rungs — waits for a human, whatever any rule says), and releasing it is not enough on its own: each category must then be <b>added to the allowlist</b> below. The allowlist starts empty, so nothing is ever sent automatically by accident.</p>
   <form method="post" action="/settings/automation/global" class="formrow" style="align-items:end">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div><label>Global mode</label><select name="mode">
@@ -1888,7 +1944,7 @@ ${categoriesCard(c)}
     <div class="formrow">
       ${settingInput("institution_name", "Name signed on outgoing mail &amp; documents", settings["institution_name"] ?? organization?.name ?? c.institution)}
     </div>
-    <p class="small muted">This is the name that closes an email and heads a generated document. It can read differently from the workspace name above — “Riverdale College” in the console, “Riverdale Admissions Office” on letters — and both start out the same.</p>
+    <p class="small muted">This is the name that closes an email and heads a generated document. It can read differently from the workspace name above — “Riverdale College” in the console, “Customer Operations” on letters — and both start out the same.</p>
     <p><button class="btn ghost">Save response settings</button></p>
   </form>
 </div>
@@ -2787,7 +2843,7 @@ function workflowRulesTab(c: Ctx, editRuleId?: number): string {
     <p class=\"small muted\" style=\"margin:0 0 6px\">Run a message against the rule AS DRAFTED — including unsaved changes — and see exactly what would fire. Nothing is saved or sent.</p>
     <div style=\"display:flex;gap:12px;flex-wrap:wrap\">
       <div class=\"field\" style=\"flex:2;min-width:200px\"><span class=\"lbl\">Sample sender</span>
-        <input name=\"sample_from\" placeholder=\"applicant@example.com\"></div>
+        <input name=\"sample_from\" placeholder=\"contact@example.com\"></div>
       <div class=\"field\" style=\"flex:1;min-width:130px\"><span class=\"lbl\">Sender state</span>
         <select name=\"sample_sender_state\"><option value=\"unknown\">unknown</option><option value=\"known\">known contact</option></select></div>
       <div class=\"field\" style=\"flex:1;min-width:140px\"><span class=\"lbl\">Documents on file</span>

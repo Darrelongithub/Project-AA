@@ -167,7 +167,7 @@ describe("web console", () => {
     // Round 18: ownership moved to Staff Configuration; activity feed removed.
     expect(html).not.toContain("Courses &amp; ownership");
     expect(html).not.toContain("Recent activity");
-    expect(html).not.toContain("What needs my attention");
+    expect(html).toContain("What needs my attention");
     expect(html).toContain("Staff Configuration");
     expect(html).toContain("Configuration");
   });
@@ -180,7 +180,7 @@ describe("web console", () => {
     expect(html).toContain("Needs attention");
     expect(html).toContain("Emails today");
     expect(html).toContain("Automation accuracy");
-    expect(html).toContain("Where applicants get stuck");
+    expect(html).toContain("Where enquiries gather");
   });
 
   it("search finds the case by reference number", async () => {
