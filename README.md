@@ -153,6 +153,17 @@ The demo uses reference prefix `APO` (`APO-YYYY-NNNNNN`), a navy/teal theme, and
 
 Each work type also has organization-owned neutral reply templates; changing the demo is safe. Re-running the seed adds only missing defaults and does not overwrite staff edits. The source is `src/db/demoOrg.ts` and the isolation contract is covered by `test/demo-org.test.ts`.
 
+### Optional clearing demo
+
+Kilindini Clearing Ltd is a second optional demo organization (prefix `KCL`) that models a freight-forwarding/clearing office. It is equally opt-in and idempotent, and it never touches another tenant's rows.
+
+```bash
+npm run seed:demo-clearing                 # uses DB_PATH
+SEED_DEMO_CLEARING=1 npm run serve         # alternatively seed at startup
+```
+
+It seeds four case types — `IMPORT`, `EXPORT`, `TRANSIT`, `ENQUIRY` — each measured against a shared 5-document matrix (bill of lading, commercial invoice, packing list, certificate of origin, customs declaration), seven templates, four `.test` inbound aliases and 40 synthetic email+PDF pairs. Every case type is draft-first with the evidence gate on; no credentials and no real data are involved. The source is `src/db/demoClearing.ts` and the contract is covered by `test/demo-clearing.test.ts`. The pilot Gmail scope and gate audit is in [`docs/pilot-gmail-investigation.md`](docs/pilot-gmail-investigation.md).
+
 ## Encrypted retention archives
 
 Retention archives are authenticated **AES-256-GCM** ciphertext. The retention CLI requires an external `ARCHIVE_ENCRYPTION_KEY` containing exactly 32 bytes, expressed as canonical base64 (recommended: `openssl rand -base64 32`) or 64 hexadecimal characters. Keep the key in a secret manager separate from both the database and archive directory. Retention fails closed when the key is absent or malformed; there is no plaintext fallback.
@@ -188,6 +199,8 @@ The per-category auto-send allow-list starts empty. Measure any candidate catego
    To evaluate the configured Gemini classifier, add `--classifier configured --categories a,b,...` and ensure the selected workspace database (`DB_PATH` or the default) has a valid key saved through Settings → Connections; the CLI does not print or store the key in its report.
 
 Fixed acceptance bars: overall accuracy ≥90%; a category may be considered for auto-send only with precision ≥95% on at least 30 labelled examples. The report lists every wrong high-confidence prediction by ID (confidence floor 0.70). The harness never changes the product allow-list. Until real labels clear the bars, keep it empty and keep automation draft-only.
+
+A separate **synthetic** regression harness (`npm run eval:synthetic`, source `src/eval/synthetic.ts`) generates 100 deterministic labelled messages, holds out 30 and checks the same two bars against the deterministic matcher. It is a code regression gate, not evidence about real mail; it writes no database rows and leaves the 0.70 floor untouched.
 
 The retained template is [`docs/eval-template.csv`](docs/eval-template.csv); it is CSV, not a separate Markdown guide.
 
@@ -234,6 +247,8 @@ At the latest Phase 16 Part 3 validation on this worktree, typecheck, all runnab
 | `npm run archive:migrate -- <directory>` | Offline plaintext-to-encrypted archive conversion; preserves source files. |
 | `npm run archive:decrypt -- <archive.json.enc> <output.json>` | Decrypt one archive to a new, protected plaintext file. |
 | `npm run seed:demo-org` | Opt-in, idempotent Aperture People Ops demo organization seed. |
+| `npm run seed:demo-clearing` | Opt-in, idempotent Kilindini Clearing demo: 4 case types, 5-doc matrix, 7 templates, 40 synthetic email+PDF pairs. |
+| `npm run eval:synthetic` | Synthetic 100-message classifier regression harness (30-message holdout; accuracy ≥90%, auto-send precision ≥95%). |
 | `npm run purge-mock` | Back up then remove only rows explicitly marked as old demo/simulation data. |
 
 ## Static checks and audits
