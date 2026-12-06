@@ -1,6 +1,6 @@
 # Spec 1 — Field Inventory (homepage redesign)
 
-**Date:** 2026-12-06  
+**Date:** 2026-12-06
 **Source:** src/web/pages.ts `adminDashboard` (L204) + `officerDashboard` (L380) + src/web/views.ts `layout`, `gauge`
 
 ## Admin dashboard — current fields (every number, link, table, form, conditional)

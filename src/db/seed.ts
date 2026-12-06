@@ -209,6 +209,6 @@ export function seedProcessTemplate(
 }
 
 /** @deprecated use seedProcessTemplate('applications') */
-export function seedAdmissionsStarter(repo: Repo, organizationId: number) {
+export function seedLegacyStarter(repo: Repo, organizationId: number) {
   return seedProcessTemplate(repo, organizationId, "applications");
 }

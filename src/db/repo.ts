@@ -194,7 +194,7 @@ export class Repo {
     // is a brute-force target and a guessable URL is a leaked URL.
     this.ensureWebhookIngestKey(created.id);
     // The name signed on outgoing mail is its own setting (a workspace can be
-    // "Riverdale College" in the console and "Riverdale Admissions" on
+    // "Riverdale College" in the console and "Customer Operations" on
     // letters). It used
     // to keep the seeded placeholder "Organization" until someone found the
     // second field buried under Letters & identity. First run adopts the name
