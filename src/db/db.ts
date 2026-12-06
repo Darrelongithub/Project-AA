@@ -498,7 +498,9 @@ const ADDITIONS: Array<[string, string, string]> = [["applicants", "requirements
   // "every slot applies", which is exactly the behaviour before axes existed.
   ["document_definitions", "axis", "TEXT"],
   ["document_definitions", "axis_values", "TEXT"],
-  ["applicants", "axis_selections", "TEXT"]];
+  ["applicants", "axis_selections", "TEXT"],
+  ["staff_users", "google_email", "TEXT"],
+  ["staff_users", "google_sub", "TEXT"]];
 
 /**
  * SCHEMA carries tables and indexes in one string, and an index may reference
