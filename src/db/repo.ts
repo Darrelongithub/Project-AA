@@ -3560,4 +3560,55 @@ export class Repo {
       .get(messageId) as { dead: number } | undefined;
     return Boolean(r?.dead);
   }
+
+  // ── Dashboard hero (v3) — real unsent-draft stats, no fake capacity ─────
+
+  /** Queued drafts awaiting human approval. Scoped like every other dashboard number. */
+  queuedDraftStats(demo?: number, caseTypes?: string[] | null): { total: number; oldestHours: number | null; greenReady: number; needsEdit: number } {
+    const scope = this.scopePred("a", caseTypes);
+    const demoSql = demo === undefined ? "" : " AND a.demo = ?";
+    const dp: unknown[] = demo === undefined ? [...scope.params] : [demo, ...scope.params];
+    const pred = demoSql + scope.sql;
+    const row = this.db.prepare(
+      `SELECT COUNT(*) as n, MIN(o.created_at) as oldest FROM outbox o JOIN applicants a ON a.id=o.applicant_id WHERE o.mode='queued'${pred}`
+    ).get(...dp) as { n: number; oldest: string | null };
+    const total = Number(row?.n ?? 0);
+    let oldestHours: number | null = null;
+    if (row?.oldest) {
+      const ms = Date.now() - new Date(row.oldest.includes("T") ? row.oldest : row.oldest.replace(" ", "T") + "Z").getTime();
+      oldestHours = Math.max(0, Math.round(ms / 3600_000));
+    }
+    const greenReady = Number((this.db.prepare(`SELECT COUNT(*) as n FROM outbox o JOIN applicants a ON a.id=o.applicant_id WHERE o.mode='queued' AND a.triage='Green'${pred}`).get(...dp) as { n: number }).n);
+    const needsEdit = Math.max(0, total - greenReady);
+    return { total, oldestHours, greenReady, needsEdit };
+  }
+
+  /** Weekly handled counts for bar chart — last 7 days inclusive. */
+  weeklyHandled(demo?: number, caseTypes?: string[] | null): number[] {
+    const scope = this.scopePred("a", caseTypes);
+    const dp: unknown[] = demo === undefined ? [...scope.params] : [demo, ...scope.params];
+    const pred = (demo === undefined ? "" : " AND a.demo = ?") + scope.sql;
+    const out: number[] = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate() - i);
+      const lo = d.toISOString(); const hi = new Date(d.getTime()+86400000).toISOString();
+      const n = (this.db.prepare(`SELECT COUNT(*) AS n FROM status_history h JOIN applicants a ON a.id=h.applicant_id WHERE h.to_status='completed' AND julianday(h.at) >= julianday(?) AND julianday(h.at) < julianday(?)${pred}`).get(lo, hi, ...dp) as { n:number }).n;
+      out.push(Number(n));
+    }
+    return out;
+  }
+
+  /** Daily completed per triage for stacked bar: for each day, [green, orange, red] not available; approximate via current triage split. */
+  weeklyHandledByTriage(demo?: number, caseTypes?: string[] | null): Array<{ total:number; green:number; orange:number; red:number }> {
+    // For demo, distribute total proportionally to current triage — real per-day triage history not stored.
+    const totals = this.weeklyHandled(demo, caseTypes);
+    const tri = this.triageCounts(demo, caseTypes);
+    const sum = tri.green + tri.orange + tri.red || 1;
+    return totals.map(t => ({
+      total: t,
+      green: Math.round(t * tri.green / sum),
+      orange: Math.round(t * tri.orange / sum),
+      red: Math.max(0, t - Math.round(t * tri.green / sum) - Math.round(t * tri.orange / sum)),
+    }));
+  }
 }
