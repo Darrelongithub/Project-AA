@@ -36,6 +36,8 @@ interface Ctx {
   mailDelivers?: boolean;
   /** Is a Gemini credential present in the installation secret store? */
   geminiAvailable?: boolean;
+  /** Verified Google identity linked to this account, if any. */
+  googleEmail?: string | null;
 }
 
 /** The one warning every page carries while mail cannot leave the building. */
@@ -2385,8 +2387,8 @@ ${msg ? `<div class="flash ok" style="position:static;margin-bottom:16px">${esc(
 
 <div class="card" id="google">
   <h2>Google account <span class="small muted" style="text-transform:none;letter-spacing:0">— one-click sign in</span></h2>
-  <p class="small muted" style="margin-top:-6px">Link your Gmail so you can sign in with Google — no password to remember. Just click “Continue with Google” on the login page.</p>
-  ${(c as any).googleEmail ? `<p class="small">Linked as <b>${esc((c as any).googleEmail)}</b></p><form method="post" action="/auth/google/unlink" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger small">Unlink Google</button></form>` : `<p class="small muted">Not linked yet.</p><a class="btn" href="/auth/google?intent=link">Link your Google account</a>`}
+  <p class="small muted" style="margin-top:-6px">Link a verified Google identity for one-click sign-in. This is separate from the workspace Gmail mailbox connection in administrator Settings.</p>
+  ${c.googleEmail ? `<p class="small">Linked as <b>${esc(c.googleEmail)}</b></p><form method="post" action="/auth/google/unlink" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger small">Unlink Google</button></form>` : `<p class="small muted">Not linked yet.</p><form method="post" action="/auth/google/link" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn">Link your Google account</button></form>`}
 </div>
 
 <div class="card" id="role">

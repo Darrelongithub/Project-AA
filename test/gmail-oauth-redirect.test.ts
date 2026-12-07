@@ -129,8 +129,11 @@ describe("D3 — the connect flow requests the narrowest scope that works", () =
     expect(location.searchParams.get("prompt")).toBe("consent");
     // The anti-CSRF state is random and stored for the callback to check.
     const state = location.searchParams.get("state")!;
-    expect(state).toMatch(/^[0-9a-f]{32}$/);
-    expect(repo.getSetting("gmail_oauth_state", "")).toBe(state);
+    expect(state).toMatch(/^[0-9a-f]{64}$/);
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("oauth_browser=");
+    expect(repo.db.prepare("SELECT COUNT(*) AS n FROM oauth_transactions").get()).toEqual({ n: 1 });
+    expect(repo.getSetting("gmail_oauth_state", "")).toBe("");
     expect(location.searchParams.get("client_id")).toBe("pilot-client-id");
     // The secret never travels in the URL.
     expect(res.headers.get("location")).not.toContain("GOCSPX-not-a-real-secret");
