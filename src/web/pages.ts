@@ -4157,6 +4157,21 @@ export function staffPage(c: Ctx, flash?: string, resetCode?: string): string {
     </tr>`)
     .join("");
 
+  const createMemberSection = isAdmin ? `<section class="card staff-create-card" aria-labelledby="staff-create-title">
+  <div class="staff-create-heading"><div><span class="eyebrow">TEAM ACCESS</span><h2 id="staff-create-title">Create a staff account</h2><p class="small muted">Add a teammate to this workspace. User accounts can work cases; admins can also manage settings and staff.</p></div></div>
+  <form method="post" action="/staff/add" class="staff-create-form">
+    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
+    <label>Username<input type="text" name="username" required minlength="2" maxlength="32" pattern="[A-Za-z0-9._-]+" autocomplete="username" placeholder="e.g. jane.doe"></label>
+    <label>Display name<input type="text" name="display_name" required minlength="2" maxlength="80" autocomplete="name" placeholder="Jane Doe"></label>
+    <label>Temporary password<input type="password" name="password" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label>
+    <label>Confirm password<input type="password" name="confirm" required minlength="8" autocomplete="new-password" placeholder="Enter it again"></label>
+    <label>Role<select name="role"><option value="user" selected>User — case work</option><option value="admin">Admin — full workspace access</option></select></label>
+    <div class="staff-create-submit"><button class="btn" type="submit">Create account</button></div>
+  </form>
+</section><style>
+.staff-create-card{padding:24px}.staff-create-heading{margin-bottom:18px}.staff-create-heading .eyebrow{font-size:10px;letter-spacing:.12em;font-weight:800;color:var(--muted)}.staff-create-heading h2{margin:5px 0}.staff-create-heading p{margin:0;max-width:68ch}.staff-create-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;align-items:end}.staff-create-form label{display:block;font-size:12px;font-weight:700;color:var(--ink)}.staff-create-form input,.staff-create-form select{display:block;width:100%;margin-top:6px}.staff-create-submit{display:flex;align-items:end}.staff-create-submit .btn{min-height:42px}@media(max-width:680px){.staff-create-card{padding:18px}.staff-create-form{grid-template-columns:1fr}}
+</style>` : "";
+
   const accountsSection = isAdmin
     ? `
 <section class="card">
@@ -4201,18 +4216,7 @@ export function staffPage(c: Ctx, flash?: string, resetCode?: string): string {
       .join("")}
   </table>
 </section>
-<section class="card">
-  <h2>Add staff member</h2>
-  <form method="post" action="/staff/add" class="formrow">
-    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
-    <div><label>Username</label><input type="text" name="username" required></div>
-    <div><label>Display name</label><input type="text" name="display_name" required></div>
-    <div><label>Password</label><input type="password" name="password" required></div>
-    <div><label>Role</label><select name="role"><option value="user" selected>user</option><option value="admin">admin</option></select></div>
-    <div style="flex:0"><label>&nbsp;</label><button class="btn">Create</button></div>
-  </form>
-  <p class="small muted" style="margin-bottom:0">Roles: <b>admin</b> (everything — configuration, settings, staff, cases) · <b>user</b> (cases, replies and queues).</p>
-</section>`
+`
     : `<p class="small muted">Account management is limited to administrators — you are seeing the team report only.</p>`;
 
   // Round 3: workflow configuration (case types, checklists, rules, windows)
@@ -4233,6 +4237,7 @@ ${resetCode ? `
   <div class="mono" style="font-size:1.5em;letter-spacing:0.2em;margin:8px 0;user-select:all">${esc(resetCode)}</div>
   <span class="muted small">Works once, expires in 30 minutes. Give it to the member | they enter it on the public “Forgot password” page (linked under Enter the workspace). A new issue voids this code. It is shown nowhere else and never appears in a URL.</span>
 </div>` : ""}
+${createMemberSection}
 
 <div class="staff-performance">
   <section class="card">

@@ -189,6 +189,9 @@ export class Repo {
     const result = this.db.prepare("INSERT INTO organizations (name, logo, ref_prefix, theme) VALUES (?,?,?,?)")
       .run(name, input.logo ?? null, prefix, JSON.stringify(theme));
     const created = this.getOrganization(Number(result.lastInsertRowid))!;
+    // Billing remains opt-in during rollout, but every tenant gets an explicit
+    // non-entitled starting record for operations tracking and future gating.
+    this.db.prepare("INSERT OR IGNORE INTO billing_subscriptions (organization_id, status) VALUES (?, 'card_required')").run(created.id);
     // One permanent ingest key per organization, issued when the organization
     // exists — an administrator never chooses it, because an org-settable slug
     // is a brute-force target and a guessable URL is a leaked URL.

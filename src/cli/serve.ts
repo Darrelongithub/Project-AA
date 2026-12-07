@@ -20,6 +20,7 @@ import { missingGmailCredentials, resolveLookbackDays } from "../ingestion/sync"
 import { createApp, runEscalationSweep } from "../web/server";
 import { onceAtATime } from "../util/once";
 import { log, logField } from "../util/log";
+import { runBillingSweep } from "../billing/service";
 
 /** Forwards to a swappable inner sender so Gmail can connect without a restart. */
 class DelegatingSender implements EmailSender {
@@ -195,6 +196,16 @@ async function main(): Promise<void> {
       log(`followup sweep failed: ${logField((e as Error).message)}`, "error")
     );
   }, 2 * 60_000);
+
+  // Paystack renewals and card-verification refunds are reconciled every minute.
+  // A single-flight guard prevents duplicate sweeps in this process; provider
+  // references/idempotency keys also make process restarts safe.
+  const billingSweep = onceAtATime(async () => { await runBillingSweep(repo); });
+  const runBilling = (): void => {
+    void billingSweep().catch(() => log("billing sweep failed; pending items will be retried", "error"));
+  };
+  runBilling();
+  setInterval(runBilling, 60_000);
 
   // Live inbox polling. Runs always: if Gmail gets connected from Settings
   // while the server is up, the next tick picks it up — no restart needed.

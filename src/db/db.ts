@@ -475,9 +475,119 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   metadata        TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_recent ON webhook_deliveries(organization_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_case ON webhook_deliveries(applicant_id);`;
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_case ON webhook_deliveries(applicant_id);
 
-const ADDITIONS: Array<[string, string, string]> = [["applicants", "requirements_snapshot", "TEXT"], ["applicants", "nationality", "TEXT"], ["applicants", "followup_rung", "INTEGER NOT NULL DEFAULT 0"], ["applicants", "followup_next_at", "TEXT"], ["applicants", "followup_base_at", "TEXT"], ["applicants", "followup_action", "TEXT NOT NULL DEFAULT 'hold'"], ["emails", "channel", "TEXT NOT NULL DEFAULT 'email'"], ["emails", "attachments", "TEXT NOT NULL DEFAULT ''"], ["outbox", "template_key", "TEXT NOT NULL DEFAULT ''"], ["outbox", "needs_approval", "INTEGER NOT NULL DEFAULT 0"], ["outbox", "claimed_at", "TEXT"], ["programmes", "owner_id", "INTEGER REFERENCES staff_users(id)"], ["programmes", "school", "TEXT NOT NULL DEFAULT ''"], ["programmes", "entry_requirements", "TEXT NOT NULL DEFAULT ''"], ["templates", "include_banner", "INTEGER NOT NULL DEFAULT 1"], ["templates", "organization_id", "INTEGER"], ["staff_users", "demo", "INTEGER NOT NULL DEFAULT 0"], ["staff_users", "organization_id", "INTEGER"], ["staff_users", "active_organization_id", "INTEGER"], ["organizations", "ref_prefix", "TEXT NOT NULL DEFAULT 'ORG'"], ["organizations", "from_name", "TEXT"], ["organizations", "reply_to", "TEXT"], ["organizations", "locale", "TEXT"], ["organizations", "timezone", "TEXT"], ["organizations", "inbound_address", "TEXT"], ["organizations", "webhook_rate_limit_per_minute", "TEXT"], ["case_types", "terminology", "TEXT NOT NULL DEFAULT '{}'"], ["case_types", "stages", "TEXT NOT NULL DEFAULT '[]'"], ["case_types", "queues", "TEXT NOT NULL DEFAULT '[]'"], ["case_types", "config_version", "INTEGER NOT NULL DEFAULT 1"], ["case_types", "default_reply_action", "TEXT NOT NULL DEFAULT 'draft'"], ["applicants", "case_config_frozen", "TEXT"], ["applicants", "config_version_frozen", "INTEGER"], ["applicants", "config_version_frozen_at", "TEXT"], ["applicants", "queue", "TEXT"], ["intakes", "deadline", "TEXT"], ["applicants", "requirements_structured", "TEXT"], ["programmes", "level", "TEXT NOT NULL DEFAULT 'general'"], ["applicants", "transfer", "INTEGER NOT NULL DEFAULT 0"], ["applicants", "demo", "INTEGER NOT NULL DEFAULT 0"], ["applicants", "organization_id", "INTEGER"], ["applicants", "case_type_id", "INTEGER"], ["applicants", "category", "TEXT"], ["applicants", "outcome", "TEXT NOT NULL DEFAULT 'undecided'"], ["documents", "confidence_score", "INTEGER NOT NULL DEFAULT 0"], ["documents", "extraction_note", "TEXT NOT NULL DEFAULT ''"], ["applicants", "req_result", "TEXT"], ["applicants", "routing", "TEXT"], ["applicants", "routing_reason", "TEXT"], ["applicants", "decision_by", "TEXT"], ["applicants", "decision_reason", "TEXT"], ["applicants", "decision_at", "TEXT"], ["templates", "attach_pack", "TEXT NOT NULL DEFAULT 'none'"], ["templates", "default_snapshot", "TEXT"], ["organization_templates", "case_type_id", "INTEGER NOT NULL DEFAULT 0"], ["organization_templates", "default_snapshot", "TEXT"], ["applicants", "outcome_route", "TEXT"], ["case_types", "evidence_gate", "INTEGER NOT NULL DEFAULT 1"], ["emails", "organization_id", "INTEGER NOT NULL DEFAULT 1"], ["processed_emails", "organization_id", "INTEGER NOT NULL DEFAULT 1"], ["staff_users", "case_type_scope_mode", "TEXT NOT NULL DEFAULT 'unscoped'"], ["applicants", "case_type_code", "TEXT"], ["evaluations", "case_type_code", "TEXT"], ["intakes", "organization_id", "INTEGER NOT NULL DEFAULT 1"],
+-- Billing foundation: one current billing record per organization. Raw card
+-- numbers/CVV are never stored; reusable provider auth codes are AES-GCM
+-- ciphertext under an externally managed key, plus safe card display metadata.
+CREATE TABLE IF NOT EXISTS billing_subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'card_required' CHECK (status IN ('card_required','trialing','payment_pending','active','payment_failed','cancel_at_period_end','canceled','expired')),
+  provider TEXT,
+  provider_customer_ref TEXT,
+  provider_subscription_ref TEXT,
+  billing_email TEXT,
+  card_brand TEXT,
+  card_last4 TEXT,
+  card_verified_at TEXT,
+  provider_authorization_ciphertext TEXT,
+  card_auth_reusable INTEGER NOT NULL DEFAULT 0 CHECK (card_auth_reusable IN (0,1)),
+  trial_started_at TEXT,
+  trial_ends_at TEXT,
+  current_period_start TEXT,
+  current_period_end TEXT,
+  current_period_verified INTEGER NOT NULL DEFAULT 0 CHECK (current_period_verified IN (0,1)),
+  cancel_at_period_end INTEGER NOT NULL DEFAULT 0 CHECK (cancel_at_period_end IN (0,1)),
+  cancelled_at TEXT,
+  consent_version TEXT,
+  consented_at TEXT,
+  last_payment_status TEXT CHECK (last_payment_status IS NULL OR last_payment_status IN ('pending','paid','failed','refunded','reversed')),
+  last_payment_reference TEXT,
+  last_failure_code TEXT,
+  entitlement_revoked_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_billing_subscriptions_status_due ON billing_subscriptions(status, trial_ends_at, current_period_end);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_provider_subscription ON billing_subscriptions(provider, provider_subscription_ref) WHERE provider_subscription_ref IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS billing_payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  provider_reference TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  charge_customer_ref TEXT,
+  charge_email TEXT,
+  charge_authorization_ciphertext TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('card_setup','trial_conversion','monthly_renewal','manual_recovery')),
+  amount_minor INTEGER NOT NULL CHECK (amount_minor >= 0),
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','paid','failed','refunded','reversed')),
+  period_start TEXT,
+  period_end TEXT,
+  failure_code TEXT,
+  refund_status TEXT CHECK (refund_status IS NULL OR refund_status IN ('required','pending','needs_attention','failed','processed')),
+  paid_at TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at TEXT,
+  next_attempt_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (provider, provider_reference),
+  UNIQUE (provider, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_payments_org_recent ON billing_payments(organization_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_billing_payments_status ON billing_payments(status, created_at);
+
+CREATE TABLE IF NOT EXISTS billing_checkout_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  provider_reference TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('card_setup','manual_recovery')),
+  billing_email TEXT NOT NULL,
+  consent_version TEXT NOT NULL,
+  consented_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'initialized' CHECK (status IN ('initialized','paid','refund_required','refund_pending','refund_needs_attention','refund_failed','completed','failed','expired')),
+  failure_code TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (provider, provider_reference)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_checkout_org_recent ON billing_checkout_attempts(organization_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_billing_checkout_pending ON billing_checkout_attempts(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS billing_webhook_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  provider_event_id TEXT NOT NULL,
+  body_sha256 TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'received' CHECK (status IN ('received','processed','ignored','failed')),
+  error_code TEXT,
+  received_at TEXT NOT NULL DEFAULT (datetime('now')),
+  processed_at TEXT,
+  UNIQUE (provider, provider_event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_webhook_events_work ON billing_webhook_events(status, id);
+
+CREATE TABLE IF NOT EXISTS billing_audit_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL,
+  actor TEXT NOT NULL,
+  event TEXT NOT NULL,
+  from_state TEXT,
+  to_state TEXT,
+  provider_reference TEXT,
+  correlation_id TEXT,
+  detail TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_billing_audit_org_recent ON billing_audit_events(organization_id, id DESC);`;
+
+const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund_status", "TEXT CHECK (refund_status IS NULL OR refund_status IN ('required','pending','needs_attention','failed','processed'))"], ["billing_payments", "charge_customer_ref", "TEXT"], ["billing_payments", "charge_email", "TEXT"], ["billing_payments", "charge_authorization_ciphertext", "TEXT"], ["billing_subscriptions", "card_verified_at", "TEXT"], ["billing_subscriptions", "provider_authorization_ciphertext", "TEXT"], ["billing_subscriptions", "card_auth_reusable", "INTEGER NOT NULL DEFAULT 0"], ["billing_payments", "attempt_count", "INTEGER NOT NULL DEFAULT 0"], ["billing_payments", "last_attempt_at", "TEXT"], ["billing_payments", "next_attempt_at", "TEXT"], ["applicants", "requirements_snapshot", "TEXT"], ["applicants", "nationality", "TEXT"], ["applicants", "followup_rung", "INTEGER NOT NULL DEFAULT 0"], ["applicants", "followup_next_at", "TEXT"], ["applicants", "followup_base_at", "TEXT"], ["applicants", "followup_action", "TEXT NOT NULL DEFAULT 'hold'"], ["emails", "channel", "TEXT NOT NULL DEFAULT 'email'"], ["emails", "attachments", "TEXT NOT NULL DEFAULT ''"], ["outbox", "template_key", "TEXT NOT NULL DEFAULT ''"], ["outbox", "needs_approval", "INTEGER NOT NULL DEFAULT 0"], ["outbox", "claimed_at", "TEXT"], ["programmes", "owner_id", "INTEGER REFERENCES staff_users(id)"], ["programmes", "school", "TEXT NOT NULL DEFAULT ''"], ["programmes", "entry_requirements", "TEXT NOT NULL DEFAULT ''"], ["templates", "include_banner", "INTEGER NOT NULL DEFAULT 1"], ["templates", "organization_id", "INTEGER"], ["staff_users", "demo", "INTEGER NOT NULL DEFAULT 0"], ["staff_users", "organization_id", "INTEGER"], ["staff_users", "active_organization_id", "INTEGER"], ["organizations", "ref_prefix", "TEXT NOT NULL DEFAULT 'ORG'"], ["organizations", "from_name", "TEXT"], ["organizations", "reply_to", "TEXT"], ["organizations", "locale", "TEXT"], ["organizations", "timezone", "TEXT"], ["organizations", "inbound_address", "TEXT"], ["organizations", "webhook_rate_limit_per_minute", "TEXT"], ["case_types", "terminology", "TEXT NOT NULL DEFAULT '{}'"], ["case_types", "stages", "TEXT NOT NULL DEFAULT '[]'"], ["case_types", "queues", "TEXT NOT NULL DEFAULT '[]'"], ["case_types", "config_version", "INTEGER NOT NULL DEFAULT 1"], ["case_types", "default_reply_action", "TEXT NOT NULL DEFAULT 'draft'"], ["applicants", "case_config_frozen", "TEXT"], ["applicants", "config_version_frozen", "INTEGER"], ["applicants", "config_version_frozen_at", "TEXT"], ["applicants", "queue", "TEXT"], ["intakes", "deadline", "TEXT"], ["applicants", "requirements_structured", "TEXT"], ["programmes", "level", "TEXT NOT NULL DEFAULT 'general'"], ["applicants", "transfer", "INTEGER NOT NULL DEFAULT 0"], ["applicants", "demo", "INTEGER NOT NULL DEFAULT 0"], ["applicants", "organization_id", "INTEGER"], ["applicants", "case_type_id", "INTEGER"], ["applicants", "category", "TEXT"], ["applicants", "outcome", "TEXT NOT NULL DEFAULT 'undecided'"], ["documents", "confidence_score", "INTEGER NOT NULL DEFAULT 0"], ["documents", "extraction_note", "TEXT NOT NULL DEFAULT ''"], ["applicants", "req_result", "TEXT"], ["applicants", "routing", "TEXT"], ["applicants", "routing_reason", "TEXT"], ["applicants", "decision_by", "TEXT"], ["applicants", "decision_reason", "TEXT"], ["applicants", "decision_at", "TEXT"], ["templates", "attach_pack", "TEXT NOT NULL DEFAULT 'none'"], ["templates", "default_snapshot", "TEXT"], ["organization_templates", "case_type_id", "INTEGER NOT NULL DEFAULT 0"], ["organization_templates", "default_snapshot", "TEXT"], ["applicants", "outcome_route", "TEXT"], ["case_types", "evidence_gate", "INTEGER NOT NULL DEFAULT 1"], ["emails", "organization_id", "INTEGER NOT NULL DEFAULT 1"], ["processed_emails", "organization_id", "INTEGER NOT NULL DEFAULT 1"], ["staff_users", "case_type_scope_mode", "TEXT NOT NULL DEFAULT 'unscoped'"], ["applicants", "case_type_code", "TEXT"], ["evaluations", "case_type_code", "TEXT"], ["intakes", "organization_id", "INTEGER NOT NULL DEFAULT 1"],
   // Columns the running code reads on ordinary requests. A database created by
   // an older release may lack any of them: CREATE TABLE IF NOT EXISTS never
   // adds a column to a table that already exists, so each one is declared here
@@ -717,6 +827,9 @@ function migrate(db: Database.Database): void {
   db.exec("CREATE INDEX IF NOT EXISTS idx_cases_org_email ON applicants(organization_id,email_address)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_emails_org_thread ON emails(organization_id,thread_id)");
   installCasesView(db);
+  // Materialize billing state for every tenant, including legacy installations,
+  // so operations can track trials/locks without waiting for a tenant visit.
+  db.exec("INSERT OR IGNORE INTO billing_subscriptions (organization_id, status) SELECT id, 'card_required' FROM organizations");
   resumeViews(db, suspendedViews);
   db.pragma("user_version = 2");
 }

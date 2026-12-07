@@ -756,9 +756,11 @@ describe("QA audit regressions", () => {
       method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
       body: `_csrf=${csrf}&${formBody}`, redirect: "manual",
     });
-    const short = await post("username=newperson&display_name=New&password=short&role=officer");
+    const short = await post("username=newperson&display_name=New&password=short&confirm=short&role=officer");
     expect(decodeURIComponent(short.headers.get("location") || "")).toContain("at least 8 characters");
-    const dupe = await post("username=admin&display_name=Imposter&password=longenough1&role=officer");
+    const mismatch = await post("username=newperson&display_name=New+Person&password=longenough1&confirm=otherpass1&role=user");
+    expect(decodeURIComponent(mismatch.headers.get("location") || "")).toContain("do not match");
+    const dupe = await post("username=admin&display_name=Imposter&password=longenough1&confirm=longenough1&role=user");
     expect(decodeURIComponent(dupe.headers.get("location") || "")).toContain("already taken");
     expect(repo.getStaffByUsername("newperson")).toBeUndefined();
   });
