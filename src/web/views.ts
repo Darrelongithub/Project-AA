@@ -217,6 +217,7 @@ const ICONS: Record<string, string> = {
   trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
   alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
   archive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>`,
+  card: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 10h20"/><path d="M6 15h3"/></svg>`,
 };
 
 export function icon(name: keyof typeof ICONS, size = 17): string {
@@ -1678,6 +1679,9 @@ export function layout(opts: {
         { label: "Settings", hint: "workspace preferences", href: "/settings", keys: "settings automation targets retention" }
       );
     }
+    if (opts.user.role === "admin") {
+      paletteLinks.push({ label: "Billing", hint: "subscription and payment recovery", href: "/billing", keys: "billing subscription payment card renewal trial invoice recovery" });
+    }
     paletteLinks.push({ label: "Notices", hint: "alerts", href: "/#alerts", keys: "alerts notifications bell" });
     paletteLinks.push({ label: "Account", hint: "your profile", href: "/account", keys: "account your profile username password theme dark light appearance" });
     if (opts.user?.role === "admin") paletteLinks.push({ label: "Templates", hint: "Correspondence templates", href: "/templates", keys: "templates emails replies placeholders pack reset" });
@@ -1697,6 +1701,9 @@ export function layout(opts: {
       { href: "/mail", label: "Mail", active: "mail", description: "Correspondence received" },
       { href: "/compose", label: "Compose", active: "compose", description: "Prepare a considered response" },
       ...(role === "admin"
+        ? [{ href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" }]
+        : []),
+      ...(role === "admin"
         ? [
             { href: "/staff", label: "Staff Configuration", active: "staff", description: "People and access" },
             { href: "/config", label: "Configuration", active: "config", description: "Rules governing the workspace" },
@@ -1709,7 +1716,7 @@ export function layout(opts: {
     ];
     const navIcons: Record<string, keyof typeof ICONS> = {
       "Overview": "grid", "Cases": "chart", "Queues": "inbox", "Mail": "archive",
-      "Compose": "send", "Staff Configuration": "users", "Configuration": "gear",
+      "Compose": "send", "Billing": "card", "Staff Configuration": "users", "Configuration": "gear",
       "Templates": "clip", "Security Console": "shield", "Settings": "gear", "Account": "users",
     };
     // DEMO: a visible organization switcher next to the account chip, so an

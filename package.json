@@ -18,6 +18,7 @@
     "archive:migrate": "tsx src/cli/archiveMigrate.ts",
     "archive:decrypt": "tsx src/cli/archiveDecrypt.ts",
     "backup": "tsx src/cli/backup.ts",
+    "billing:reconcile": "tsx src/cli/billingReconcile.ts",
     "restore": "tsx src/cli/restore.ts",
     "start": "node dist/src/cli/serve.js",
     "purge-mock": "tsx src/cli/purgeMock.ts",
@@ -55,6 +56,8 @@
   "overrides": {
     "pdfjs-dist": {
       "canvas": "$canvas"
-    }
+    },
+    "body-parser": "^1.20.9",
+    "qs": "^6.16.2"
   }
 }

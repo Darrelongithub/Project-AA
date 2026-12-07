@@ -52,6 +52,8 @@ import { LIFECYCLE_LABELS } from "../types";
 import { log, logField } from "../util/log";
 import { intakeHotwordsFor } from "../config";
 import type { PipelineContext } from "./adapters";
+import { BillingRepository } from "../db/billing";
+import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
 export interface PipelineOptions {
   autoMissingDocsEmails: boolean;
@@ -99,11 +101,34 @@ async function processEmailInner(
   opts: PipelineOptions
 ): Promise<ProcessResult> {
   const { repo, adapters } = ctx;
-  // Which tenant this message belongs to: declared by the connector/portal,
-  // else resolved from the address it was delivered to, else the head office.
-  const intakeOrganizationId = email.organizationId
+  const tenantId = email.organizationId
     ?? repo.organizationForInboundAddress(email.to)?.organizationId
     ?? 1;
+  const tenantBilling = new BillingRepository(repo.db).get(tenantId);
+  const entitlement = billingAccess(tenantBilling, new Date());
+  const mode = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
+  if (mode === "enforce" && entitlement.decision !== "full_access") {
+    repo.unmarkProcessed(email.id);
+    repo.audit(null, "system", "billing_pipeline_blocked", `organization ${tenantId}: intake skipped by billing enforcement (${entitlement.reason})`);
+    return {
+      skipped: true,
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "intake unavailable while this organization resolves billing",
+      flags: [],
+      missing: [],
+    };
+  }
+  if (mode === "observe" && entitlement.decision !== "full_access") {
+    repo.audit(null, "system", "billing_pipeline_observed", `organization ${tenantId}: intake would be blocked (${entitlement.reason})`);
+  }
+  // Which tenant this message belongs to: declared by the connector/portal,
+  // else resolved from the address it was delivered to, else the head office.
+  const intakeOrganizationId = tenantId;
 
   // Classify FIRST: a configured Gemini categorizer must get its chance before
   // either the intake scorer can park mail or an intake rule can ignore it.

@@ -14,9 +14,10 @@
  *  4. the switch governs AUTOMATION, not people: a staff member's own Send
  *     still works while it is off.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
+import { BillingRepository } from "../src/db/billing";
 import { seedDefaults } from "../src/db/seed";
 import { hashPassword } from "../src/util/password";
 import { createApp } from "../src/web/server";
@@ -33,6 +34,11 @@ let repo: Repo;
 let sender: MockSender;
 let ctx: PipelineContext;
 let typeId = 0;
+const previousBillingMode = process.env.BILLING_ENFORCEMENT;
+afterEach(() => {
+  if (previousBillingMode === undefined) delete process.env.BILLING_ENFORCEMENT;
+  else process.env.BILLING_ENFORCEMENT = previousBillingMode;
+});
 
 /** A tenant whose SERVICE_REQUEST case type is configured to request sending:
  *  the rule says send, the profile is auto, and evidence_gate=0. Green is still
@@ -76,6 +82,36 @@ async function completeRequest(name: string): Promise<Attachment[]> {
 beforeEach(() => { n = 0; });
 
 describe("the global switch is a real kill switch", () => {
+  it("billing enforcement blocks intake before creating a case and releases the claim for recovery", async () => {
+    boot();
+    const incoming = mail({ attachments: await completeRequest("BILLING RESTRICTED") });
+    process.env.BILLING_ENFORCEMENT = "enforce";
+    const blocked = await processEmail(incoming, ctx);
+    expect(blocked.skipped).toBe(true);
+    expect(blocked.applicantId).toBeNull();
+
+    process.env.BILLING_ENFORCEMENT = "off";
+    const recovered = await processEmail(incoming, ctx);
+    expect(recovered.applicantId).not.toBeNull();
+  });
+
+  it("billing enforcement suppresses scheduled follow-up sends for restricted tenants", async () => {
+    boot();
+    const incoming = mail({ attachments: await completeRequest("BILLING FOLLOWUP") });
+    const result = await processEmail(incoming, ctx);
+    const id = result.applicantId!;
+    const organizationId = repo.getApplicant(id)!.organization_id!;
+    new BillingRepository(repo.db).ensure(organizationId);
+    const due = new Date(Date.now() - 86_400_000).toISOString();
+    repo.setFollowup(id, 0, due, due, "send");
+    process.env.BILLING_ENFORCEMENT = "enforce";
+
+    await runFollowUpSweep(repo, ctx);
+
+    expect(sender.sent).toHaveLength(0);
+    expect(repo.auditForApplicant(id).map((entry) => entry.event)).toContain("billing_followup_blocked");
+  });
+
   it("holds an automated reply that every other gate has released", async () => {
     boot();
     expect(repo.getSetting("automation_mode", "")).toBe("draft"); // shipped default: OFF

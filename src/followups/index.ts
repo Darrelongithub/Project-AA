@@ -23,6 +23,8 @@ import { docLabel } from "../rules";
 import { LIFECYCLE_LABELS } from "../types";
 import { log } from "../util/log";
 import { organizationName, organizationSender, emailBanner } from "../branding";
+import { BillingRepository } from "../db/billing";
+import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
 const nowIso = () => new Date().toISOString();
 
@@ -40,7 +42,18 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
   const due = repo.dueFollowUps(nowIso());
   let processed = 0;
 
+  const billing = new BillingRepository(repo.db);
+  const enforcement = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   for (const a of due) {
+    const organizationId = a.organization_id ?? 1;
+    const entitlement = billingAccess(billing.get(organizationId), new Date());
+    if (enforcement === "enforce" && entitlement.decision !== "full_access") {
+      repo.audit(a.id, "system", "billing_followup_blocked", `organization ${organizationId}: scheduled reminder skipped while billing is unresolved`);
+      continue;
+    }
+    if (enforcement === "observe" && entitlement.decision !== "full_access") {
+      log(`billing_followup_observed organizationId=${organizationId}`);
+    }
     // Recompute from reality: maybe the documents arrived since scheduling.
     const requirements = repo.effectiveRequirements(a).filter((r) => r.required);
     const activeDocs = repo.listDocuments(a.id, { activeOnly: true });

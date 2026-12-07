@@ -11,6 +11,7 @@ import { FAVICON_BASE64, LOGO_BASE64, LOGO_WHITE_BASE64 } from "./logo";
 import { FONT_MANROPE_WOFF2 } from "./fonts";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { Repo } from "../db/repo";
+import { mountBillingRoutes } from "./billing-routes";
 import { DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import type { PipelineContext } from "../pipeline/adapters";
 import type { Adapters } from "../pipeline/adapters";
@@ -123,11 +124,13 @@ export function createApp(deps: WebDeps): Express {
   // endpoint's own 413 answer).
   const ingestPrefix = WEBHOOK_PATH_PREFIX.toLowerCase();
   const ownsOwnBody = (req: Request): boolean => req.path.toLowerCase().startsWith(ingestPrefix);
+  const ownsPaymentWebhook = (req: Request): boolean => req.path === "/billing/paystack/webhook";
   const skipIngestBody = (handler: RequestHandler): RequestHandler =>
-    ((req, res, next) => (ownsOwnBody(req) ? (next as () => void)() : handler(req, res, next))) as RequestHandler;
+    ((req, res, next) => (ownsOwnBody(req) || ownsPaymentWebhook(req) ? (next as () => void)() : handler(req, res, next))) as RequestHandler;
   app.use(skipIngestBody(express.urlencoded({ extended: true, limit: "2mb" })));
   app.use(skipIngestBody(express.json({ limit: "1mb" })));
   app.use(authMiddleware(repo));
+  mountBillingRoutes(app, repo);
 
   const c = (req: Request) => ({
     repo,
@@ -2798,15 +2801,19 @@ export function createApp(deps: WebDeps): Express {
   // UNIQUE), so the clash check still looks across every tenant.
   app.post("/staff/add", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
     const username = normalizeUsername(String(req.body.username ?? ""));
+    const displayName = String(req.body.display_name ?? "").trim();
     const password = String(req.body.password ?? "");
+    const confirmation = String(req.body.confirm ?? "");
     const role = String(req.body.role) === "admin" ? "admin" : "user";
     const staffMsg = (m: string) => `/staff?msg=${encodeURIComponent(m)}`;
     if (!username) return res.redirect(staffMsg("Username is required."));
     if (!USERNAME_RE.test(username)) return res.redirect(staffMsg("Username may contain letters, digits, dots, dashes and underscores (2–32 chars)."));
+    if (displayName.length < 2 || displayName.length > 80) return res.redirect(staffMsg("Display name must be 2–80 characters."));
     if (!password || password.length < 8) return res.redirect(staffMsg(`Password for “${username}” must be at least 8 characters.`));
+    if (password !== confirmation) return res.redirect(staffMsg(`Passwords for “${username}” do not match.`));
     if (repo.getStaffByUsername(username)) return res.redirect(staffMsg(`Username “${username}” is already taken.`));
     const orgId = organizationId(req);
-    repo.createStaff(username, String(req.body.display_name ?? username), hashPassword(password), role, false, orgId);
+    repo.createStaff(username, displayName, hashPassword(password), role, false, orgId);
     repo.audit(null, req.staff!.username, "staff_created", `${username} (${role}) in organization ${orgId}`);
     res.redirect(staffMsg(`Staff account “${username}” created (${role}).`));
   });
