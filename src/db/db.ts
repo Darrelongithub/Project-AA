@@ -246,6 +246,16 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS oauth_transactions (
+  state_hash TEXT PRIMARY KEY,
+  browser_hash TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect')),
+  staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expiry ON oauth_transactions(expires_at);
+
 CREATE TABLE IF NOT EXISTS ref_counters (
   year     INTEGER PRIMARY KEY,
   last_seq INTEGER NOT NULL DEFAULT 0

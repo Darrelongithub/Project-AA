@@ -30,7 +30,7 @@ let pdfjsPromise: Promise<PdfjsModule> | null = null;
  * TypeScript downlevels a bare `import()` into `require()` (which cannot load
  * an ES module). The load therefore goes through `pdfjs-esm.mjs`: a one-line
  * bridge that Node's real ESM loader executes. It is externalized in
- * `vitest.config.ts` so no bundler transforms it — inside a transformed module
+ * `vitest.config.mts` so no bundler transforms it — inside a transformed module
  * a runtime `import()` has no import callback at all ("A dynamic import
  * callback was not specified"), which is what blocked this upgrade before.
  * CommonJS may `require()` an ES module on Node >= 20.19 / >= 22.12, and pdf.js

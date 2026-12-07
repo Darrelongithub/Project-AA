@@ -46,7 +46,7 @@ The archive ships 186 files. The git HEAD it replaced had 214. **28 files are mi
 archive:**
 
 - `tsconfig.json`
-- `vitest.config.ts`
+- `vitest.config.mts`
 - `src/logs/index.ts` (the decision-log module — the whole `/logs` feature)
 - `tessdata/eng.traineddata.gz` (OCR language data)
 - **22 test files:** `review-hardening`, `review-pack`, `round20`, `rules`, `safe-by-default`,

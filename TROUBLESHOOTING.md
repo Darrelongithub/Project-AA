@@ -211,7 +211,7 @@ npm test
 
 **Symptom** — `Test timed out in 180000ms`.
 
-`testTimeout` and `hookTimeout` are both 180s (`vitest.config.ts`), so a breach
+`testTimeout` and `hookTimeout` are both 180s (`vitest.config.mts`), so a breach
 is a real signal, not a slow machine. Two causes:
 
 - **Load.** Under full-suite parallelism OCR and PDF work can overrun. Re-run the

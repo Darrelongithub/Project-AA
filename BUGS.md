@@ -17,7 +17,7 @@ Bugs found while stress-checking the redesign / flowchart / email work. Status i
 
 The UI/flowchart redesign (see [`WHAT_CHANGED.md`](WHAT_CHANGED.md)) reached this
 branch as `Project-AA-full-fixed.zip`. It had never been typechecked or tested:
-the archive omitted `tsconfig.json`, `vitest.config.ts`, `src/logs/index.ts`,
+the archive omitted `tsconfig.json`, `vitest.config.mts`, `src/logs/index.ts`,
 `tessdata/eng.traineddata.gz` and 22 test files, and the tree it produced failed
 `npm run typecheck` and `npm test`.
 

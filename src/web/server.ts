@@ -34,7 +34,7 @@ import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_T
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
 import { avatar, layout } from "./views";
-import { authMiddleware, clearSessionCookie, csrfCheck, loginAttempt, requireLogin, requireRole, sessionCookie } from "./auth";
+import { authMiddleware, clearSessionCookie, csrfCheck, loginAttempt, parseCookies, requireLogin, requireRole, sessionCookie } from "./auth";
 import { GmailClient } from "../ingestion/gmailClient";
 import { BudgetedVisionAdapter, GeminiVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
 import { GeminiWatcher, makeHeuristicWatcher } from "../watcher";
@@ -158,6 +158,7 @@ export function createApp(deps: WebDeps): Express {
     mailDelivers: ctx.adapters?.sender?.delivers === true,
     // Is a stored Gemini credential reachable for this installation?
     geminiAvailable: geminiCredentials() !== null,
+    googleEmail: repo.getGoogleEmailForStaff(req.staff!.id),
   });
 
   const settingsBack = (message: string) => `/settings?msg=${encodeURIComponent(message)}#connections`;
@@ -390,10 +391,53 @@ export function createApp(deps: WebDeps): Express {
     return expires !== undefined && expires >= Date.now();
   };
 
-  const googleClientId = () => process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || repo.getSetting("gmail_client_id","").trim();
+  const googleClientId = () => process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || repo.getSetting("gmail_client_id", "").trim();
   const googleClientSecret = () => process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || repo.getSecret("gmail_client_secret")?.trim() || "";
   const googleConfigured = () => Boolean(googleClientId() && googleClientSecret());
-  const googleRedirectUri = (req: any) => `${publicOrigin(repo, req.protocol, req.get("host") ?? "localhost")}/auth/google/callback`;
+  const googleRedirectUri = (req: Request) => `${publicOrigin(repo, req.protocol, req.get("host") ?? "localhost")}/auth/google/callback`;
+  const OAUTH_BROWSER_COOKIE = "oauth_browser";
+  const oauthBrowserToken = (req: Request, res: Response): string => {
+    const existing = parseCookies(req.headers.cookie)[OAUTH_BROWSER_COOKIE] ?? "";
+    if (/^[a-f0-9]{64}$/i.test(existing)) return existing;
+    const token = crypto.randomBytes(32).toString("hex");
+    const site = secureCookies
+      ? `SameSite=None; Secure;${partitionedCookies ? " Partitioned;" : ""}`
+      : "SameSite=Lax;";
+    res.append("Set-Cookie", `${OAUTH_BROWSER_COOKIE}=${token}; Path=/; HttpOnly; ${site} Max-Age=${30 * 86400}`);
+    return token;
+  };
+  const startGoogleIdentityFlow = (
+    req: Request,
+    res: Response,
+    purpose: "google_login" | "google_link",
+  ): void => {
+    if (!googleConfigured()) {
+      res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
+      return;
+    }
+    const state = crypto.randomBytes(32).toString("hex");
+    const browserToken = oauthBrowserToken(req, res);
+    const staffId = purpose === "google_link" ? req.staff?.id ?? null : null;
+    if (purpose === "google_link" && staffId === null) {
+      res.redirect("/login");
+      return;
+    }
+    repo.createOAuthTransaction({
+      state,
+      browserToken,
+      purpose,
+      staffId,
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
+    const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    url.searchParams.set("client_id", googleClientId());
+    url.searchParams.set("redirect_uri", googleRedirectUri(req));
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("scope", "openid email profile");
+    url.searchParams.set("state", state);
+    url.searchParams.set("prompt", "select_account");
+    res.redirect(url.toString());
+  };
 
   app.get("/login", (req, res) => {
     if (repo.staffCount() === 0) {
@@ -466,85 +510,95 @@ export function createApp(deps: WebDeps): Express {
     res.redirect("/");
   });
 
-  // ── Google Sign-In (easier than manual Gmail OAuth) ───────────────────
-  app.get("/auth/google", (req, res) => {
-    if (!googleConfigured()) return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
-    const state = crypto.randomBytes(16).toString("hex");
-    repo.setSetting("google_oauth_state", state);
-    // Store intent: login vs link gmail (default login)
-    const intent = String(req.query.intent ?? "login");
-    repo.setSetting("google_oauth_intent", intent);
-    const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-    url.searchParams.set("client_id", googleClientId());
-    url.searchParams.set("redirect_uri", googleRedirectUri(req));
-    url.searchParams.set("response_type", "code");
-    url.searchParams.set("scope", "openid email profile https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send");
-    url.searchParams.set("access_type", "offline");
-    url.searchParams.set("prompt", "consent");
-    url.searchParams.set("state", state);
-    res.redirect(url.toString());
-  });
+  // Google identity login is deliberately separate from Gmail authorization.
+  // Sign-in requests only OpenID profile scopes and never touches Gmail secrets.
+  app.get("/auth/google", (req, res) => startGoogleIdentityFlow(req, res, "google_login"));
 
   app.get("/auth/google/callback", async (req, res) => {
-    const state = String(req.query.state ?? "");
-    if (!state || state !== repo.getSetting("google_oauth_state","")) return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in failed — state mismatch. Please try again."));
-    repo.setSetting("google_oauth_state","");
-    if (req.query.error) return res.redirect("/login?msg="+encodeURIComponent("Google returned an error: "+String(req.query.error)));
-    const code = String(req.query.code ?? "");
+    const state = typeof req.query.state === "string" ? req.query.state : "";
+    const browserToken = parseCookies(req.headers.cookie)[OAUTH_BROWSER_COOKIE] ?? "";
+    const transaction = repo.consumeOAuthTransaction({
+      state,
+      browserToken,
+      staffId: req.staff?.id ?? null,
+    });
+    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link")) {
+      return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be verified. Please start again."));
+    }
+    if (transaction.purpose === "google_link" && (!req.staff || transaction.staffId !== req.staff.id)) {
+      return res.redirect("/login?msg=" + encodeURIComponent("Your sign-in session changed. Please start Google linking again."));
+    }
+    if (req.query.error) return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in was cancelled or denied."));
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    if (!code || code.length > 2048) return res.redirect("/login?msg=" + encodeURIComponent("Google did not return a valid authorization code."));
+
     try {
       const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
-        method:"POST", headers:{ "Content-Type":"application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ code, client_id: googleClientId(), client_secret: googleClientSecret(), redirect_uri: googleRedirectUri(req), grant_type:"authorization_code" }).toString()
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: googleClientId(),
+          client_secret: googleClientSecret(),
+          redirect_uri: googleRedirectUri(req),
+          grant_type: "authorization_code",
+        }).toString(),
+        signal: AbortSignal.timeout(10_000),
       });
-      const tj = await tokenRes.json() as any;
-      if (!tj.access_token) return res.redirect("/login?msg="+encodeURIComponent("Google did not return an access token: "+(tj.error_description||tj.error||"unknown")));
-      // Store refresh_token if present (for Gmail), and use access_token to fetch userinfo
-      if (tj.refresh_token) repo.setSecret("gmail_refresh_token", tj.refresh_token);
-      // Get userinfo
-      const uiRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", { headers:{ Authorization:`Bearer ${tj.access_token}` }});
-      const ui = await uiRes.json() as any;
-      const email = String(ui.email||"").trim().toLowerCase();
-      const sub = String(ui.id||ui.sub||"").trim();
-      const name = String(ui.name||email.split("@")[0]||"Google User").trim();
-      if (!email || !sub) return res.redirect("/login?msg="+encodeURIComponent("Google did not return an email address."));
-      if (ui.verified_email === false) return res.redirect("/login?msg="+encodeURIComponent("Email not verified with Google."));
+      const token = await tokenRes.json() as { access_token?: string; error?: string };
+      if (!tokenRes.ok || !token.access_token) {
+        log(`google_identity_token_exchange_failed status=${tokenRes.status}`, "warn");
+        return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be completed. Please try again."));
+      }
+      const identityRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+        headers: { Authorization: `Bearer ${token.access_token}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const identity = await identityRes.json() as {
+        sub?: string; email?: string; email_verified?: boolean; name?: string;
+      };
+      if (!identityRes.ok || !identity.sub || !identity.email || identity.email_verified !== true) {
+        return res.redirect("/login?msg=" + encodeURIComponent("Google did not provide a verified identity."));
+      }
+      const email = identity.email.trim().toLowerCase();
+      const sub = identity.sub.trim();
       const allowedDomain = process.env.GOOGLE_ALLOWED_DOMAIN?.trim().toLowerCase();
-      if (allowedDomain && !email.endsWith("@"+allowedDomain)) return res.redirect("/login?msg="+encodeURIComponent("Your Google account domain is not allowed."));
-      // If staff already logged in and intent=link, just link
-      if ((req as any).staff) {
-        repo.linkGoogleAccount((req as any).staff.id, email, sub);
-        return res.redirect("/settings?msg="+encodeURIComponent("Google account linked: "+email));
+      if (allowedDomain && email.split("@").at(-1) !== allowedDomain) {
+        return res.redirect("/login?msg=" + encodeURIComponent("Your Google account domain is not allowed."));
       }
-      // Find existing staff by google_email or google_sub
-      let staff = repo.getStaffByGoogleEmail(email) || repo.getStaffByGoogleSub(sub);
-      // Fallback: match username == email prefix or existing admin email not yet linked
-      if (!staff) {
-        // Try find by username that looks like email
-        const byUsername = repo.getStaffByUsername(email) || repo.getStaffByUsername(email.split("@")[0]);
-        if (byUsername) { staff = byUsername as any; repo.linkGoogleAccount((byUsername as any).id, email, sub); }
+
+      if (transaction.purpose === "google_link") {
+        try {
+          repo.linkGoogleAccount(transaction.staffId!, email, sub);
+        } catch (error) {
+          const message = error instanceof Error && error.message.includes("already linked")
+            ? "This Google account is already linked to another staff account."
+            : "Google account could not be linked. Please contact an administrator.";
+          return res.redirect("/account?msg=" + encodeURIComponent(message));
+        }
+        repo.audit(null, req.staff!.username, "google_account_linked", "verified Google identity linked");
+        return res.redirect("/account?msg=" + encodeURIComponent("Google account linked successfully."));
       }
-      if (!staff && process.env.GOOGLE_ALLOW_SIGNUP==="1") {
-        const username = email.split("@")[0].toLowerCase().replace(/[^a-z0-9._-]/g,"_").slice(0,30) || "user"+Date.now();
-        let uname=username, i=1; while(repo.getStaffByUsername(uname)) { uname=username+i; i++; }
-        staff = repo.createStaffWithGoogle(uname, name, "user", email, sub, 1) as any;
+
+      const staff = repo.getStaffByGoogleSub(sub);
+      if (!staff) return res.redirect("/login?msg=" + encodeURIComponent("No staff account is linked to this Google identity. Ask your administrator to link it."));
+      if (staff.google_email?.toLowerCase() !== email) {
+        try { repo.linkGoogleAccount(staff.id, email, sub); }
+        catch { return res.redirect("/login?msg=" + encodeURIComponent("Google account details could not be verified against your staff account.")); }
       }
-      if (!staff) return res.redirect("/login?msg="+encodeURIComponent("No account linked to "+email+" — ask an admin to create your account or link your Gmail in Settings."));
-      if ((staff as any).active!==1) return res.redirect("/login?msg="+encodeURIComponent("Account deactivated."));
-      // Link if not yet linked
-      try { if (!(staff as any).google_email) repo.linkGoogleAccount((staff as any).id, email, sub); } catch{}
-      const session = repo.createSession((staff as any).id);
-      repo.audit(null, (staff as any).username, "google_login", email);
-      res.setHeader("Set-Cookie", sessionCookie(session.token, 8*3600, process.env.COOKIE_SECURE==="1", false));
-      // If this was also a Gmail consent, mark connected
-      if (tj.refresh_token) repo.setSetting("gmail_disabled","");
-      res.redirect("/");
-    } catch(e:any) {
-      return res.redirect("/login?msg="+encodeURIComponent("Google sign-in failed: "+(e?.message||String(e))));
+      const session = repo.createSession(staff.id);
+      repo.audit(null, staff.username, "google_login", "verified Google identity");
+      res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
+      return res.redirect("/");
+    } catch (error) {
+      log(`google_identity_callback_failed error=${error instanceof Error ? error.name : "unknown"}`, "error");
+      return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be completed. Please try again."));
     }
   });
 
-  // Link/unlink while logged in
-  app.post("/auth/google/link", requireLogin, (_req,res)=>{ res.redirect("/auth/google?intent=link"); });
+  app.post("/auth/google/link", requireLogin, csrfCheck, (req, res) => {
+    startGoogleIdentityFlow(req, res, "google_link");
+  });
   app.post("/auth/google/unlink", requireLogin, csrfCheck, (req,res)=>{ repo.unlinkGoogleAccount((req as any).staff.id); res.redirect("/account?msg="+encodeURIComponent("Google account unlinked.")); });
 
   // Logout mutates auth state, so it needs CSRF like every other mutation —
@@ -2147,8 +2201,15 @@ export function createApp(deps: WebDeps): Express {
     const envCid = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
     const clientId = envCid || repo.getSetting("gmail_client_id", "");
     if (!clientId) return res.redirect(settingsBack("Save the OAuth client ID and secret first, or set GOOGLE_CLIENT_ID in the environment for one-click connect."));
-    const state = crypto.randomBytes(16).toString("hex");
-    repo.setSetting("gmail_oauth_state", state);
+    const state = crypto.randomBytes(32).toString("hex");
+    const browserToken = oauthBrowserToken(req, res);
+    repo.createOAuthTransaction({
+      state,
+      browserToken,
+      purpose: "gmail_connect",
+      staffId: req.staff!.id,
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
     const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
     url.searchParams.set("client_id", clientId);
@@ -2172,11 +2233,12 @@ export function createApp(deps: WebDeps): Express {
   });
 
   app.get("/settings/gmail/callback", requireLogin, requireRole("admin"), async (req, res) => {
-    const state = String(req.query.state ?? "");
-    if (!state || state !== repo.getSetting("gmail_oauth_state", "")) {
-      return res.redirect(settingsBack("OAuth state mismatch — try connecting again."));
+    const state = typeof req.query.state === "string" ? req.query.state : "";
+    const browserToken = parseCookies(req.headers.cookie)[OAUTH_BROWSER_COOKIE] ?? "";
+    const transaction = repo.consumeOAuthTransaction({ state, browserToken, staffId: req.staff!.id });
+    if (!transaction || transaction.purpose !== "gmail_connect" || transaction.staffId !== req.staff!.id) {
+      return res.redirect(settingsBack("OAuth state could not be verified for this browser and administrator session. Start connecting again."));
     }
-    repo.setSetting("gmail_oauth_state", "");
     if (req.query.error) {
       // AUX-1: a bare code ("access_denied") is not actionable — surface
       // Google's description and point at the usual causes.
@@ -2190,7 +2252,8 @@ export function createApp(deps: WebDeps): Express {
             : "";
       return res.redirect(settingsBack(`Google returned an error: ${err}${desc}${hint}`));
     }
-    const code = String(req.query.code ?? "");
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    if (!code || code.length > 2048) return res.redirect(settingsBack("Google did not return a valid authorization code."));
     const envCid2 = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
     const envSec2 = (process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || "");
     const clientId = envCid2 || repo.getSetting("gmail_client_id", "");
@@ -2204,9 +2267,10 @@ export function createApp(deps: WebDeps): Express {
           code, client_id: clientId, client_secret: clientSecret,
           redirect_uri: redirectUri, grant_type: "authorization_code",
         }).toString(),
+        signal: AbortSignal.timeout(10_000),
       });
       const json = (await resp.json()) as { refresh_token?: string; error_description?: string };
-      if (!json.refresh_token) {
+      if (!resp.ok || !json.refresh_token) {
         return res.redirect(settingsBack(
           `Google did not return a refresh token${json.error_description ? ` (${json.error_description})` : ""}. Press “Connect with Google” again and approve access.`
         ));
@@ -2215,9 +2279,11 @@ export function createApp(deps: WebDeps): Express {
       repo.setSetting("gmail_disabled", "");
       repo.audit(null, req.staff!.username, "gmail_connected", repo.getSetting("gmail_address", ""));
       res.redirect(settingsBack("Gmail connected — live sorting starts within a minute."));
-    } catch (e) {
-      repo.audit(null, req.staff!.username, "gmail_connect_failed", (e as Error).message);
-      res.redirect(settingsBack(`Token exchange failed: ${(e as Error).message}`));
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "unknown";
+      repo.audit(null, req.staff!.username, "gmail_connect_failed", errorName.slice(0, 80));
+      log(`gmail_oauth_exchange_failed staffId=${req.staff!.id} error=${errorName}`, "error");
+      res.redirect(settingsBack("Google token exchange failed. Check the OAuth client and redirect URI, then try again."));
     }
   });
 
