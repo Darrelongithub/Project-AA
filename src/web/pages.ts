@@ -2252,28 +2252,41 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
     : ""}
   <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
     <li><b>EASY:</b> if your admin set <span class="mono">GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET</span> in the environment, just press <b>Connect with Google…</b> — sign in as the intake Gmail and approve. No console steps needed. Otherwise:</li>
-    <li>In <b>Google Cloud Console</b> (console.cloud.google.com) create or pick a project for the case intake mailbox.</li>
+  <div class="card" style="background:#f0fdf4;border-color:#bbf7d0;margin-bottom:14px;padding:16px 18px">
+    <b style="color:#166534">✓ One-click connect ready</b> — type the Gmail address below, press <b>Connect with Google</b>, sign in as that Gmail and approve <span class="mono">gmail.readonly</span>+<span class="mono">gmail.send</span>. That's it — no Cloud project per user.
+  </div>
+  <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
+    <li>Type the intake Gmail address below and save.</li>
+    <li>Press <b>Connect with Google…</b> → pick that Gmail → <b>Allow</b>. The app requests only <span class="mono">gmail.readonly</span> (read) + <span class="mono">gmail.send</span> (send as you) — never delete/label.</li>
+    <li>Done — mail syncs every minute. Test with “Test connection”.</li>
+  </ol>
+  <details class="small muted" style="margin-bottom:14px"><summary>First-time deploy setup (operator only, once)</summary>
+  <ol class="small" style="margin:8px 0 0 18px;line-height:1.7">
+    <li>In <b>Google Cloud Console</b> (console.cloud.google.com) create or pick ONE project for this deploy.</li>
     <li><b>APIs &amp; Services → Library</b>: enable the <b>Gmail API</b>.</li>
     <li><b>APIs &amp; Services → Credentials → Create credentials → OAuth client ID</b>, application type <b>Web application</b>.</li>
     <li>Under <b>Authorised redirect URIs</b> add exactly this address (copy it — Google rejects placeholders such as <span class="mono">0.0.0.0</span>):<br><input class="mono" style="width:100%;margin-top:4px" readonly value="${esc(gmailRedirectUri ?? "")}" onclick="this.select()"></li>
     <li>Paste the <b>Client ID</b> and <b>Client secret</b> below, save, then press <b>Connect with Google…</b> and approve. Exactly two scopes are requested — <span class="mono">gmail.readonly</span> (read this mailbox) and <span class="mono">gmail.send</span> (send as it). Nothing else: the app cannot delete, label, move or mark mail as read, and it never asks for the broader <span class="mono">gmail.modify</span>.</li>
-    <li>No OAuth client of your own? Use the <b>OAuth Playground</b> (developers.google.com/oauthplayground) with your own client ID and the same two scopes (<span class="mono">gmail.readonly</span> + <span class="mono">gmail.send</span>), then paste the resulting refresh token into the advanced field.</li>
-  </ol>
+    <li>Prefer manual? Paste a refresh token from OAuth Playground into Advanced → Refresh token.</li>
+  </ol></details>
   <form method="post" action="/settings/gmail/credentials">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      <div><label>Gmail address</label><input type="email" name="gmail_address" value="${esc(gAddress)}" placeholder="case intake@institution.ac.ke"></div>
-      <div><label>OAuth client ID</label><input type="text" name="gmail_client_id" value="${esc(gClientId)}" placeholder="…apps.googleusercontent.com"></div>
+      <div style="flex:1.5"><label>Gmail address to connect</label><input type="email" name="gmail_address" value="${esc(gAddress)}" placeholder="intake@yourcompany.com" required></div>
+      <div style="flex:0;align-self:flex-end"><button class="btn ghost">Save</button></div>
+      <div style="flex:0;align-self:flex-end"><a class="btn" href="/settings/gmail/connect" style="background:#1a73e8;color:#fff;border-color:#1a73e8">Connect with Google…</a></div>
+    </div>
+    <p class="small muted" style="margin:6px 0 0">Just enter the Gmail, save, then Connect — you'll sign into Google as that address and approve. No client ID to paste.</p>
+    <details class="small muted" style="margin-top:10px"><summary>Advanced: manual OAuth / custom redirect</summary>
+    <div class="formrow" style="margin-top:8px">
+      <div><label>OAuth client ID (only if not using env GOOGLE_CLIENT_ID)</label><input type="text" name="gmail_client_id" value="${esc(gClientId)}" placeholder="…apps.googleusercontent.com"></div>
       <div><label>OAuth client secret</label><input type="password" name="gmail_client_secret" value="" placeholder="${gClientSecret ? "saved — enter a new value to replace" : "GOCSPX-…"}" autocomplete="new-password"></div>
     </div>
-    <div class="formrow" style="margin-top:10px">
-      <div style="flex:2"><label>Public base URL <span class="muted small">(advanced | only for reverse proxy / HTTPS deployments)</span></label><input type="text" name="gmail_public_base_url" value="${esc(settings["gmail_public_base_url"] ?? "")}" placeholder="https://cases.example.ac.ke"></div>
-      <div style="flex:2"><label>Refresh token (advanced — OAuth Playground / manual) ${gRefresh ? "<span class='muted small'>(saved)</span>" : ""}</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
+    <div class="formrow" style="margin-top:8px">
+      <div style="flex:2"><label>Public base URL (reverse proxy only)</label><input type="text" name="gmail_public_base_url" value="${esc(settings["gmail_public_base_url"] ?? "")}" placeholder="https://cases.example.ac.ke"></div>
+      <div style="flex:2"><label>Refresh token (manual)</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <button class="btn ghost">Save credentials</button>
-      ${gClientId && (gClientSecret || gRefresh) ? `<a class="btn" href="/settings/gmail/connect">Connect with Google…</a>` : ""}
-    </div>
+    </details>
   </form>
   ${connected ? `
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
