@@ -36,6 +36,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as http from "node:http";
+import { createHash } from "node:crypto";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
 import { seedDefaults } from "../src/db/seed";
@@ -141,26 +142,30 @@ describe("N1 — removing the Gemini key must return the server to mock reading"
 describe("AUX-1 — the OAuth callback must surface Google's error_description", () => {
   it("shows the description (and a hint), not just the opaque code", async () => {
     await startServer();
-    repo.setSetting("gmail_oauth_state", "teststate123");
+    const state = "a".repeat(64);
+    const browserToken = "b".repeat(64);
+    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
     const res = await fetch(
-      `${base}/settings/gmail/callback?state=teststate123&error=access_denied&error_description=${encodeURIComponent("User denied the request")}`,
-      { headers: { cookie }, redirect: "manual" }
+      `${base}/settings/gmail/callback?state=${state}&error=access_denied&error_description=${encodeURIComponent("User denied the request")}`,
+      { headers: { cookie: `${cookie}; oauth_browser=${browserToken}` }, redirect: "manual" }
     );
     expect(res.status).toBe(302);
     const msg = new URL(res.headers.get("location")!, base).searchParams.get("msg") ?? "";
     expect(msg).toContain("access_denied");
     // RED before the fix: the description was discarded.
     expect(msg).toContain("User denied the request");
-    expect(repo.getSetting("gmail_oauth_state", "")).toBe(""); // state consumed
+    expect(repo.db.prepare("SELECT COUNT(*) AS n FROM oauth_transactions WHERE state_hash = ?").get(createHash("sha256").update(state).digest("hex"))).toEqual({ n: 0 }); // state consumed
   });
 
   it("hint for redirect_uri_mismatch points at the registered URI", async () => {
     await startServer();
-    repo.setSetting("gmail_oauth_state", "teststate456");
+    const state = "c".repeat(64);
+    const browserToken = "d".repeat(64);
+    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
-    const res = await fetch(`${base}/settings/gmail/callback?state=teststate456&error=redirect_uri_mismatch`, {
-      headers: { cookie },
+    const res = await fetch(`${base}/settings/gmail/callback?state=${state}&error=redirect_uri_mismatch`, {
+      headers: { cookie: `${cookie}; oauth_browser=${browserToken}` },
       redirect: "manual",
     });
     const msg = new URL(res.headers.get("location")!, base).searchParams.get("msg") ?? "";

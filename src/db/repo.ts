@@ -44,6 +44,12 @@ import { retentionDue } from "./retention";
 
 const nowIso = () => new Date().toISOString();
 
+export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect";
+export interface OAuthTransaction {
+  purpose: OAuthPurpose;
+  staffId: number | null;
+}
+
 /**
  * The per-organization public ingest key (Phase 18 webhook). It is a
  * credential, so it lives in the secrets store exactly like a Gmail token:
@@ -3601,25 +3607,81 @@ export class Repo {
     return out;
   }
 
-  /** Daily completed per triage for stacked bar: for each day, [green, orange, red] not available; approximate via current triage split. */
-  // ── Google Sign-In helpers ────────────────────────────────────────────
-  getStaffByGoogleEmail(email: string): (StaffUser & { password_hash: string; google_email: string | null; google_sub: string | null }) | undefined {
-    try { const row = this.db.prepare("SELECT id, username, display_name, password_hash, role, active, demo, organization_id, google_email, google_sub FROM staff_users WHERE lower(google_email) = lower(?) AND active=1").get(email.trim()) as any; return row; } catch { return undefined; }
+  /**
+   * OAuth state is persisted by hash, scoped to a browser token, short-lived,
+   * and consumed atomically. This supports multiple concurrent logins without
+   * putting raw state values in the database or sharing one global nonce.
+   */
+  createOAuthTransaction(input: {
+    state: string;
+    browserToken: string;
+    purpose: OAuthPurpose;
+    staffId: number | null;
+    expiresAt: string;
+  }): void {
+    if (!/^[a-f0-9]{64}$/i.test(input.state) || !/^[a-f0-9]{64}$/i.test(input.browserToken)) {
+      throw new Error("Invalid OAuth transaction token");
+    }
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    const browserHash = crypto.createHash("sha256").update(input.browserToken).digest("hex");
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM oauth_transactions WHERE expires_at <= ?").run(nowIso());
+      this.db.prepare(`INSERT INTO oauth_transactions (state_hash, browser_hash, purpose, staff_id, expires_at)
+        VALUES (?, ?, ?, ?, ?)`)
+        .run(stateHash, browserHash, input.purpose, input.staffId, new Date(input.expiresAt).toISOString());
+    })();
   }
-  getStaffByGoogleSub(sub: string): (StaffUser & { password_hash: string }) | undefined {
-    try { return this.db.prepare("SELECT id, username, display_name, password_hash, role, active, demo, organization_id FROM staff_users WHERE google_sub = ? AND active=1").get(sub) as any; } catch { return undefined; }
+
+  consumeOAuthTransaction(input: {
+    state: string;
+    browserToken: string;
+    staffId: number | null;
+    now?: string;
+  }): OAuthTransaction | null {
+    if (!/^[a-f0-9]{64}$/i.test(input.state) || !/^[a-f0-9]{64}$/i.test(input.browserToken)) return null;
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    const browserHash = crypto.createHash("sha256").update(input.browserToken).digest("hex");
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT purpose, staff_id FROM oauth_transactions
+        WHERE state_hash = ? AND browser_hash = ? AND expires_at > ?`)
+        .get(stateHash, browserHash, new Date(input.now ?? nowIso()).toISOString()) as
+        { purpose: OAuthPurpose; staff_id: number | null } | undefined;
+      if (!row || (row.staff_id !== null && row.staff_id !== input.staffId)) return null;
+      const removed = this.db.prepare("DELETE FROM oauth_transactions WHERE state_hash = ?").run(stateHash).changes;
+      if (removed !== 1) return null;
+      return { purpose: row.purpose, staffId: row.staff_id };
+    })();
   }
+
+  getGoogleEmailForStaff(staffId: number): string | null {
+    const row = this.db.prepare("SELECT google_email FROM staff_users WHERE id = ?").get(staffId) as { google_email: string | null } | undefined;
+    return row?.google_email ?? null;
+  }
+
+  getStaffByGoogleSub(sub: string): (StaffUser & { password_hash: string; google_email: string | null; google_sub: string | null }) | undefined {
+    return this.db.prepare(`SELECT id, username, display_name, password_hash, role, active, demo,
+      organization_id, google_email, google_sub FROM staff_users WHERE google_sub = ? AND active = 1`)
+      .get(sub) as (StaffUser & { password_hash: string; google_email: string | null; google_sub: string | null }) | undefined;
+  }
+
   linkGoogleAccount(staffId: number, email: string, sub: string): void {
-    this.db.prepare("UPDATE staff_users SET google_email = ?, google_sub = ? WHERE id = ?").run(email.toLowerCase(), sub, staffId);
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !sub.trim()) throw new Error("Verified Google identity is incomplete");
+    this.db.transaction(() => {
+      const conflict = this.db.prepare(`SELECT id FROM staff_users
+        WHERE id <> ? AND (google_sub = ? OR lower(google_email) = lower(?)) LIMIT 1`)
+        .get(staffId, sub, normalizedEmail);
+      if (conflict) throw new Error("This Google account is already linked to another staff account");
+      const updated = this.db.prepare(`UPDATE staff_users SET google_email = ?, google_sub = ?
+        WHERE id = ? AND active = 1`).run(normalizedEmail, sub, staffId).changes;
+      if (updated !== 1) throw new Error("Staff account is unavailable");
+    })();
   }
+
   unlinkGoogleAccount(staffId: number): void {
     this.db.prepare("UPDATE staff_users SET google_email = NULL, google_sub = NULL WHERE id = ?").run(staffId);
   }
-  createStaffWithGoogle(username: string, displayName: string, role: string, email: string, sub: string, organizationId = 1): StaffUser {
-    const fakeHash = "google-oauth:" + sub.slice(0,12);
-    this.db.prepare("INSERT INTO staff_users (username, display_name, password_hash, role, organization_id, google_email, google_sub) VALUES (?,?,?,?,?,?,?)").run(username, displayName, fakeHash, role, organizationId, email.toLowerCase(), sub);
-    return this.getStaffByUsername(username)! as StaffUser;
-  }
+
 
   weeklyHandledByTriage(demo?: number, caseTypes?: string[] | null): Array<{ total:number; green:number; orange:number; red:number }> {
     // For demo, distribute total proportionally to current triage — real per-day triage history not stored.

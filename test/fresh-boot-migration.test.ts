@@ -97,6 +97,12 @@ describe("fresh file-based database boot", () => {
       // The compatibility view is back, and it reads the rebuilt table.
       expect(db.prepare("SELECT type FROM sqlite_master WHERE name = 'cases'").get()).toEqual({ type: "view" });
       expect(db.prepare("SELECT full_name FROM cases WHERE ref_number = 'LW-2025-000123'").get()).toEqual({ full_name: "Amara Njoroge" });
+      // OAuth transaction storage is added by the same forward migration to
+      // legacy files, without disturbing existing case data.
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'oauth_transactions'").get()).toEqual({ name: "oauth_transactions" });
+      expect(db.prepare("PRAGMA foreign_key_list(oauth_transactions)").all()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ table: "staff_users", from: "staff_id", to: "id", on_delete: "CASCADE" }),
+      ]));
       // The submission window was rebuilt per tenant in the same transaction.
       expect((db.prepare("SELECT sql FROM sqlite_master WHERE name = 'intakes'").get() as { sql: string }).sql).toMatch(/PRIMARY KEY \(organization_id, name\)/);
       expect(db.prepare("SELECT deadline FROM intakes WHERE name = 'September 2025'").get()).toEqual({ deadline: "2025-08-01" });
