@@ -104,14 +104,16 @@ async function processEmailInner(
   const tenantId = email.organizationId
     ?? repo.organizationForInboundAddress(email.to)?.organizationId
     ?? 1;
-  const tenantBilling = new BillingRepository(repo.db).get(tenantId);
+  const billingRepo = new BillingRepository(repo.db);
+  const tenantBilling = billingRepo.get(tenantId);
   const entitlement = billingAccess(tenantBilling, new Date());
   const mode = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   if (mode === "enforce" && entitlement.decision !== "full_access") {
     repo.unmarkProcessed(email.id);
-    repo.audit(null, "system", "billing_pipeline_blocked", `organization ${tenantId}: intake skipped by billing enforcement (${entitlement.reason})`);
+    billingRepo.recordAudit(tenantId, "system", "billing_pipeline_blocked", `intake skipped by billing enforcement (${entitlement.reason})`);
     return {
       skipped: true,
+      skipReason: "billing_restricted",
       applicantId: null,
       finalStatus: "Red",
       lifecycle: "application_received",
@@ -124,7 +126,7 @@ async function processEmailInner(
     };
   }
   if (mode === "observe" && entitlement.decision !== "full_access") {
-    repo.audit(null, "system", "billing_pipeline_observed", `organization ${tenantId}: intake would be blocked (${entitlement.reason})`);
+    billingRepo.recordAudit(tenantId, "system", "billing_pipeline_observed", `intake would be blocked (${entitlement.reason})`);
   }
   // Which tenant this message belongs to: declared by the connector/portal,
   // else resolved from the address it was delivered to, else the head office.

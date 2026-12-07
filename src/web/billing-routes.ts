@@ -47,6 +47,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
   };
 
   app.post("/billing/card-setup", requireRole("admin"), csrfCheck, async (req, res) => {
+    noStore(res);
     try {
       const checkoutUrl = await beginBillingCheckout({
         repo,
@@ -65,6 +66,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
   });
 
   app.post("/billing/retry", requireRole("admin"), csrfCheck, async (req, res) => {
+    noStore(res);
     try {
       const checkoutUrl = await beginBillingCheckout({
         repo,
@@ -82,13 +84,14 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
   });
 
   app.get("/billing/paystack/callback", requireLogin, async (req, res) => {
+    noStore(res);
     const reference = typeof req.query.reference === "string" ? req.query.reference : "";
     const attempt = reference ? billing.getCheckoutAttempt("paystack", reference) : null;
     if (!attempt || attempt.organization_id !== organizationId(req) || req.staff?.role !== "admin") return res.status(404).send("Checkout not found.");
     try {
       const result = await verifyAndProcessCheckout(repo, reference);
       const notice = result.outcome === "trial_started" ? "trial-started" :
-        result.outcome === "payment_applied" ? "payment-confirmed" :
+        result.outcome === "payment_applied" || (result.outcome === "already_processed" && attempt.purpose === "manual_recovery") ? "payment-confirmed" :
         result.outcome === "card_updated" ? "card-updated" :
         result.outcome === "card_not_reusable" ? "card-not-reusable" : "payment-pending";
       res.redirect(303, `/billing?notice=${notice}`);
@@ -98,7 +101,17 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     }
   });
 
-  app.post("/billing/paystack/webhook", express.raw({ type: "application/json", limit: "128kb" }), async (req, res) => {
+  const rawWebhookBody = express.raw({ type: "application/json", limit: "128kb" });
+  app.post("/billing/paystack/webhook", (req, res, next) => {
+    noStore(res);
+    rawWebhookBody(req, res, (err: unknown) => {
+      if (!err) return next();
+      const status = typeof err === "object" && err !== null && "status" in err ? Number((err as { status?: unknown }).status) : 400;
+      const type = typeof err === "object" && err !== null && "type" in err ? String((err as { type?: unknown }).type) : "";
+      if (status === 413 || type === "entity.too.large") return res.status(413).send("Webhook payload too large.");
+      return res.status(400).send("Invalid webhook payload.");
+    });
+  }, async (req, res) => {
     if (!Buffer.isBuffer(req.body)) return res.status(415).send("Expected JSON webhook.");
     try {
       const result = await handlePaystackWebhook(repo, req.body, req.get("x-paystack-signature"));
@@ -113,29 +126,40 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
 
   app.use((req, res, next) => {
     if (!req.staff || mode === "off") return next();
-    const exempt = req.path === "/billing" || req.path.startsWith("/billing/") ||
-      req.path === "/admin/billing" || req.path === "/logout" || req.path === "/theme" ||
-      req.path === "/healthz" || req.path === "/login" || req.path === "/reset-password";
+    const rawPath = req.path.toLowerCase();
+    const path = rawPath.length > 1 && rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
+    const exempt = path === "/billing" || path.startsWith("/billing/") ||
+      path === "/admin/billing" || path === "/logout" || path === "/theme" ||
+      path === "/healthz" || path === "/login" || path === "/reset-password" ||
+      path === "/org/switch" || path.startsWith("/api/v1/ingest/") ||
+      path === "/assets/logo" || path === "/assets/logo-white" ||
+      path === "/assets/favicon" || path === "/assets/fonts/manrope.woff2";
     if (exempt) return next();
     let row;
     try {
       row = billing.get(organizationId(req)) ?? billing.ensure(organizationId(req));
     } catch (error) {
-      log(`billing_access_check_failed organizationId=${organizationId(req)} error=${String(error)}`, "error");
-      if (mode === "enforce") return res.status(503).send("Billing status is temporarily unavailable. Please retry from Billing.");
+      const errorName = error instanceof Error ? error.name : "Error";
+      log(`billing_access_check_failed organizationId=${organizationId(req)} error=${errorName}`, "error");
+      if (mode === "enforce") {
+        noStore(res);
+        return res.status(503).send("Billing status is temporarily unavailable. Please retry from Billing.");
+      }
       return next();
     }
     const access = billingAccess(row, new Date());
-    if (req.staff.role !== "admin") {
-      if (req.accepts("html")) return res.redirect(303, "/billing");
-      return res.status(403).json({ error: "workspace_access_limited", message: "Workspace access is limited. Contact your administrator." });
-    }
     if (mode === "observe") {
       if (access.decision !== "full_access") log(`billing_access_observed organizationId=${organizationId(req)}`);
       return next();
     }
     if (access.decision === "full_access") return next();
-    if (req.accepts("html")) return res.redirect(303, "/billing");
+    noStore(res);
+    const wantsHtml = !path.startsWith("/api/") && req.accepts(["html", "json"]) === "html";
+    if (req.staff.role !== "admin") {
+      if (wantsHtml) return res.redirect(303, "/billing");
+      return res.status(403).json({ error: "workspace_access_limited", message: "Workspace access is limited. Contact your administrator." });
+    }
+    if (wantsHtml) return res.redirect(303, "/billing");
     return res.status(402).json({ error: "billing_required", reason: access.reason, billingUrl: "/billing" });
   });
 
@@ -162,13 +186,16 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       canceled: "b-gray", expired: "b-gray",
     };
     const statusLabel = row.status.replaceAll("_", " ");
-    const access = billingAccess(row, new Date());
+    const now = new Date();
+    const access = billingAccess(row, now);
     const trialEnd = fmtDate(row.trial_ends_at);
     const paidThrough = fmtDate(row.current_period_end);
     const canCancel = isAdmin && !row.cancel_at_period_end && ["trialing", "payment_pending", "active", "payment_failed"].includes(row.status);
     const cancel = canCancel
       ? `<form method="post" action="/billing/cancel" class="billing-inline-form" onsubmit="return confirm('Cancel future renewals? Your current trial or paid access will remain until its end date.')"><input type="hidden" name="_csrf" value="${escapeHtml(req.csrfToken)}"><button class="btn ghost danger" type="submit">Cancel future renewal</button></form>`
-      : row.cancel_at_period_end ? `<p class="small muted">Future renewal cancellation is scheduled. Your current access remains valid through its end date.</p>` : "";
+      : row.cancel_at_period_end
+        ? `<p class="small muted">${access.decision === "full_access" ? "Future renewal cancellation is scheduled. Your current access remains valid through its end date." : "Future renewals are canceled and the previous billing period has ended."}</p>`
+        : "";
     const card = row.card_auth_reusable && row.card_brand && row.card_last4
       ? `${escapeHtml(row.card_brand)} ending in <span class="mono">${escapeHtml(row.card_last4)}</span>`
       : "No reusable card on file";
@@ -193,7 +220,13 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       : baseNotice;
     const noticeHtml = notice ? `<div class="flash billing-flash ${notice.kind === "success" ? "billing-flash-success" : "billing-flash-warning"}" role="status">${escapeHtml(notice.text)}</div>` : "";
     const emailValue = escapeHtml(row.billing_email || "");
-    const consent = escapeHtml(billingConsentText("card_setup", row.status === "card_required" && !row.trial_started_at));
+    const startingTrial = row.status === "card_required" && !row.trial_started_at;
+    const consent = escapeHtml(billingConsentText("card_setup", startingTrial));
+    const cardButtonLabel = startingTrial
+      ? "Add card and start 7-day trial"
+      : row.card_auth_reusable
+        ? "Verify and update card"
+        : "Verify and save reusable card";
     const cardForm = isAdmin ? `<section class="card billing-form-card">
       <div class="card-head"><h2>${row.card_auth_reusable ? "Update payment card" : "Add a card"}</h2></div>
       <div class="billing-card-body">
@@ -203,7 +236,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
           <input type="hidden" name="_csrf" value="${escapeHtml(req.csrfToken)}">
           <label>Billing email<input type="email" name="billing_email" required maxlength="254" autocomplete="email" value="${emailValue}"></label>
           <label class="billing-consent"><input type="checkbox" name="billing_consent" required><span>${consent}</span></label>
-          <button class="btn" type="submit">${row.card_auth_reusable ? `${icon("card", 15)} Verify and update card` : `${icon("card", 15)} Add card and start 7-day trial`}</button>
+          <button class="btn" type="submit">${icon("card", 15)} ${cardButtonLabel}</button>
         </form>
       </div>
     </section>` : "";
@@ -231,9 +264,26 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       <div class="card-head"><h2>Payment history</h2><span class="small muted">Latest ${payments.length} record${payments.length === 1 ? "" : "s"}</span></div>
       <div class="billing-table-scroll"><table><thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Status</th><th>Reference</th></tr></thead><tbody>${history}</tbody></table></div>
     </section>` : "";
-    const accessText = access.decision === "full_access" ? "Workspace access is active" : "Billing recovery is available; workspace access is restricted";
-    const periodStillValid = row.current_period_verified && !!row.current_period_end && Date.parse(row.current_period_end) > Date.now();
-    const nextPayment = row.cancel_at_period_end ? "No future renewal scheduled" : row.status === "trialing" ? `KES 7,500/month after trial · trial ends ${escapeHtml(trialEnd)}` : periodStillValid && !row.card_auth_reusable ? `Paid through ${escapeHtml(paidThrough)} · add a reusable card before renewal` : periodStillValid ? `Paid through ${escapeHtml(paidThrough)}` : row.status === "payment_failed" ? "Payment failed · resolve billing to restore access" : "No subscription payment is currently verified";
+    const accessText = access.decision === "full_access"
+      ? "Workspace access is active"
+      : access.reason === "entitlement_revoked"
+        ? "Workspace access is restricted; operator review is required"
+        : "Billing recovery is available; workspace access is restricted";
+    const paidActive = access.decision === "full_access" && access.reason === "paid_period_active";
+    const trialActive = access.decision === "full_access" && access.reason === "trial_active";
+    const nextPayment = access.reason === "entitlement_revoked"
+      ? "Entitlement revoked · contact support"
+      : row.cancel_at_period_end
+        ? "No future renewal scheduled"
+        : trialActive
+          ? `KES 7,500/month after trial · trial ends ${escapeHtml(trialEnd)}`
+          : paidActive && !row.card_auth_reusable
+            ? `Paid through ${escapeHtml(paidThrough)} · add a reusable card before renewal`
+            : paidActive
+              ? `Paid through ${escapeHtml(paidThrough)}`
+              : row.status === "payment_failed"
+                ? "Payment failed · resolve billing to restore access"
+                : "No subscription payment is currently verified";
     const content = `<div class="billing-page">
       <div class="billing-heading"><div><div class="eyebrow">WORKSPACE SETTINGS</div><h1>Billing</h1><p class="sub">Plan, payment method and access recovery for this workspace.</p></div><span class="badge ${statusClass[row.status] ?? "b-gray"}">${escapeHtml(statusLabel)}</span></div>
       ${noticeHtml}
@@ -265,6 +315,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
   });
 
   app.post("/billing/cancel", requireRole("admin"), csrfCheck, (req, res) => {
+    noStore(res);
     try {
       billing.requestCancelAtPeriodEnd(organizationId(req), `staff:${req.staff!.id}`, new Date().toISOString());
       res.redirect(303, "/billing");

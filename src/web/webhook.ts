@@ -361,6 +361,12 @@ export async function ingestWebhook(deps: WebhookDeps, params: IngestParams): Pr
 
   if (result.skipped || !result.applicantId) {
     if (payload.externalId) repo.releaseWebhookClaim(organizationId, payload.externalId);
+    if (result.skipped && result.skipReason === "billing_restricted") {
+      return finish(
+        { status: 503, body: { ok: false, error: "submissions are temporarily unavailable for this organization" } },
+        "rejected", "submission temporarily unavailable", null, ""
+      );
+    }
     const reason = result.skipped
       ? "the message was already claimed by another run"
       : "no case type matched this submission, so nothing was opened — send case_type, or configure the intake gate";

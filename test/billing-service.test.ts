@@ -147,7 +147,12 @@ describe("Paystack billing lifecycle", () => {
     billing.markCheckoutRefunded("paystack", reference, "pending");
     billing.markCheckoutRefundNeedsAttention("paystack", reference);
     expect(billing.listPayments(organizationId)[0]).toMatchObject({ status: "refunded", refund_status: "processed" });
-    expect(billingAccess(row, new Date("2026-12-07T12:00:00.000Z")).decision).toBe("full_access");
+    const trialStartMs = Date.parse(row.trial_started_at!);
+    const trialEndMs = Date.parse(row.trial_ends_at!);
+    expect(billingAccess(row, new Date(trialStartMs - 1)).decision).toBe("billing_only");
+    expect(billingAccess(row, new Date(trialStartMs + 86_400_000)).decision).toBe("full_access");
+    expect(billingAccess(row, new Date(trialEndMs - 1)).decision).toBe("full_access");
+    expect(billingAccess(row, new Date(trialEndMs)).decision).toBe("billing_only");
     const replay = await handlePaystackWebhook(repo, rawBody, signature);
     expect(replay).toMatchObject({ duplicate: true, outcome: "already_processed" });
     expect(testProvider.calls).toHaveLength(3);
@@ -289,7 +294,9 @@ describe("Paystack billing lifecycle", () => {
     expect(paid).toMatchObject({ status: "active", last_payment_status: "paid", current_period_verified: true });
     expect(paid.current_period_start).toBe(trialEnd);
     const periodStart = new Date(trialEnd);
-    const periodEnd = new Date(Date.UTC(periodStart.getUTCFullYear(), periodStart.getUTCMonth() + 1, periodStart.getUTCDate(), periodStart.getUTCHours(), periodStart.getUTCMinutes(), periodStart.getUTCSeconds(), periodStart.getUTCMilliseconds()));
+    const targetMonth = periodStart.getUTCMonth() + 1;
+    const clampedDay = Math.min(periodStart.getUTCDate(), new Date(Date.UTC(periodStart.getUTCFullYear(), targetMonth + 1, 0)).getUTCDate());
+    const periodEnd = new Date(Date.UTC(periodStart.getUTCFullYear(), targetMonth, clampedDay, periodStart.getUTCHours(), periodStart.getUTCMinutes(), periodStart.getUTCSeconds(), periodStart.getUTCMilliseconds()));
     expect(paid.current_period_end).toBe(periodEnd.toISOString());
     expect(billingAccess(paid, new Date(endMs + 1)).decision).toBe("full_access");
     expect(billing.listPayments(organizationId)).toHaveLength(2);

@@ -1,5 +1,6 @@
 /** Organization-scoped persistence for subscriptions and provider payment events. */
 import type { Database } from "better-sqlite3";
+import { billingAccess } from "../billing/policy";
 import type { BillingPaymentStatus, BillingSubscription, BillingSubscriptionStatus } from "../billing/types";
 
 interface BillingRow extends Omit<BillingSubscription, "cancel_at_period_end" | "current_period_verified" | "card_auth_reusable"> {
@@ -60,6 +61,27 @@ function fromRow(row: BillingRow | undefined): BillingSubscription | null {
   };
 }
 
+export type RefundUpdateOutcome = "updated" | "ignored" | "before_charge" | "not_card_setup" | "not_found";
+
+export type PaymentAuthorizationUpdate =
+  | {
+      reusable: true;
+      customerReference: string;
+      encryptedAuthorization: string;
+      cardBrand: string | null;
+      cardLast4: string | null;
+      verifiedAt: string;
+      requireCurrentSnapshot?: { customerReference: string; encryptedAuthorization: string | null };
+    }
+  | {
+      reusable: false;
+      customerReference: string;
+      cardBrand: string | null;
+      cardLast4: string | null;
+      verifiedAt: string;
+      requireCurrentSnapshot?: { customerReference: string; encryptedAuthorization: string | null };
+    };
+
 export interface VerifiedPaymentInput {
   organizationId: number;
   provider: string;
@@ -73,6 +95,8 @@ export interface VerifiedPaymentInput {
   paidAt: string;
   eventId: string;
   bodySha256?: string;
+  authorizationUpdate?: PaymentAuthorizationUpdate;
+  completeCheckoutAttempt?: boolean;
 }
 
 export class BillingRepository {
@@ -112,14 +136,23 @@ export class BillingRepository {
     const result = this.db.transaction(() => {
       const subscription = this.get(input.organizationId);
       if (!subscription) throw new Error("Billing record not found");
-      if (input.purpose === "manual_recovery" && !["payment_failed", "trialing"].includes(subscription.status)) {
-        throw new Error("A recovery payment is not available in the current state");
+      if (subscription.entitlement_revoked_at) {
+        throw new Error("Subscription entitlement has been revoked; operator review is required");
       }
       const consentedAt = new Date(input.consentedAt).toISOString();
       const expiresAt = new Date(input.expiresAt).toISOString();
+      if (input.purpose === "manual_recovery") {
+        const entitlement = billingAccess(subscription, new Date(consentedAt));
+        if (subscription.status !== "payment_failed" || subscription.cancel_at_period_end || entitlement.decision === "full_access") {
+          throw new Error("A recovery payment is not available in the current state");
+        }
+      }
+      this.db.prepare(`UPDATE billing_checkout_attempts SET status = 'expired', updated_at = datetime('now')
+        WHERE organization_id = ? AND purpose = ? AND status = 'initialized' AND expires_at <= ?`)
+        .run(input.organizationId, input.purpose, consentedAt);
       const activeAttempt = this.db.prepare(`SELECT 1 FROM billing_checkout_attempts
         WHERE organization_id = ? AND purpose = ? AND status = 'initialized' AND expires_at > ? LIMIT 1`)
-        .get(input.organizationId, input.purpose, new Date().toISOString());
+        .get(input.organizationId, input.purpose, consentedAt);
       if (activeAttempt) throw new Error("A checkout for this billing action is already in progress");
       this.db.prepare(`INSERT INTO billing_checkout_attempts
         (organization_id, provider, provider_reference, purpose, billing_email, consent_version, consented_at, expires_at)
@@ -155,14 +188,18 @@ export class BillingRepository {
     cardLast4: string | null;
     paidAt: string;
     now: string;
-  }): { organizationId: number; newlyStartedTrial: boolean; status: BillingCheckoutAttempt["status"] } {
+  }): { organizationId: number; newlyStartedTrial: boolean; startedTrialByAttempt: boolean; status: BillingCheckoutAttempt["status"] } {
     return this.db.transaction(() => {
       const attempt = this.getCheckoutAttempt(input.provider, input.reference);
       if (!attempt || attempt.purpose !== "card_setup") throw new Error("Card setup checkout not found");
       const subscription = this.get(attempt.organization_id);
       if (!subscription) throw new Error("Billing record not found");
       if (["refund_required", "refund_pending", "refund_needs_attention", "refund_failed", "completed"].includes(attempt.status)) {
-        return { organizationId: attempt.organization_id, newlyStartedTrial: false, status: attempt.status };
+        const started = Boolean(this.db.prepare(`SELECT 1 FROM billing_audit_events
+          WHERE organization_id = ? AND provider_reference = ? AND event = 'card_verified_refund_pending'
+            AND from_state = 'card_required' AND to_state = 'trialing' LIMIT 1`)
+          .get(attempt.organization_id, input.reference));
+        return { organizationId: attempt.organization_id, newlyStartedTrial: false, startedTrialByAttempt: started, status: attempt.status };
       }
       // A provider-verified success outranks an earlier transport/status failure:
       // webhooks can arrive late or after an initialization/verification timeout.
@@ -190,7 +227,7 @@ export class BillingRepository {
         WHERE id = ?`).run(attempt.id);
       this.audit(attempt.organization_id, "provider", "card_verified_refund_pending", subscription.status,
         startTrial ? "trialing" : subscription.status, input.reference, "Reusable authorization verified; KES 3 refund queued.");
-      return { organizationId: attempt.organization_id, newlyStartedTrial: startTrial, status: "refund_required" as const };
+      return { organizationId: attempt.organization_id, newlyStartedTrial: startTrial, startedTrialByAttempt: startTrial, status: "refund_required" as const };
     })();
   }
 
@@ -211,7 +248,8 @@ export class BillingRepository {
         .run(failureCode.slice(0, 100), attempt.id);
       this.db.prepare(`UPDATE billing_payments SET status = 'failed', failure_code = ?, updated_at = datetime('now') WHERE provider = ? AND provider_reference = ?`)
         .run(failureCode.slice(0, 100), provider, reference);
-      if (attempt.purpose === "manual_recovery") {
+      const affectsSub = attempt.purpose === "manual_recovery" && sub?.status === "payment_failed";
+      if (affectsSub) {
         this.db.prepare(`UPDATE billing_subscriptions SET status = 'payment_failed', last_payment_status = 'failed',
           last_payment_reference = ?, last_failure_code = ?, updated_at = datetime('now') WHERE organization_id = ?`)
           .run(reference, failureCode.slice(0, 100), attempt.organization_id);
@@ -225,7 +263,8 @@ export class BillingRepository {
     this.db.transaction(() => {
       const attempt = this.getCheckoutAttempt(input.provider, input.reference);
       if (!attempt || attempt.purpose !== "card_setup") throw new Error("Card setup checkout not found");
-      if (!["initialized", "failed", "expired"].includes(attempt.status)) return;
+      if (!["initialized", "paid", "failed", "expired"].includes(attempt.status)) return;
+      const sub = this.get(attempt.organization_id);
       this.db.prepare(`UPDATE billing_payments SET status = 'paid', refund_status = 'required', paid_at = ?, updated_at = datetime('now')
         WHERE provider = ? AND provider_reference = ? AND kind = 'card_setup'`)
         .run(new Date(input.paidAt).toISOString(), input.provider, input.reference);
@@ -233,6 +272,8 @@ export class BillingRepository {
         .run(attempt.id);
       this.db.prepare(`UPDATE billing_subscriptions SET last_failure_code = 'card_not_reusable', updated_at = datetime('now') WHERE organization_id = ?`)
         .run(attempt.organization_id);
+      this.audit(attempt.organization_id, "provider", "card_rejected_non_reusable", sub?.status ?? null, sub?.status ?? null,
+        input.reference, "Non-reusable card rejected; KES 3 refund queued.");
     })();
   }
 
@@ -255,16 +296,22 @@ export class BillingRepository {
     })();
   }
 
-  markCheckoutRefunded(provider: string, reference: string, providerStatus: string): void {
-    this.db.transaction(() => {
+  markCheckoutRefunded(provider: string, reference: string, providerStatus: string): RefundUpdateOutcome {
+    return this.db.transaction((): RefundUpdateOutcome => {
       const attempt = this.getCheckoutAttempt(provider, reference);
-      if (!attempt || attempt.purpose !== "card_setup") return;
+      if (!attempt) {
+        const payment = this.db.prepare("SELECT kind FROM billing_payments WHERE provider = ? AND provider_reference = ?")
+          .get(provider, reference) as { kind: string } | undefined;
+        return payment ? "not_card_setup" : "not_found";
+      }
+      if (attempt.purpose !== "card_setup") return "not_card_setup";
+      if (["initialized", "failed", "expired"].includes(attempt.status)) return "before_charge";
       const completed = providerStatus === "processed" || providerStatus === "success";
       const failed = providerStatus === "failed";
       // A delayed pending/failed notification must never undo a provider-confirmed
       // refund. Likewise, a late pending event cannot erase an operator exception.
-      if (attempt.status === "completed" && !completed) return;
-      if (["refund_failed", "refund_needs_attention"].includes(attempt.status) && !failed && !completed) return;
+      if (attempt.status === "completed" && !completed) return "ignored";
+      if (["refund_failed", "refund_needs_attention"].includes(attempt.status) && !failed && !completed) return "ignored";
       const nextStatus = completed ? "completed" : failed ? "refund_failed" : "refund_pending";
       const refundStatus = completed ? "processed" : failed ? "failed" : "pending";
       this.db.prepare(`UPDATE billing_checkout_attempts SET status = ?, updated_at = datetime('now') WHERE id = ?`)
@@ -278,13 +325,21 @@ export class BillingRepository {
         .run(attempt.organization_id);
       this.audit(attempt.organization_id, "provider", "card_verification_refund_updated", attempt.status, nextStatus,
         reference, `Refund status: ${refundStatus}.`);
+      return "updated";
     })();
   }
 
-  markCheckoutRefundNeedsAttention(provider: string, reference: string): void {
-    this.db.transaction(() => {
+  markCheckoutRefundNeedsAttention(provider: string, reference: string): RefundUpdateOutcome {
+    return this.db.transaction((): RefundUpdateOutcome => {
       const attempt = this.getCheckoutAttempt(provider, reference);
-      if (!attempt || attempt.purpose !== "card_setup" || attempt.status === "completed") return;
+      if (!attempt) {
+        const payment = this.db.prepare("SELECT kind FROM billing_payments WHERE provider = ? AND provider_reference = ?")
+          .get(provider, reference) as { kind: string } | undefined;
+        return payment ? "not_card_setup" : "not_found";
+      }
+      if (attempt.purpose !== "card_setup") return "not_card_setup";
+      if (["initialized", "failed", "expired"].includes(attempt.status)) return "before_charge";
+      if (attempt.status === "completed") return "ignored";
       this.db.prepare(`UPDATE billing_checkout_attempts SET status = 'refund_needs_attention', updated_at = datetime('now') WHERE id = ?`)
         .run(attempt.id);
       this.db.prepare(`UPDATE billing_payments SET refund_status = 'needs_attention', updated_at = datetime('now')
@@ -293,7 +348,30 @@ export class BillingRepository {
         .run(attempt.organization_id);
       this.audit(attempt.organization_id, "system", "card_verification_refund_needs_attention", attempt.status,
         "refund_needs_attention", reference, "Refund request needs operator attention.");
+      return "updated";
     })();
+  }
+
+  recordPlanRefundNotice(provider: string, reference: string, webhookEvent: string): number | null {
+    const payment = this.db.prepare("SELECT organization_id, kind, status FROM billing_payments WHERE provider = ? AND provider_reference = ?")
+      .get(provider, reference) as { organization_id: number; kind: string; status: string } | undefined;
+    if (!payment) return null;
+    const sub = this.get(payment.organization_id);
+    this.audit(
+      payment.organization_id,
+      "provider",
+      "plan_payment_refund_received",
+      sub?.status ?? null,
+      sub?.status ?? null,
+      reference,
+      `${webhookEvent} received for ${payment.kind} (${payment.status}); human operator review required.`,
+    );
+    return payment.organization_id;
+  }
+
+  recordAudit(organizationId: number, actor: string, event: string, detail: string, reference: string | null = null): void {
+    const sub = this.get(organizationId);
+    this.audit(organizationId, actor, event, sub?.status ?? null, sub?.status ?? null, reference, detail);
   }
 
   pendingSetupRefunds(): Array<{ provider: string; reference: string }> {
@@ -308,6 +386,7 @@ export class BillingRepository {
         cancel_at_period_end
       FROM billing_subscriptions
       WHERE status = 'trialing' AND trial_ends_at <= ? AND cancel_at_period_end = 0
+        AND entitlement_revoked_at IS NULL
         AND provider_authorization_ciphertext IS NOT NULL AND card_auth_reusable = 1
       UNION ALL
       SELECT organization_id, provider, provider_customer_ref,
@@ -315,7 +394,8 @@ export class BillingRepository {
         current_period_start, current_period_end, trial_started_at, trial_ends_at,
         cancel_at_period_end
       FROM billing_subscriptions
-      WHERE status = 'active' AND current_period_end <= ? AND cancel_at_period_end = 0
+      WHERE status = 'active' AND current_period_verified = 1 AND current_period_end <= ? AND cancel_at_period_end = 0
+        AND entitlement_revoked_at IS NULL
         AND provider_authorization_ciphertext IS NOT NULL AND card_auth_reusable = 1
       ORDER BY due_at LIMIT 50`).all(now, now) as DueBillingSubscription[];
   }
@@ -323,7 +403,7 @@ export class BillingRepository {
   claimDueCharge(input: { organizationId: number; reference: string; dueAt: string }): { claimed: boolean; reference: string; kind: "trial_conversion" | "monthly_renewal"; periodStart: string; periodEnd: string; provider: string } | null {
     return this.db.transaction(() => {
       const sub = this.get(input.organizationId);
-      if (!sub || sub.cancel_at_period_end || !sub.provider || !sub.provider_customer_ref ||
+      if (!sub || sub.cancel_at_period_end || sub.entitlement_revoked_at || !sub.provider || !sub.provider_customer_ref ||
           !sub.card_auth_reusable || !sub.provider_authorization_ciphertext) return null;
       const isTrial = sub.status === "trialing";
       const isRenewal = sub.status === "active" && sub.current_period_verified && Boolean(sub.current_period_end);
@@ -344,10 +424,10 @@ export class BillingRepository {
       this.db.prepare(`INSERT INTO billing_payments (organization_id, provider, provider_reference, idempotency_key,
           charge_customer_ref, charge_email, charge_authorization_ciphertext, kind,
           amount_minor, currency, status, period_start, period_end, next_attempt_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 750000, 'KES', 'pending', ?, ?, datetime('now'))`)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 750000, 'KES', 'pending', ?, ?, ?)`)
         .run(input.organizationId, sub.provider, input.reference, idempotencyKey,
           sub.provider_customer_ref, sub.billing_email, sub.provider_authorization_ciphertext,
-          kind, periodStart, periodEnd);
+          kind, periodStart, periodEnd, new Date(dueAt).toISOString());
       this.db.prepare(`UPDATE billing_subscriptions SET status = 'payment_pending', updated_at = datetime('now') WHERE organization_id = ?`)
         .run(input.organizationId);
       return { claimed: true, reference: input.reference, kind, periodStart, periodEnd, provider: sub.provider };
@@ -391,6 +471,20 @@ export class BillingRepository {
     if (result.changes !== 1) throw new Error("Billing record not found");
   }
 
+  claimChargeAttempt(provider: string, reference: string, nextAttemptAt: string): boolean {
+    return this.db.prepare(`UPDATE billing_payments SET attempt_count = attempt_count + 1, last_attempt_at = datetime('now'),
+      next_attempt_at = ?, updated_at = datetime('now')
+      WHERE provider = ? AND provider_reference = ? AND status = 'pending' AND attempt_count = 0`)
+      .run(nextAttemptAt, provider, reference).changes === 1;
+  }
+
+  releaseUnauthenticatedChargeAttempt(provider: string, reference: string, nextAttemptAt: string): void {
+    this.db.prepare(`UPDATE billing_payments SET attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END,
+      next_attempt_at = ?, updated_at = datetime('now')
+      WHERE provider = ? AND provider_reference = ? AND status = 'pending'`)
+      .run(nextAttemptAt, provider, reference);
+  }
+
   markChargeAttempt(provider: string, reference: string, nextAttemptAt: string): void {
     this.db.prepare(`UPDATE billing_payments SET attempt_count = attempt_count + 1, last_attempt_at = datetime('now'),
       next_attempt_at = ?, updated_at = datetime('now') WHERE provider = ? AND provider_reference = ? AND status = 'pending'`)
@@ -419,8 +513,9 @@ export class BillingRepository {
 
   finishWebhookEvent(provider: string, eventId: string, status: "processed" | "ignored" | "failed", errorCode?: string): void {
     this.db.prepare(`UPDATE billing_webhook_events SET status = ?, error_code = ?, processed_at = CASE WHEN ? IN ('processed','ignored') THEN datetime('now') ELSE NULL END
-      WHERE provider = ? AND provider_event_id = ?`)
-      .run(status, errorCode?.slice(0, 80) ?? null, status, provider, eventId);
+      WHERE provider = ? AND provider_event_id = ?
+        AND (? IN ('processed','ignored') OR status NOT IN ('processed','ignored'))`)
+      .run(status, errorCode?.slice(0, 80) ?? null, status, provider, eventId, status);
   }
 
   /**
@@ -469,10 +564,35 @@ export class BillingRepository {
       }
       if (input.kind === "trial_conversion" || input.kind === "monthly_renewal") {
         const expectedPeriodStart = input.kind === "trial_conversion"
-          ? subscription.trial_ends_at
+          ? (!subscription.current_period_verified ? subscription.trial_ends_at : null)
           : subscription.current_period_verified ? subscription.current_period_end : null;
         if (!expectedPeriodStart || Date.parse(expectedPeriodStart) !== start) {
           throw new Error("Recurring payment intent does not match the current subscription period");
+        }
+      }
+
+      if (input.authorizationUpdate) {
+        const auth = input.authorizationUpdate;
+        const snapshotMatches = !auth.requireCurrentSnapshot || (
+          subscription.provider_customer_ref === auth.requireCurrentSnapshot.customerReference &&
+          subscription.provider_authorization_ciphertext === auth.requireCurrentSnapshot.encryptedAuthorization
+        );
+        if (snapshotMatches) {
+          const verifiedAt = new Date(auth.verifiedAt).toISOString();
+          const last4 = auth.cardLast4 && /^\d{4}$/.test(auth.cardLast4) ? auth.cardLast4 : null;
+          if (auth.reusable) {
+            this.db.prepare(`UPDATE billing_subscriptions SET provider = ?, provider_customer_ref = ?,
+              provider_authorization_ciphertext = ?, card_auth_reusable = 1, card_brand = ?,
+              card_last4 = ?, card_verified_at = ?, updated_at = datetime('now') WHERE organization_id = ?`)
+              .run(input.provider, auth.customerReference, auth.encryptedAuthorization,
+                auth.cardBrand?.slice(0, 40) ?? null, last4, verifiedAt, input.organizationId);
+          } else {
+            this.db.prepare(`UPDATE billing_subscriptions SET provider = ?, provider_customer_ref = ?,
+              provider_authorization_ciphertext = NULL, card_auth_reusable = 0, card_brand = ?,
+              card_last4 = ?, card_verified_at = ?, updated_at = datetime('now') WHERE organization_id = ?`)
+              .run(input.provider, auth.customerReference, auth.cardBrand?.slice(0, 40) ?? null,
+                last4, verifiedAt, input.organizationId);
+          }
         }
       }
 
@@ -492,6 +612,16 @@ export class BillingRepository {
         new Date(end).toISOString(), new Date(paid).toISOString(),
       );
 
+      // When extending an already-live verified period contiguously (e.g. a second
+      // manual_recovery settled before current_period_end), keep current_period_start
+      // at the earlier boundary so the tenant stays entitled continuously now.
+      const prevStart = subscription.current_period_start ? Date.parse(subscription.current_period_start) : Number.NaN;
+      const prevEnd = subscription.current_period_end ? Date.parse(subscription.current_period_end) : Number.NaN;
+      const keepPrevStart = subscription.current_period_verified &&
+        Number.isFinite(prevStart) && Number.isFinite(prevEnd) &&
+        prevStart < start && prevEnd === start && paid < start;
+      const effectiveStartIso = new Date(keepPrevStart ? prevStart : start).toISOString();
+
       const state: BillingSubscriptionStatus = subscription.cancel_at_period_end ? "cancel_at_period_end" : "active";
       const oldState = subscription.status;
       this.db.prepare(`
@@ -501,7 +631,10 @@ export class BillingRepository {
                last_payment_reference = ?, last_failure_code = NULL,
                updated_at = datetime('now')
          WHERE organization_id = ?
-      `).run(state, input.provider, new Date(start).toISOString(), new Date(end).toISOString(), input.providerReference, input.organizationId);
+      `).run(state, input.provider, effectiveStartIso, new Date(end).toISOString(), input.providerReference, input.organizationId);
+      if (input.completeCheckoutAttempt) {
+        this.markCheckoutCompleted(input.provider, input.providerReference);
+      }
       this.db.prepare("UPDATE billing_webhook_events SET status = 'processed', processed_at = datetime('now') WHERE provider = ? AND provider_event_id = ?")
         .run(input.provider, input.eventId);
       this.audit(input.organizationId, "provider", "payment_verified", oldState, state, input.providerReference, `${input.amountMinor} ${input.currency}`);
@@ -551,16 +684,36 @@ export class BillingRepository {
   }
 
   requestCancelAtPeriodEnd(organizationId: number, actor: string, now: string): BillingSubscription {
-    const result = this.db.prepare(`
-      UPDATE billing_subscriptions SET cancel_at_period_end = 1, cancelled_at = ?,
-             status = CASE WHEN current_period_verified = 1 THEN 'cancel_at_period_end' WHEN status = 'trialing' THEN 'trialing' ELSE 'canceled' END,
-             updated_at = datetime('now')
-       WHERE organization_id = ? AND status IN ('trialing','payment_pending','active','payment_failed','cancel_at_period_end')
-    `).run(new Date(now).toISOString(), organizationId);
-    const row = this.get(organizationId);
-    if (!row || result.changes === 0) throw new Error("Subscription cannot be canceled in its current state");
-    this.audit(organizationId, actor, "subscription_cancel_requested", null, row.status, null, "Future renewal canceled.");
-    return row;
+    const nowIso = new Date(now).toISOString();
+    const nowMs = Date.parse(nowIso);
+    return this.db.transaction(() => {
+      const current = this.get(organizationId);
+      if (!current || !["trialing", "payment_pending", "active", "payment_failed", "cancel_at_period_end"].includes(current.status)) {
+        throw new Error("Subscription cannot be canceled in its current state");
+      }
+      if (current.cancel_at_period_end && current.cancelled_at) {
+        return current;
+      }
+      const periodActive = current.current_period_verified &&
+        Boolean(current.current_period_end) &&
+        Date.parse(current.current_period_end!) > nowMs;
+      const trialActive = current.status === "trialing" &&
+        Boolean(current.trial_ends_at) &&
+        Date.parse(current.trial_ends_at!) > nowMs;
+      const nextStatus: BillingSubscriptionStatus = periodActive
+        ? "cancel_at_period_end"
+        : trialActive
+          ? "trialing"
+          : "canceled";
+      this.db.prepare(`
+        UPDATE billing_subscriptions SET cancel_at_period_end = 1, cancelled_at = COALESCE(cancelled_at, ?),
+               status = ?, updated_at = datetime('now')
+         WHERE organization_id = ?
+      `).run(nowIso, nextStatus, organizationId);
+      const updated = this.get(organizationId)!;
+      this.audit(organizationId, actor, "subscription_cancel_requested", current.status, updated.status, null, "Future renewal canceled.");
+      return updated;
+    })();
   }
 
   storeVerifiedAuthorization(input: {
