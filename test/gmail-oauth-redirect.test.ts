@@ -141,7 +141,7 @@ describe("D3 — the connect flow requests the narrowest scope that works", () =
     const { cookie } = await webLogin(base, "admin", "admin123");
     const res = await fetch(`${base}/settings/gmail/connect`, { headers: { cookie }, redirect: "manual" });
     expect(res.status).toBe(302);
-    expect(decodeURIComponent(res.headers.get("location")!)).toContain("Save the OAuth client ID and secret first.");
+    expect(decodeURIComponent(res.headers.get("location")!)).toContain("Save the OAuth client ID and secret first");
     expect(res.headers.get("location")).not.toContain("accounts.google.com");
   });
 });

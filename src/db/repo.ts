@@ -3599,6 +3599,25 @@ export class Repo {
   }
 
   /** Daily completed per triage for stacked bar: for each day, [green, orange, red] not available; approximate via current triage split. */
+  // ── Google Sign-In helpers ────────────────────────────────────────────
+  getStaffByGoogleEmail(email: string): (StaffUser & { password_hash: string; google_email: string | null; google_sub: string | null }) | undefined {
+    try { const row = this.db.prepare("SELECT id, username, display_name, password_hash, role, active, demo, organization_id, google_email, google_sub FROM staff_users WHERE lower(google_email) = lower(?) AND active=1").get(email.trim()) as any; return row; } catch { return undefined; }
+  }
+  getStaffByGoogleSub(sub: string): (StaffUser & { password_hash: string }) | undefined {
+    try { return this.db.prepare("SELECT id, username, display_name, password_hash, role, active, demo, organization_id FROM staff_users WHERE google_sub = ? AND active=1").get(sub) as any; } catch { return undefined; }
+  }
+  linkGoogleAccount(staffId: number, email: string, sub: string): void {
+    this.db.prepare("UPDATE staff_users SET google_email = ?, google_sub = ? WHERE id = ?").run(email.toLowerCase(), sub, staffId);
+  }
+  unlinkGoogleAccount(staffId: number): void {
+    this.db.prepare("UPDATE staff_users SET google_email = NULL, google_sub = NULL WHERE id = ?").run(staffId);
+  }
+  createStaffWithGoogle(username: string, displayName: string, role: string, email: string, sub: string, organizationId = 1): StaffUser {
+    const fakeHash = "google-oauth:" + sub.slice(0,12);
+    this.db.prepare("INSERT INTO staff_users (username, display_name, password_hash, role, organization_id, google_email, google_sub) VALUES (?,?,?,?,?,?,?)").run(username, displayName, fakeHash, role, organizationId, email.toLowerCase(), sub);
+    return this.getStaffByUsername(username)! as StaffUser;
+  }
+
   weeklyHandledByTriage(demo?: number, caseTypes?: string[] | null): Array<{ total:number; green:number; orange:number; red:number }> {
     // For demo, distribute total proportionally to current triage — real per-day triage history not stored.
     const totals = this.weeklyHandled(demo, caseTypes);

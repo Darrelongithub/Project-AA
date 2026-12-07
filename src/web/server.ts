@@ -387,14 +387,18 @@ export function createApp(deps: WebDeps): Express {
     return expires !== undefined && expires >= Date.now();
   };
 
+  const googleClientId = () => process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || repo.getSetting("gmail_client_id","").trim();
+  const googleClientSecret = () => process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || repo.getSecret("gmail_client_secret")?.trim() || "";
+  const googleConfigured = () => Boolean(googleClientId() && googleClientSecret());
+  const googleRedirectUri = (req: any) => `${publicOrigin(repo, req.protocol, req.get("host") ?? "localhost")}/auth/google/callback`;
+
   app.get("/login", (req, res) => {
     if (repo.staffCount() === 0) {
       res.redirect("/setup");
       return;
     }
     setNoStore(res);
-    // ?msg= carries the one success notice (password just reset via code).
-    res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(), req.query.msg ? String(req.query.msg) : undefined));
+    res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(), req.query.msg ? String(req.query.msg) : undefined, googleConfigured()));
   });
 
   /** Theme toggle — public visitors may set their own preference, but an
@@ -435,7 +439,7 @@ export function createApp(deps: WebDeps): Express {
     const ip = req.ip ?? "?";
     if (loginBlocked(ip)) {
       setNoStore(res);
-      res.status(429).send(loginPage("Too many failed sign-ins from this address — please wait a minute.", req.theme, authName(), newLoginCsrf()));
+      res.status(429).send(loginPage("Too many failed sign-ins from this address — please wait a minute.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
       return;
     }
     // The one-time form token is checked server-side. Multiple open login tabs
@@ -443,14 +447,14 @@ export function createApp(deps: WebDeps): Express {
     const provided = String(req.body._lcsrf ?? "");
     if (!consumeLoginCsrf(provided)) {
       setNoStore(res);
-      res.status(403).send(loginPage("That sign-in page expired — please try again.", req.theme, authName(), newLoginCsrf()));
+      res.status(403).send(loginPage("That sign-in page expired — please try again.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
       return;
     }
     const staff = loginAttempt(repo, String(req.body.username ?? ""), String(req.body.password ?? ""));
     if (!staff) {
       loginRecordFail(ip);
       setNoStore(res);
-      res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf()));
+      res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
       return;
     }
     const session = repo.createSession(staff.id);
@@ -458,6 +462,87 @@ export function createApp(deps: WebDeps): Express {
     res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
     res.redirect("/");
   });
+
+  // ── Google Sign-In (easier than manual Gmail OAuth) ───────────────────
+  app.get("/auth/google", (req, res) => {
+    if (!googleConfigured()) return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
+    const state = crypto.randomBytes(16).toString("hex");
+    repo.setSetting("google_oauth_state", state);
+    // Store intent: login vs link gmail (default login)
+    const intent = String(req.query.intent ?? "login");
+    repo.setSetting("google_oauth_intent", intent);
+    const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    url.searchParams.set("client_id", googleClientId());
+    url.searchParams.set("redirect_uri", googleRedirectUri(req));
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("scope", "openid email profile https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send");
+    url.searchParams.set("access_type", "offline");
+    url.searchParams.set("prompt", "consent");
+    url.searchParams.set("state", state);
+    res.redirect(url.toString());
+  });
+
+  app.get("/auth/google/callback", async (req, res) => {
+    const state = String(req.query.state ?? "");
+    if (!state || state !== repo.getSetting("google_oauth_state","")) return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in failed — state mismatch. Please try again."));
+    repo.setSetting("google_oauth_state","");
+    if (req.query.error) return res.redirect("/login?msg="+encodeURIComponent("Google returned an error: "+String(req.query.error)));
+    const code = String(req.query.code ?? "");
+    try {
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method:"POST", headers:{ "Content-Type":"application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ code, client_id: googleClientId(), client_secret: googleClientSecret(), redirect_uri: googleRedirectUri(req), grant_type:"authorization_code" }).toString()
+      });
+      const tj = await tokenRes.json() as any;
+      if (!tj.access_token) return res.redirect("/login?msg="+encodeURIComponent("Google did not return an access token: "+(tj.error_description||tj.error||"unknown")));
+      // Store refresh_token if present (for Gmail), and use access_token to fetch userinfo
+      if (tj.refresh_token) repo.setSecret("gmail_refresh_token", tj.refresh_token);
+      // Get userinfo
+      const uiRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", { headers:{ Authorization:`Bearer ${tj.access_token}` }});
+      const ui = await uiRes.json() as any;
+      const email = String(ui.email||"").trim().toLowerCase();
+      const sub = String(ui.id||ui.sub||"").trim();
+      const name = String(ui.name||email.split("@")[0]||"Google User").trim();
+      if (!email || !sub) return res.redirect("/login?msg="+encodeURIComponent("Google did not return an email address."));
+      if (ui.verified_email === false) return res.redirect("/login?msg="+encodeURIComponent("Email not verified with Google."));
+      const allowedDomain = process.env.GOOGLE_ALLOWED_DOMAIN?.trim().toLowerCase();
+      if (allowedDomain && !email.endsWith("@"+allowedDomain)) return res.redirect("/login?msg="+encodeURIComponent("Your Google account domain is not allowed."));
+      // If staff already logged in and intent=link, just link
+      if ((req as any).staff) {
+        repo.linkGoogleAccount((req as any).staff.id, email, sub);
+        return res.redirect("/settings?msg="+encodeURIComponent("Google account linked: "+email));
+      }
+      // Find existing staff by google_email or google_sub
+      let staff = repo.getStaffByGoogleEmail(email) || repo.getStaffByGoogleSub(sub);
+      // Fallback: match username == email prefix or existing admin email not yet linked
+      if (!staff) {
+        // Try find by username that looks like email
+        const byUsername = repo.getStaffByUsername(email) || repo.getStaffByUsername(email.split("@")[0]);
+        if (byUsername) { staff = byUsername as any; repo.linkGoogleAccount((byUsername as any).id, email, sub); }
+      }
+      if (!staff && process.env.GOOGLE_ALLOW_SIGNUP==="1") {
+        const username = email.split("@")[0].toLowerCase().replace(/[^a-z0-9._-]/g,"_").slice(0,30) || "user"+Date.now();
+        let uname=username, i=1; while(repo.getStaffByUsername(uname)) { uname=username+i; i++; }
+        staff = repo.createStaffWithGoogle(uname, name, "user", email, sub, 1) as any;
+      }
+      if (!staff) return res.redirect("/login?msg="+encodeURIComponent("No account linked to "+email+" — ask an admin to create your account or link your Gmail in Settings."));
+      if ((staff as any).active!==1) return res.redirect("/login?msg="+encodeURIComponent("Account deactivated."));
+      // Link if not yet linked
+      try { if (!(staff as any).google_email) repo.linkGoogleAccount((staff as any).id, email, sub); } catch{}
+      const session = repo.createSession((staff as any).id);
+      repo.audit(null, (staff as any).username, "google_login", email);
+      res.setHeader("Set-Cookie", sessionCookie(session.token, 8*3600, process.env.COOKIE_SECURE==="1", false));
+      // If this was also a Gmail consent, mark connected
+      if (tj.refresh_token) repo.setSetting("gmail_disabled","");
+      res.redirect("/");
+    } catch(e:any) {
+      return res.redirect("/login?msg="+encodeURIComponent("Google sign-in failed: "+(e?.message||String(e))));
+    }
+  });
+
+  // Link/unlink while logged in
+  app.post("/auth/google/link", requireLogin, (_req,res)=>{ res.redirect("/auth/google?intent=link"); });
+  app.post("/auth/google/unlink", requireLogin, csrfCheck, (req,res)=>{ repo.unlinkGoogleAccount((req as any).staff.id); res.redirect("/account?msg="+encodeURIComponent("Google account unlinked.")); });
 
   // Logout mutates auth state, so it needs CSRF like every other mutation —
   // otherwise a cross-site 1-pixel form could sign staff out mid-crisis.
@@ -2056,8 +2141,9 @@ export function createApp(deps: WebDeps): Express {
   });
 
   app.get("/settings/gmail/connect", requireLogin, requireRole("admin"), (req, res) => {
-    const clientId = repo.getSetting("gmail_client_id", "");
-    if (!clientId) return res.redirect(settingsBack("Save the OAuth client ID and secret first."));
+    const envCid = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
+    const clientId = envCid || repo.getSetting("gmail_client_id", "");
+    if (!clientId) return res.redirect(settingsBack("Save the OAuth client ID and secret first, or set GOOGLE_CLIENT_ID in the environment for one-click connect."));
     const state = crypto.randomBytes(16).toString("hex");
     repo.setSetting("gmail_oauth_state", state);
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
@@ -2102,8 +2188,10 @@ export function createApp(deps: WebDeps): Express {
       return res.redirect(settingsBack(`Google returned an error: ${err}${desc}${hint}`));
     }
     const code = String(req.query.code ?? "");
-    const clientId = repo.getSetting("gmail_client_id", "");
-    const clientSecret = repo.getSecret("gmail_client_secret");
+    const envCid2 = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
+    const envSec2 = (process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || "");
+    const clientId = envCid2 || repo.getSetting("gmail_client_id", "");
+    const clientSecret = envSec2 || repo.getSecret("gmail_client_secret");
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
     try {
       const resp = await fetch("https://oauth2.googleapis.com/token", {

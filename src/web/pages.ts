@@ -76,7 +76,7 @@ export function kindLabel(kind: string): string {
 
 // ── Login ──────────────────────────────────────────────────────────────────
 
-export function loginPage(error?: string, theme?: Theme, institution = "Organization", loginCsrf?: string, okMsg?: string): string {
+export function loginPage(error?: string, theme?: Theme, institution = "Organization", loginCsrf?: string, okMsg?: string, googleEnabled = false): string {
   return layout({
     title: `Enter the workspace | ${institution}`,
     institution,
@@ -90,6 +90,7 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
   <p class="sub center">${esc(institution)} · Case operations, considered clearly</p>
   ${okMsg ? `<div class="flash ok" style="position:static;margin-bottom:14px">${esc(okMsg)}</div>` : ""}
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
+  ${googleEnabled ? `<a class="btn" href="/auth/google" style="width:100%;background:#fff;color:#1f1f1f;border:1px solid #dadce0;box-shadow:none;display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.2l6.7-6.7C35.8 2.4 30.3 0 24 0 14.6 0 6.3 5.4 2.1 13.3l7.8 6.1C12 13.5 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4H24v8.5h12.4c-.5 2.6-2.1 4.8-4.4 6.2l7.8 6.1c4.5-4.2 7.1-10.4 7.1-17.9z"/><path fill="#FBBC05" d="M9.9 28.2c-.4-1.2-.6-2.5-.6-3.7s.2-2.5.6-3.7l-7.8-6.1C.7 17.8 0 20.8 0 24s.7 6.2 2.1 9.3l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.6l-7.8-6.1c-2.1 1.4-4.8 2.3-7.7 2.3-5.8 0-10.8-3.9-12.5-9.2l-7.8 6.1C6.3 42.6 14.6 48 24 48z"/></svg> Continue with Google</a><div style="display:flex;align-items:center;gap:12px;margin:10px 0 14px"><div style="flex:1;height:1px;background:var(--line)"></div><span class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-size:11px">or with your username</span><div style="flex:1;height:1px;background:var(--line)"></div></div>` : ""}
   <form method="post" action="/login">
     ${loginCsrf ? `<input type="hidden" name="_lcsrf" value="${esc(loginCsrf)}">` : ""}
     <label>Username</label>
@@ -99,7 +100,7 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
     <p style="margin-top:18px"><button class="btn" style="width:100%">Enter the workspace to the console</button></p>
   </form>
   <p class="small center" style="margin-top:14px"><a href="/reset-password">Forgot your password? Request a new access code from your administrator.</a></p>
-  <p class="small muted center">Access is entrusted by your administrator.</p>
+  <p class="small muted center">${googleEnabled ? `Or type your Gmail — if it\'s linked, Google will sign you right in.` : `Access is entrusted by your administrator.`}</p>
 </div>`,
   });
 }
@@ -2250,28 +2251,42 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
     ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingGmailCredentials(repo).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
     : ""}
   <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
-    <li>In <b>Google Cloud Console</b> (console.cloud.google.com) create or pick a project for the case intake mailbox.</li>
+    <li><b>EASY:</b> if your admin set <span class="mono">GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET</span> in the environment, just press <b>Connect with Google…</b> — sign in as the intake Gmail and approve. No console steps needed. Otherwise:</li>
+  <div class="card" style="background:#f0fdf4;border-color:#bbf7d0;margin-bottom:14px;padding:16px 18px">
+    <b style="color:#166534">✓ One-click connect ready</b> — type the Gmail address below, press <b>Connect with Google</b>, sign in as that Gmail and approve <span class="mono">gmail.readonly</span>+<span class="mono">gmail.send</span>. That's it — no Cloud project per user.
+  </div>
+  <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
+    <li>Type the intake Gmail address below and save.</li>
+    <li>Press <b>Connect with Google…</b> → pick that Gmail → <b>Allow</b>. The app requests only <span class="mono">gmail.readonly</span> (read) + <span class="mono">gmail.send</span> (send as you) — never delete/label.</li>
+    <li>Done — mail syncs every minute. Test with “Test connection”.</li>
+  </ol>
+  <details class="small muted" style="margin-bottom:14px"><summary>First-time deploy setup (operator only, once)</summary>
+  <ol class="small" style="margin:8px 0 0 18px;line-height:1.7">
+    <li>In <b>Google Cloud Console</b> (console.cloud.google.com) create or pick ONE project for this deploy.</li>
     <li><b>APIs &amp; Services → Library</b>: enable the <b>Gmail API</b>.</li>
     <li><b>APIs &amp; Services → Credentials → Create credentials → OAuth client ID</b>, application type <b>Web application</b>.</li>
     <li>Under <b>Authorised redirect URIs</b> add exactly this address (copy it — Google rejects placeholders such as <span class="mono">0.0.0.0</span>):<br><input class="mono" style="width:100%;margin-top:4px" readonly value="${esc(gmailRedirectUri ?? "")}" onclick="this.select()"></li>
     <li>Paste the <b>Client ID</b> and <b>Client secret</b> below, save, then press <b>Connect with Google…</b> and approve. Exactly two scopes are requested — <span class="mono">gmail.readonly</span> (read this mailbox) and <span class="mono">gmail.send</span> (send as it). Nothing else: the app cannot delete, label, move or mark mail as read, and it never asks for the broader <span class="mono">gmail.modify</span>.</li>
-    <li>No OAuth client of your own? Use the <b>OAuth Playground</b> (developers.google.com/oauthplayground) with your own client ID and the same two scopes (<span class="mono">gmail.readonly</span> + <span class="mono">gmail.send</span>), then paste the resulting refresh token into the advanced field.</li>
-  </ol>
+    <li>Prefer manual? Paste a refresh token from OAuth Playground into Advanced → Refresh token.</li>
+  </ol></details>
   <form method="post" action="/settings/gmail/credentials">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      <div><label>Gmail address</label><input type="email" name="gmail_address" value="${esc(gAddress)}" placeholder="case intake@institution.ac.ke"></div>
-      <div><label>OAuth client ID</label><input type="text" name="gmail_client_id" value="${esc(gClientId)}" placeholder="…apps.googleusercontent.com"></div>
+      <div style="flex:1.5"><label>Gmail address to connect</label><input type="email" name="gmail_address" value="${esc(gAddress)}" placeholder="intake@yourcompany.com" required></div>
+      <div style="flex:0;align-self:flex-end"><button class="btn ghost">Save</button></div>
+      <div style="flex:0;align-self:flex-end"><a class="btn" href="/settings/gmail/connect" style="background:#1a73e8;color:#fff;border-color:#1a73e8">Connect with Google…</a></div>
+    </div>
+    <p class="small muted" style="margin:6px 0 0">Just enter the Gmail, save, then Connect — you'll sign into Google as that address and approve. No client ID to paste.</p>
+    <details class="small muted" style="margin-top:10px"><summary>Advanced: manual OAuth / custom redirect</summary>
+    <div class="formrow" style="margin-top:8px">
+      <div><label>OAuth client ID (only if not using env GOOGLE_CLIENT_ID)</label><input type="text" name="gmail_client_id" value="${esc(gClientId)}" placeholder="…apps.googleusercontent.com"></div>
       <div><label>OAuth client secret</label><input type="password" name="gmail_client_secret" value="" placeholder="${gClientSecret ? "saved — enter a new value to replace" : "GOCSPX-…"}" autocomplete="new-password"></div>
     </div>
-    <div class="formrow" style="margin-top:10px">
-      <div style="flex:2"><label>Public base URL <span class="muted small">(advanced | only for reverse proxy / HTTPS deployments)</span></label><input type="text" name="gmail_public_base_url" value="${esc(settings["gmail_public_base_url"] ?? "")}" placeholder="https://cases.example.ac.ke"></div>
-      <div style="flex:2"><label>Refresh token (advanced — OAuth Playground / manual) ${gRefresh ? "<span class='muted small'>(saved)</span>" : ""}</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
+    <div class="formrow" style="margin-top:8px">
+      <div style="flex:2"><label>Public base URL (reverse proxy only)</label><input type="text" name="gmail_public_base_url" value="${esc(settings["gmail_public_base_url"] ?? "")}" placeholder="https://cases.example.ac.ke"></div>
+      <div style="flex:2"><label>Refresh token (manual)</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <button class="btn ghost">Save credentials</button>
-      ${gClientId && (gClientSecret || gRefresh) ? `<a class="btn" href="/settings/gmail/connect">Connect with Google…</a>` : ""}
-    </div>
+    </details>
   </form>
   ${connected ? `
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
@@ -2366,6 +2381,12 @@ ${msg ? `<div class="flash ok" style="position:static;margin-bottom:16px">${esc(
     </select></div>
     <div style="flex:0"><button class="btn">Apply theme</button></div>
   </form>
+</div>
+
+<div class="card" id="google">
+  <h2>Google account <span class="small muted" style="text-transform:none;letter-spacing:0">— one-click sign in</span></h2>
+  <p class="small muted" style="margin-top:-6px">Link your Gmail so you can sign in with Google — no password to remember. Just click “Continue with Google” on the login page.</p>
+  ${(c as any).googleEmail ? `<p class="small">Linked as <b>${esc((c as any).googleEmail)}</b></p><form method="post" action="/auth/google/unlink" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger small">Unlink Google</button></form>` : `<p class="small muted">Not linked yet.</p><a class="btn" href="/auth/google?intent=link">Link your Google account</a>`}
 </div>
 
 <div class="card" id="role">
