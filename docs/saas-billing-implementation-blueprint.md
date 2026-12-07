@@ -1,6 +1,6 @@
 # Project-AA billing implementation and launch runbook
 
-**Reviewed:** 6 December 2026  
+**Reviewed:** 6 December 2026
 **Repository status:** implemented for deterministic/mocked provider testing; not live-activated.
 
 The offer is **7 days free, then KES 7,500/month**, with no separate pilot fee. Enforcement remains `off` by default. This runbook describes what is now in this branch and what must happen before any real merchant is charged.

@@ -324,4 +324,3 @@ describe("Paystack billing lifecycle", () => {
     expect(billing.listPayments(organizationId)).toMatchObject([{ kind: "card_setup", amount_minor: 300, status: "refunded" }]);
   });
 });
-

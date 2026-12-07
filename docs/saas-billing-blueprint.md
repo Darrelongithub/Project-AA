@@ -1,8 +1,8 @@
 # Project-AA paid SaaS: research and delivery blueprint
 
-**Research checked:** 6 December 2026. Payment-provider features and Kenyan regulatory requirements can change; re-verify with the provider and qualified Kenyan counsel before launch.  
-**Implementation status:** billing is implemented for deterministic/mocked provider testing, but not live-activated. This document began as the pre-implementation research snapshot; statements below that describe the repository before the billing work are historical. Use [`saas-billing-implementation-blueprint.md`](saas-billing-implementation-blueprint.md) for current behavior, configuration, known limits and launch gates.  
-**Owner-selected terms:** 7-day free trial, then KES 7,500/month; no separate pilot fee. The Kenya card setup transparently discloses a KES 3 verification debit/refund request; do not describe card setup as a zero-charge flow.  
+**Research checked:** 6 December 2026. Payment-provider features and Kenyan regulatory requirements can change; re-verify with the provider and qualified Kenyan counsel before launch.
+**Implementation status:** billing is implemented for deterministic/mocked provider testing, but not live-activated. This document began as the pre-implementation research snapshot; statements below that describe the repository before the billing work are historical. Use [`saas-billing-implementation-blueprint.md`](saas-billing-implementation-blueprint.md) for current behavior, configuration, known limits and launch gates.
+**Owner-selected terms:** 7-day free trial, then KES 7,500/month; no separate pilot fee. The Kenya card setup transparently discloses a KES 3 verification debit/refund request; do not describe card setup as a zero-charge flow.
 **Logic QA:** see [`saas-billing-logic-review.md`](saas-billing-logic-review.md) for current verified behavior and remaining pre-launch risks.
 
 ## Executive recommendation
