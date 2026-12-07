@@ -50,6 +50,9 @@ export async function beginBillingCheckout(input: {
   const billing = new BillingRepository(input.repo.db);
   const currentSubscription = billing.get(input.organizationId);
   if (!currentSubscription) throw new PaystackError("Billing record is missing", "billing_record_missing");
+  if (currentSubscription.entitlement_revoked_at) {
+    throw new PaystackError("Subscription entitlement has been revoked; operator review is required", "entitlement_revoked");
+  }
   if (input.purpose === "manual_recovery") {
     const entitlement = billingAccess(currentSubscription, now);
     if (currentSubscription.status !== "payment_failed" || currentSubscription.cancel_at_period_end || entitlement.decision === "full_access") {
@@ -88,20 +91,45 @@ export async function beginBillingCheckout(input: {
   }
 }
 
+function primitiveId(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
 export function paystackEventId(event: string, data: Record<string, unknown>): string {
-  const reference = typeof data.reference === "string" ? data.reference : "unknown";
-  const id = data.id ?? data.refund_reference ?? "no-id";
-  return `${event}:${id}:${reference}`.slice(0, 190);
+  const reference =
+    primitiveId(data.reference) ??
+    primitiveId(data.transaction_reference) ??
+    "unknown";
+  const id = primitiveId(data.id) ?? primitiveId(data.refund_reference) ?? "no-id";
+  const raw = `${event}:${id}:${reference}`;
+  if (raw.length <= 190) return raw;
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 32);
+  return `${raw.slice(0, 157)}:${digest}`;
 }
 
 function metadataObject(value: PaystackTransaction["metadata"]): Record<string, unknown> {
   if (typeof value === "string") {
     try {
       const parsed: unknown = JSON.parse(value);
-      return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
     } catch { return {}; }
   }
-  return value && typeof value === "object" ? value : {};
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function parsePositiveInt(value: unknown): number | null {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+function normalizeEmail(value: string): string {
+  return value.trim().normalize("NFC").toLowerCase();
 }
 
 function addMonth(dateIso: string): string {
@@ -114,10 +142,10 @@ function addMonth(dateIso: string): string {
 
 function assertAttemptMetadata(transaction: PaystackTransaction, attempt: BillingCheckoutAttempt): void {
   const metadata = metadataObject(transaction.metadata);
-  if (Number(metadata.billing_org_id) !== attempt.organization_id || metadata.billing_attempt !== attempt.purpose || metadata.billing_terms !== attempt.consent_version) {
+  if (parsePositiveInt(metadata.billing_org_id) !== attempt.organization_id || metadata.billing_attempt !== attempt.purpose || metadata.billing_terms !== attempt.consent_version) {
     throw new PaystackError("Payment metadata does not match the stored checkout intent", "checkout_metadata_mismatch");
   }
-  if (transaction.customer.email.toLowerCase() !== attempt.billing_email.toLowerCase()) {
+  if (normalizeEmail(transaction.customer.email) !== normalizeEmail(attempt.billing_email)) {
     throw new PaystackError("Payment email does not match the billing intent", "checkout_customer_mismatch");
   }
 }
@@ -150,8 +178,11 @@ async function processVerifiedTransaction(
           const refundState = await provider.refundTransaction(transaction.reference, CARD_VERIFICATION_MINOR);
           billing.markCheckoutRefunded(BILLING_PROVIDER, transaction.reference, refundState);
         } catch (error) {
-          if (error instanceof PaystackError && !error.retryable) billing.markCheckoutRefundNeedsAttention(BILLING_PROVIDER, transaction.reference);
-          else billing.retrySetupRefund(BILLING_PROVIDER, transaction.reference);
+          if (error instanceof PaystackError && !error.retryable && !isProviderCredentialError(error)) {
+            billing.markCheckoutRefundNeedsAttention(BILLING_PROVIDER, transaction.reference);
+          } else {
+            billing.retrySetupRefund(BILLING_PROVIDER, transaction.reference);
+          }
         }
       }
       return { outcome: "card_not_reusable" as const, organizationId: attempt.organization_id };
@@ -173,44 +204,43 @@ async function processVerifiedTransaction(
         const refundState = await provider.refundTransaction(transaction.reference, CARD_VERIFICATION_MINOR);
         billing.markCheckoutRefunded(BILLING_PROVIDER, transaction.reference, refundState);
       } catch (error) {
-        if (error instanceof PaystackError && !error.retryable) billing.markCheckoutRefundNeedsAttention(BILLING_PROVIDER, transaction.reference);
-        else billing.retrySetupRefund(BILLING_PROVIDER, transaction.reference);
+        if (error instanceof PaystackError && !error.retryable && !isProviderCredentialError(error)) {
+          billing.markCheckoutRefundNeedsAttention(BILLING_PROVIDER, transaction.reference);
+        } else {
+          billing.retrySetupRefund(BILLING_PROVIDER, transaction.reference);
+        }
         log(`billing_refund_deferred organizationId=${completed.organizationId}`, "warn");
       }
     }
-    return { outcome: completed.newlyStartedTrial ? "trial_started" : "card_updated", organizationId: completed.organizationId };
+    return { outcome: completed.startedTrialByAttempt ? "trial_started" : "card_updated", organizationId: completed.organizationId };
   }
 
   const subscription = billing.get(attempt.organization_id);
   if (!subscription) throw new PaystackError("Billing subscription no longer exists", "billing_record_missing");
   // The owner can update their billing email/card in the recovery checkout.
-  // The stored checkout intent already binds the verified transaction to this
-  // tenant, exact amount and billing email, so a new provider customer code is
-  // valid here and must replace the old card's authorization.
-  if (transaction.authorization.reusable && transaction.authorization.authorization_code) {
-    billing.storeVerifiedAuthorization({
-      organizationId: attempt.organization_id,
-      provider: BILLING_PROVIDER,
-      customerReference: transaction.customer.customer_code,
-      encryptedAuthorization: encryptBillingSecret(transaction.authorization.authorization_code),
-      cardBrand: transaction.authorization.brand ?? transaction.authorization.card_type ?? null,
-      cardLast4: transaction.authorization.last4 ?? null,
-      verifiedAt: transaction.paid_at,
-    });
-  } else {
-    // Never keep auto-charging the previous card after a customer pays recovery
-    // with a new method that the provider says is not reusable.
-    billing.storeNonReusableAuthorization({
-      organizationId: attempt.organization_id,
-      provider: BILLING_PROVIDER,
-      customerReference: transaction.customer.customer_code,
-      cardBrand: transaction.authorization.brand ?? transaction.authorization.card_type ?? null,
-      cardLast4: transaction.authorization.last4 ?? null,
-      verifiedAt: transaction.paid_at,
-    });
-  }
-  const start = subscription.current_period_end && Date.parse(subscription.current_period_end) > Date.now()
-    ? subscription.current_period_end : transaction.paid_at;
+  // Apply the card update atomically inside applyVerifiedPayment so replays or
+  // rejected payments (e.g. revoked entitlements) never overwrite newer cards.
+  const authorizationUpdate = transaction.authorization.reusable && transaction.authorization.authorization_code
+    ? {
+        reusable: true as const,
+        customerReference: transaction.customer.customer_code,
+        encryptedAuthorization: encryptBillingSecret(transaction.authorization.authorization_code),
+        cardBrand: transaction.authorization.brand ?? transaction.authorization.card_type ?? null,
+        cardLast4: transaction.authorization.last4 ?? null,
+        verifiedAt: transaction.paid_at,
+      }
+    : {
+        reusable: false as const,
+        customerReference: transaction.customer.customer_code,
+        cardBrand: transaction.authorization.brand ?? transaction.authorization.card_type ?? null,
+        cardLast4: transaction.authorization.last4 ?? null,
+        verifiedAt: transaction.paid_at,
+      };
+  const start = subscription.current_period_verified &&
+      subscription.current_period_end &&
+      Date.parse(subscription.current_period_end) > Date.now()
+    ? subscription.current_period_end
+    : transaction.paid_at;
   const periodStart = new Date(start).toISOString();
   const periodEnd = addMonth(periodStart);
   const eventId = options.eventId ?? `callback:${transaction.reference}:${transaction.id}`;
@@ -228,9 +258,10 @@ async function processVerifiedTransaction(
     periodEnd,
     paidAt: transaction.paid_at,
     eventId,
+    authorizationUpdate,
+    completeCheckoutAttempt: true,
     ...(bodySha256 ? { bodySha256 } : {}),
   });
-  billing.markCheckoutCompleted(BILLING_PROVIDER, transaction.reference);
   return { outcome: applied ? "payment_applied" : "already_processed", organizationId: attempt.organization_id };
 }
 
@@ -294,13 +325,32 @@ export async function handlePaystackWebhook(repo: Repo, rawBody: Buffer, signatu
       return { duplicate: false, outcome: "failure_recorded" };
     }
     if (["refund.pending", "refund.processing", "refund.processed", "refund.failed", "refund.needs-attention"].includes(webhook.event)) {
-      const reference = typeof webhook.data.transaction_reference === "string" ? webhook.data.transaction_reference :
-        typeof webhook.data.reference === "string" ? webhook.data.reference : "";
-      if (reference) {
-        if (webhook.event === "refund.processed") billing.markCheckoutRefunded(BILLING_PROVIDER, reference, "processed");
-        else if (webhook.event === "refund.failed") billing.markCheckoutRefunded(BILLING_PROVIDER, reference, "failed");
-        else if (webhook.event === "refund.needs-attention") billing.markCheckoutRefundNeedsAttention(BILLING_PROVIDER, reference);
-        else billing.markCheckoutRefunded(BILLING_PROVIDER, reference, "pending");
+      const reference = typeof webhook.data.transaction_reference === "string" && webhook.data.transaction_reference.trim()
+        ? webhook.data.transaction_reference.trim()
+        : typeof webhook.data.reference === "string" && webhook.data.reference.trim()
+          ? webhook.data.reference.trim()
+          : "";
+      if (!reference) throw new PaystackError("Refund webhook is missing its reference", "invalid_webhook");
+      const updateOutcome = webhook.event === "refund.processed"
+        ? billing.markCheckoutRefunded(BILLING_PROVIDER, reference, "processed")
+        : webhook.event === "refund.failed"
+          ? billing.markCheckoutRefunded(BILLING_PROVIDER, reference, "failed")
+          : webhook.event === "refund.needs-attention"
+            ? billing.markCheckoutRefundNeedsAttention(BILLING_PROVIDER, reference)
+            : billing.markCheckoutRefunded(BILLING_PROVIDER, reference, "pending");
+      if (updateOutcome === "before_charge") {
+        throw new PaystackError("Refund event arrived before verified card setup", "refund_before_charge", true);
+      }
+      if (updateOutcome === "not_card_setup") {
+        const orgId = billing.recordPlanRefundNotice(BILLING_PROVIDER, reference, webhook.event);
+        log(`billing_plan_refund_review organizationId=${orgId ?? "unknown"} event=${webhook.event}`, "warn");
+        billing.finishWebhookEvent(BILLING_PROVIDER, eventId, "ignored");
+        return { duplicate: false, outcome: "ignored" };
+      }
+      if (updateOutcome === "not_found") {
+        log(`billing_refund_unknown_reference event=${webhook.event}`, "warn");
+        billing.finishWebhookEvent(BILLING_PROVIDER, eventId, "ignored");
+        return { duplicate: false, outcome: "ignored" };
       }
       billing.finishWebhookEvent(BILLING_PROVIDER, eventId, "processed");
       return { duplicate: false, outcome: "refund_updated" };
@@ -322,6 +372,7 @@ function applyVerifiedRenewal(
 ): boolean {
   const subscription = billing.get(details.organization_id);
   if (!subscription || !details.expected_customer_ref ||
+      tx.status !== "success" || tx.channel !== "card" ||
       tx.amount !== MONTHLY_AMOUNT_MINOR || tx.currency !== "KES" ||
       tx.customer.customer_code !== details.expected_customer_ref ||
       !tx.paid_at || !Number.isFinite(Date.parse(tx.paid_at)) ||
@@ -331,20 +382,21 @@ function applyVerifiedRenewal(
   if (details.kind !== "trial_conversion" && details.kind !== "monthly_renewal") {
     throw new PaystackError("Payment intent is not a recurring charge", "payment_intent_mismatch");
   }
-  const sameCurrentCardCustomer = tx.customer.customer_code === subscription.provider_customer_ref;
-  const sameCurrentAuthorization = subscription.provider_authorization_ciphertext === details.authorization_ciphertext;
-  if (tx.authorization.reusable && tx.authorization.authorization_code &&
-      sameCurrentCardCustomer && sameCurrentAuthorization) {
-    billing.storeVerifiedAuthorization({
-      organizationId: details.organization_id,
-      provider: BILLING_PROVIDER,
-      customerReference: tx.customer.customer_code,
-      encryptedAuthorization: encryptBillingSecret(tx.authorization.authorization_code),
-      cardBrand: tx.authorization.brand ?? tx.authorization.card_type ?? null,
-      cardLast4: tx.authorization.last4 ?? null,
-      verifiedAt: tx.paid_at,
-    });
-  }
+  const snapshot = {
+    customerReference: tx.customer.customer_code,
+    encryptedAuthorization: details.authorization_ciphertext,
+  };
+  const authorizationUpdate = tx.authorization.reusable && tx.authorization.authorization_code
+    ? {
+        reusable: true as const,
+        customerReference: tx.customer.customer_code,
+        encryptedAuthorization: encryptBillingSecret(tx.authorization.authorization_code),
+        cardBrand: tx.authorization.brand ?? tx.authorization.card_type ?? null,
+        cardLast4: tx.authorization.last4 ?? null,
+        verifiedAt: tx.paid_at,
+        requireCurrentSnapshot: snapshot,
+      }
+    : undefined;
   return billing.applyVerifiedPayment({
     organizationId: details.organization_id,
     provider: BILLING_PROVIDER,
@@ -357,6 +409,7 @@ function applyVerifiedRenewal(
     periodEnd: details.period_end,
     paidAt: tx.paid_at,
     eventId,
+    ...(authorizationUpdate ? { authorizationUpdate } : {}),
     ...(bodySha256 ? { bodySha256 } : {}),
   });
 }
@@ -371,12 +424,68 @@ function isDefinitiveChargeRejection(error: unknown): error is PaystackError {
   return error instanceof PaystackError && (error.code === "http_400" || error.code === "http_422");
 }
 
-async function settlePendingRenewal(repo: Repo, provider: PaystackClient, pending: ReturnType<BillingRepository["pendingPayments"]>[number]): Promise<void> {
+async function issueClaimedCharge(
+  billing: BillingRepository,
+  provider: PaystackClient,
+  details: { organization_id: number; email: string | null; authorization_ciphertext: string | null; amount_minor: number },
+  reference: string,
+  deferUntil: string,
+): Promise<void> {
+  if (!details.authorization_ciphertext || !details.email) {
+    billing.deferPaymentCheck(BILLING_PROVIDER, reference, deferUntil);
+    log(`billing_renewal_missing_charge_snapshot organizationId=${details.organization_id}`, "error");
+    return;
+  }
+  let authorizationCode: string;
+  try {
+    authorizationCode = decryptBillingSecret(details.authorization_ciphertext);
+  } catch {
+    billing.deferPaymentCheck(BILLING_PROVIDER, reference, deferUntil);
+    log(`billing_renewal_decrypt_failed organizationId=${details.organization_id}`, "error");
+    return;
+  }
+  // Record the charge attempt BEFORE calling Paystack so a mid-flight crash or
+  // concurrent process cannot issue a second debit on the same intent.
+  if (!billing.claimChargeAttempt(BILLING_PROVIDER, reference, deferUntil)) return;
+  try {
+    await provider.chargeAuthorization({
+      email: details.email,
+      authorizationCode,
+      amountMinor: details.amount_minor,
+      reference,
+    });
+  } catch (chargeError) {
+    if (isProviderCredentialError(chargeError)) {
+      billing.releaseUnauthenticatedChargeAttempt(BILLING_PROVIDER, reference, deferUntil);
+      log(`billing_provider_auth_deferred organizationId=${details.organization_id}`, "error");
+    } else if (isDefinitiveChargeRejection(chargeError)) {
+      // A provider-declared rejection of the debit itself is a definitive
+      // failure; a transport/409 result remains ambiguous and is reconciled.
+      billing.markPaymentFailed({
+        organizationId: details.organization_id,
+        provider: BILLING_PROVIDER,
+        reference,
+        failureCode: chargeError.code,
+        eventId: `charge-failed:${reference}`,
+      });
+    } else {
+      log(`billing_renewal_charge_deferred organizationId=${details.organization_id}`, "warn");
+    }
+  }
+}
+
+async function settlePendingRenewal(
+  repo: Repo,
+  provider: PaystackClient,
+  pending: ReturnType<BillingRepository["pendingPayments"]>[number],
+  now: Date,
+): Promise<void> {
   const billing = new BillingRepository(repo.db);
   const details = billing.chargeDetails(pending.provider, pending.provider_reference);
   if (!details) return;
+  const deferUntil = new Date(now.getTime() + 5 * 60_000).toISOString();
   const defer = (level: "warn" | "error" = "warn"): void => {
-    billing.deferPaymentCheck(BILLING_PROVIDER, pending.provider_reference, new Date(Date.now() + 5 * 60_000).toISOString());
+    billing.deferPaymentCheck(BILLING_PROVIDER, pending.provider_reference, deferUntil);
     log(`billing_renewal_verify_deferred organizationId=${details.organization_id}`, level);
   };
 
@@ -393,38 +502,48 @@ async function settlePendingRenewal(repo: Repo, provider: PaystackClient, pendin
     }
 
     // A reference that is still absent can be charged only if no charge request
-    // has ever been issued for this intent. Repeating a debit after an ambiguous
-    // timeout/404 risks charging twice; retain the pending lock and reconcile.
+    // has ever been issued for this intent AND the live subscription is still
+    // eligible to be charged with this exact reusable authorization.
     if (error instanceof PaystackError && error.code === "http_404" && details.attempt_count === 0) {
-      if (!details.authorization_ciphertext || !details.email) {
-        defer();
+      const sub = billing.get(details.organization_id);
+      const expectedPeriodStart = !sub
+        ? null
+        : details.kind === "trial_conversion"
+          ? (!sub.current_period_verified ? sub.trial_ends_at : null)
+          : (sub.current_period_verified ? sub.current_period_end : null);
+      const periodMatches = Boolean(
+        expectedPeriodStart &&
+        details.period_start &&
+        Date.parse(expectedPeriodStart) === Date.parse(details.period_start),
+      );
+      if (!sub || sub.cancel_at_period_end || sub.entitlement_revoked_at || sub.status !== "payment_pending" || !periodMatches) {
+        const failureCode = sub?.cancel_at_period_end
+          ? "canceled_before_charge"
+          : sub?.entitlement_revoked_at
+            ? "revoked_before_charge"
+            : "superseded_before_charge";
+        billing.markPaymentFailed({
+          organizationId: details.organization_id,
+          provider: BILLING_PROVIDER,
+          reference: pending.provider_reference,
+          failureCode,
+          eventId: `void-uncharged:${pending.provider_reference}`,
+        });
         return;
       }
-      try {
-        const authorizationCode = decryptBillingSecret(details.authorization_ciphertext);
-        await provider.chargeAuthorization({ email: details.email, authorizationCode, amountMinor: details.amount_minor, reference: pending.provider_reference });
-        billing.markChargeAttempt(BILLING_PROVIDER, pending.provider_reference, new Date(Date.now() + 5 * 60_000).toISOString());
-      } catch (chargeError) {
-        if (isProviderCredentialError(chargeError)) {
-          defer("error");
-          log(`billing_provider_auth_deferred organizationId=${details.organization_id}`, "error");
-        } else if (isDefinitiveChargeRejection(chargeError)) {
-          // A provider-declared rejection of the debit itself is a definitive
-          // failure; a transport/409 result remains ambiguous and is reconciled.
-          billing.markPaymentFailed({ organizationId: details.organization_id, provider: BILLING_PROVIDER,
-            reference: pending.provider_reference, failureCode: chargeError.code, eventId: `charge-failed:${pending.provider_reference}` });
-        } else {
-          billing.markChargeAttempt(BILLING_PROVIDER, pending.provider_reference, new Date(Date.now() + 5 * 60_000).toISOString());
-          log(`billing_renewal_charge_deferred organizationId=${details.organization_id}`, "warn");
-        }
+      if (!sub.card_auth_reusable || !sub.provider_authorization_ciphertext || sub.provider_authorization_ciphertext !== details.authorization_ciphertext) {
+        defer("error");
+        log(`billing_renewal_authorization_changed organizationId=${details.organization_id}`, "error");
+        return;
       }
+      await issueClaimedCharge(billing, provider, details, pending.provider_reference, deferUntil);
       return;
     }
 
     // Any non-terminal verification result—including repeated 404, malformed
     // provider responses, and temporary API failures—stays pending. Only a
     // verified failed/abandoned/reversed transaction may expose pay-again UI.
-    defer(isProviderCredentialError(error) ? "error" : "warn");
+    defer("warn");
     return;
   }
 
@@ -459,37 +578,22 @@ export async function runBillingSweep(repo: Repo, now = new Date()): Promise<voi
       const state = await provider.refundTransaction(reference, CARD_VERIFICATION_MINOR);
       billing.markCheckoutRefunded(p, reference, state);
     } catch (error) {
-      if (error instanceof PaystackError && !error.retryable) billing.markCheckoutRefundNeedsAttention(p, reference);
-      else billing.retrySetupRefund(p, reference);
+      if (error instanceof PaystackError && !error.retryable && !isProviderCredentialError(error)) {
+        billing.markCheckoutRefundNeedsAttention(p, reference);
+      } else {
+        billing.retrySetupRefund(p, reference);
+      }
     }
   }
+  const deferUntil = new Date(now.getTime() + 5 * 60_000).toISOString();
   for (const due of billing.dueSubscriptions(now.toISOString())) {
     const claim = billing.claimDueCharge({ organizationId: due.organization_id, reference: `pa_${randomUUID().replace(/-/g, "")}`, dueAt: now.toISOString() });
     if (!claim?.claimed) continue;
     const pending = billing.chargeDetails(claim.provider, claim.reference);
     if (!pending) continue;
-    if (!pending.authorization_ciphertext || !pending.email) {
-      billing.deferPaymentCheck(claim.provider, claim.reference, new Date(now.getTime() + 5 * 60_000).toISOString());
-      log(`billing_renewal_missing_charge_snapshot organizationId=${pending.organization_id}`, "error");
-      continue;
-    }
-    try {
-      const authorizationCode = decryptBillingSecret(pending.authorization_ciphertext);
-      await provider.chargeAuthorization({ email: pending.email, authorizationCode, amountMinor: pending.amount_minor, reference: claim.reference });
-      billing.markChargeAttempt(claim.provider, claim.reference, new Date(now.getTime() + 5 * 60_000).toISOString());
-    } catch (error) {
-      if (isProviderCredentialError(error)) {
-        billing.deferPaymentCheck(claim.provider, claim.reference, new Date(now.getTime() + 5 * 60_000).toISOString());
-        log(`billing_provider_auth_deferred organizationId=${pending.organization_id}`, "error");
-      } else if (isDefinitiveChargeRejection(error)) {
-        billing.markPaymentFailed({ organizationId: pending.organization_id, provider: claim.provider,
-          reference: claim.reference, failureCode: error.code, eventId: `charge-failed:${claim.reference}` });
-      } else {
-        billing.markChargeAttempt(claim.provider, claim.reference, new Date(now.getTime() + 5 * 60_000).toISOString());
-      }
-    }
+    await issueClaimedCharge(billing, provider, pending, claim.reference, deferUntil);
   }
   for (const pending of billing.pendingPayments(now.toISOString())) {
-    if (pending.provider === BILLING_PROVIDER) await settlePendingRenewal(repo, provider, pending);
+    if (pending.provider === BILLING_PROVIDER) await settlePendingRenewal(repo, provider, pending, now);
   }
 }

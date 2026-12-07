@@ -25,9 +25,12 @@ export function decryptBillingSecret(envelopeText: string): string {
   const key = keyFromEnvironment();
   let envelope: unknown;
   try { envelope = JSON.parse(envelopeText); } catch { throw new Error("Stored billing authorization is malformed"); }
-  if (!envelope || typeof envelope !== "object") throw new Error("Stored billing authorization is malformed");
-  const e = envelope as { v?: number; iv?: string; tag?: string; ciphertext?: string };
-  if (e.v !== 1 || !e.iv || !e.tag || !e.ciphertext) throw new Error("Stored billing authorization version is unsupported");
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) throw new Error("Stored billing authorization is malformed");
+  const e = envelope as { v?: unknown; iv?: unknown; tag?: unknown; ciphertext?: unknown };
+  if (e.v !== 1) throw new Error("Stored billing authorization version is unsupported");
+  if (typeof e.iv !== "string" || !e.iv || typeof e.tag !== "string" || !e.tag || typeof e.ciphertext !== "string" || !e.ciphertext) {
+    throw new Error("Stored billing authorization is malformed");
+  }
   const iv = Buffer.from(e.iv, "base64");
   const tag = Buffer.from(e.tag, "base64");
   const ciphertext = Buffer.from(e.ciphertext, "base64");

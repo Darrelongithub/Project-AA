@@ -86,11 +86,17 @@ export class PaystackClient {
     const data = asRecord(json.data);
     const customer = asRecord(data.customer);
     const authorization = asRecord(data.authorization);
+    const rawId = data.id;
+    const id = typeof rawId === "number"
+      ? rawId
+      : typeof rawId === "string" && /^\d+$/.test(rawId)
+        ? Number(rawId)
+        : Number.NaN;
     const transaction: PaystackTransaction = {
-      id: Number(data.id),
+      id,
       reference: asString(data.reference) ?? "",
       status: asString(data.status) ?? "",
-      amount: Number(data.amount),
+      amount: typeof data.amount === "number" ? data.amount : Number.NaN,
       currency: asString(data.currency) ?? "",
       paid_at: asString(data.paid_at),
       channel: asString(data.channel) ?? "",
@@ -107,9 +113,11 @@ export class PaystackClient {
         exp_month: asString(authorization.exp_month) ?? undefined,
         exp_year: asString(authorization.exp_year) ?? undefined,
       },
-      metadata: typeof data.metadata === "string" || (data.metadata && typeof data.metadata === "object") ? data.metadata as Record<string, unknown> | string : null,
+      metadata: typeof data.metadata === "string" || (data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata))
+        ? data.metadata as Record<string, unknown> | string
+        : null,
     };
-    if (transaction.reference !== reference || !Number.isSafeInteger(transaction.id) || !transaction.customer.customer_code) {
+    if (transaction.reference !== reference || !Number.isSafeInteger(transaction.id) || transaction.id <= 0 || !transaction.customer.customer_code) {
       throw new PaystackError("Paystack verification response did not match the reference", "verification_mismatch");
     }
     return transaction;
@@ -133,8 +141,9 @@ export class PaystackClient {
     const data = asRecord(json.data);
     const status = asString(data.status);
     if (status === "processed" || status === "success") return "processed";
-    if (status === "pending" || status === "ongoing") return "pending";
-    throw new PaystackError("Paystack did not accept the card verification refund", "refund_not_accepted", true);
+    if (status === "pending" || status === "ongoing" || status === "processing") return "pending";
+    const retryable = status !== "failed" && status !== "needs-attention";
+    throw new PaystackError("Paystack did not accept the card verification refund", "refund_not_accepted", retryable);
   }
 
   verifyWebhookSignature(rawBody: Buffer, signature: string | undefined): boolean {
@@ -172,7 +181,9 @@ export function parsePaystackWebhook(rawBody: Buffer): { event: string; data: Re
   let parsed: unknown;
   try { parsed = JSON.parse(rawBody.toString("utf8")); } catch { throw new PaystackError("Malformed Paystack webhook", "invalid_webhook"); }
   const event = asRecord(parsed);
-  if (typeof event.event !== "string" || !event.data || typeof event.data !== "object") throw new PaystackError("Malformed Paystack webhook", "invalid_webhook");
+  if (typeof event.event !== "string" || !event.event.trim() || !event.data || typeof event.data !== "object" || Array.isArray(event.data)) {
+    throw new PaystackError("Malformed Paystack webhook", "invalid_webhook");
+  }
   return { event: event.event, data: asRecord(event.data) };
 }
 

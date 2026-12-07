@@ -11,6 +11,8 @@ import { FAVICON_BASE64, LOGO_BASE64, LOGO_WHITE_BASE64 } from "./logo";
 import { FONT_MANROPE_WOFF2 } from "./fonts";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { Repo } from "../db/repo";
+import { BillingRepository } from "../db/billing";
+import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { mountBillingRoutes } from "./billing-routes";
 import { DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import type { PipelineContext } from "../pipeline/adapters";
@@ -124,7 +126,10 @@ export function createApp(deps: WebDeps): Express {
   // endpoint's own 413 answer).
   const ingestPrefix = WEBHOOK_PATH_PREFIX.toLowerCase();
   const ownsOwnBody = (req: Request): boolean => req.path.toLowerCase().startsWith(ingestPrefix);
-  const ownsPaymentWebhook = (req: Request): boolean => req.path === "/billing/paystack/webhook";
+  const ownsPaymentWebhook = (req: Request): boolean => {
+    const p = req.path.toLowerCase();
+    return p === "/billing/paystack/webhook" || p === "/billing/paystack/webhook/";
+  };
   const skipIngestBody = (handler: RequestHandler): RequestHandler =>
     ((req, res, next) => (ownsOwnBody(req) || ownsPaymentWebhook(req) ? (next as () => void)() : handler(req, res, next))) as RequestHandler;
   app.use(skipIngestBody(express.urlencoded({ extended: true, limit: "2mb" })));
@@ -2963,10 +2968,15 @@ export function createApp(deps: WebDeps): Express {
     // to an applicant visible to this realm.
     const demo = req.staff!.demo ?? 0;
     const scope = repo.caseScopeFor(req.staff!);
+    const callerOrgId = organizationId(req);
     const visible = new Set(repo.allApplicants(demo, scope).map((a) => a.id));
     const rows = repo
       .recentAudit(10000)
-      .filter((r) => r.applicant_id === null || visible.has(r.applicant_id));
+      .filter((r) => {
+        if (r.applicant_id !== null) return visible.has(r.applicant_id);
+        const match = /^organization (\d+):/.exec(r.detail ?? "");
+        return !match || Number(match[1]) === callerOrgId;
+      });
     csv(res, "audit.csv", ["at", "actor", "event", "detail", "applicant_id"], rows.map((r) => [r.at, r.actor, r.event, r.detail, r.applicant_id]));
   });
 
@@ -3147,8 +3157,22 @@ export function runEscalationSweep(repo: Repo, escalationHours: number): number 
   // Callers pass it through envInt, so a corrupt value arrives as the documented
   // default, and 0 keeps the older “past its own SLA clock” rule.
   const overdue = repo.overdueCases(escalationHours);
+  const mode = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
+  const billing = mode === "off" ? null : new BillingRepository(repo.db);
+  const now = new Date();
   let n = 0;
   for (const a of overdue) {
+    if (billing) {
+      const tenantId = a.organization_id ?? 1;
+      const entitlement = billingAccess(billing.get(tenantId), now);
+      if (entitlement.decision !== "full_access") {
+        if (mode === "enforce") {
+          repo.audit(a.id, "system", "billing_escalation_blocked", `escalation skipped by billing enforcement (${entitlement.reason})`);
+          continue;
+        }
+        log(`billing_escalation_observed organizationId=${tenantId}`, "info");
+      }
+    }
     repo.escalate(a.id);
     repo.notify("escalation", `Case ${a.ref_number} has exceeded its response target.`, a.id);
     repo.audit(a.id, "system", "escalated", escalationHours > 0 ? `unhandled for over ${escalationHours} h (escalation window)` : "exceeded response target");

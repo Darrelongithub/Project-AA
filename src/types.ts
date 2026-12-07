@@ -565,7 +565,7 @@ export interface ProcessedCommon {
  * from an FK crash, and the type system now makes that access impossible.
  */
 export type ProcessResult = ProcessedCommon &
-  ({ skipped?: false; applicantId: number; refNumber?: string } | { skipped: true; applicantId: null; refNumber?: string });
+  ({ skipped?: false; applicantId: number; refNumber?: string } | { skipped: true; applicantId: null; refNumber?: string; skipReason?: "already_processed" | "billing_restricted" });
 
 export interface DecisionLogEntry {
   id?: number;
