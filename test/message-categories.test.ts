@@ -181,14 +181,15 @@ describe("the allow-list is tenant data, edited through real routes", () => {
     expect(repo.listEmailCategories(other.id).find((row) => row.key === "general_enquiry")).toBeUndefined();
   });
 
-  it("treats the model credential as installation-wide (head office only)", async () => {
+  it("treats the model credential as installation-wide, and REFUSES a tenant administrator", async () => {
     const other = repo.createOrganization({ name: "Hillcrest Cooperative", refPrefix: "HLC" });
     repo.createStaff("admin2", "Hillcrest Admin", hashPassword("admin2pass99"), "admin", false, other.id);
     boot();
     const other2 = await webLogin(base, "admin2", "admin2pass99");
     const res = await post("/settings/gemini", { gemini_api_key: "AIza-tenant-two", gemini_model: "gemini-test" }, other2);
-    expect(res.status).toBe(302);
-    expect(decodeURIComponent(res.headers.get("location") ?? "")).toMatch(/installation-wide/);
+    // `admin` over one workspace is not permission to rewrite the key that
+    // serves every workspace: the request is refused outright, not redirected.
+    expect(res.status).toBe(403);
     expect(repo.hasSecret("gemini_api_key", 1)).toBe(false);
     expect(repo.hasSecret("gemini_api_key", other.id)).toBe(false);
   });

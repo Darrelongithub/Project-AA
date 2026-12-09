@@ -8,7 +8,7 @@ import { openDb } from "../db/db";
 import { Repo } from "../db/repo";
 import { seedDefaults } from "../db/seed";
 import { buildAdapters, MockSender, type EmailSender, type PipelineContext } from "../pipeline/adapters";
-import { GmailClient } from "../ingestion/gmailClient";
+import { GmailSender } from "../ingestion/sender";
 import { runFollowUpSweep } from "../followups";
 
 async function main(): Promise<void> {
@@ -16,10 +16,15 @@ async function main(): Promise<void> {
   const repo = new Repo(openDb(cfg.dbPath));
   seedDefaults(repo, { live: cfg.mode === "live" });
 
+  // One sender for the whole installation, but every reminder leaves through
+  // the receiving case's OWN organization's mailbox. A customer without a
+  // connection gets its reminder held as a draft, not sent as somebody else.
   let sender: EmailSender = new MockSender();
-  if (cfg.mode === "live" && cfg.gmail) {
-    const gmail = new GmailClient(cfg.gmail);
-    sender = { delivers: true, send: (to, subject, body, threadId) => gmail.sendReply(to, subject, body, threadId) };
+  if (cfg.mode === "live") {
+    sender = new GmailSender({
+      repo,
+      envSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || undefined,
+    });
   }
   const ctx: PipelineContext = { repo, adapters: buildAdapters(cfg, sender, repo) };
   const sent = await runFollowUpSweep(repo, ctx);

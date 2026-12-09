@@ -62,7 +62,8 @@ describe("BUG-11 — a process template does not reword another tenant's intake"
     const r = repo();
     const org1 = r.createOrganization({ name: "One", refPrefix: "ONE" }).id;
     const org2 = r.createOrganization({ name: "Two", refPrefix: "TWO" }).id;
-    const before = r.getSetting("intake_hotwords", "");
+    // Each organization starts on the documented starter list, in its OWN row.
+    const before = intakeHotwordsFor(r, org1);
     expect(before).toBe(DEFAULT_SETTINGS.intake_hotwords);
 
     seedProcessTemplate(r, org2, "hiring");
@@ -70,31 +71,33 @@ describe("BUG-11 — a process template does not reword another tenant's intake"
     // Organization 1 reads exactly what it had.
     expect(intakeHotwordsFor(r, org1)).toBe(before);
     expect(intakeHotwordsFor(r, org1)).not.toMatch(/vacancy/);
-    // Organization 2 sees its own words, on top of the shared defaults.
+    // Organization 2 sees its own words, on top of the same starting list.
     expect(intakeHotwordsFor(r, org2)).toMatch(/vacancy/);
     expect(intakeHotwordsFor(r, org2)).toContain(before);
   });
 
-  it("addIntakeHotwords writes to the organization's own key", () => {
+  it("addIntakeHotwords writes to the organization's own row", () => {
     const r = repo();
-    addIntakeHotwords(r, 7, ["Banana", "banana", "Plantain"]);
-    expect(r.getSetting("intake_hotwords_7", "")).toBe("banana, plantain");
-    // de-duplicated, lowercased, and the shared key untouched
-    expect(r.getSetting("intake_hotwords", "")).toBe(DEFAULT_SETTINGS.intake_hotwords);
+    const other = r.createOrganization({ name: "Other", refPrefix: "OTH" }).id;
+    addIntakeHotwords(r, other, ["Banana", "banana", "Plantain"]);
+    // de-duplicated and lowercased
+    expect(r.getOrganizationSetting(other, "intake_hotwords")).toBe("banana, plantain");
+    // …and no OTHER organization picked up the new words.
+    const bystander = r.createOrganization({ name: "Bystander", refPrefix: "BYS" }).id;
+    expect(intakeHotwordsFor(r, bystander)).toBe(DEFAULT_SETTINGS.intake_hotwords);
   });
 });
 
 describe("BUG-10 — branding belongs to the organization that uploaded it", () => {
   it("organization 2 does not inherit organization 1's banner", () => {
     const r = repo();
-    // Organization 1 must exist first: it is the legacy single tenant whose
-    // uploads live under the un-suffixed key.
     const org1 = r.createOrganization({ name: "One", refPrefix: "ONE" }).id;
     const org2 = r.createOrganization({ name: "Two", refPrefix: "TWO" }).id;
     expect(org1).toBe(1);
     expect(org2).toBe(2);
-    r.setSetting("email_banner", PNG_1PX);
-    r.setSetting("email_banner_mime", "image/png");
+    // Uploaded the way the console does it: on the uploading organization.
+    setOrgSetting(r, "email_banner", org1, PNG_1PX);
+    setOrgSetting(r, "email_banner_mime", org1, "image/png");
 
     expect(emailBanner(r, 1)?.base64).toBe(PNG_1PX);
     // Organization 2 must fall through to its own logo / the default mark,
@@ -124,13 +127,19 @@ describe("BUG-10 — branding belongs to the organization that uploaded it", () 
     expect(organizationSignature(r, 1).name).toBe("Org One Signer");
   });
 
-  it("orgSetting reads the scoped key first and the legacy key only for organization 1", () => {
+  it("orgSetting reads ONLY the organization's own row — there is no shared fallback", () => {
     const r = repo();
+    const org = r.createOrganization({ name: "Scoped", refPrefix: "SCP" }).id;
+    // A value written installation-wide must never answer for a tenant: that
+    // shared-slot fallback is how branding leaked across customers before.
     r.setSetting("legacy_key", "global");
-    expect(orgSetting(r, "legacy_key", 1)).toBe("global");
-    expect(orgSetting(r, "legacy_key", 5)).toBe("");
-    r.setSetting("legacy_key_5", "scoped");
-    expect(orgSetting(r, "legacy_key", 5)).toBe("scoped");
+    expect(orgSetting(r, "legacy_key", org)).toBe("");
+    expect(orgSetting(r, "legacy_key", 1)).toBe("");
+    setOrgSetting(r, "legacy_key", org, "scoped");
+    expect(orgSetting(r, "legacy_key", org)).toBe("scoped");
+    // And an empty string means "cleared", not "fall back to something".
+    setOrgSetting(r, "legacy_key", org, "");
+    expect(orgSetting(r, "legacy_key", org)).toBe("");
   });
 });
 

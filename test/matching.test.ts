@@ -138,12 +138,14 @@ describe("idempotency", () => {
     // verdict is the point: the second claimant must be told to stand down
     // (test/matching.test used to exercise a fire-and-forget variant that no
     // production path could safely use — it is gone).
-    expect(repo.isProcessed("e1")).toBe(false);
-    expect(repo.claimProcessed("e1", "t1")).toBe(true);
-    expect(repo.isProcessed("e1")).toBe(true);
-    expect(repo.claimProcessed("e1", "t1")).toBe(false);
-    repo.unmarkProcessed("e1");
-    expect(repo.isProcessed("e1")).toBe(false);
-    expect(repo.claimProcessed("e1", "t1")).toBe(true);
+    // Dedupe is per CONNECTION: the same message id is claimed separately for
+    // each organization, so one tenant's claim never suppresses another's mail.
+    expect(repo.isProcessed("e1", 1)).toBe(false);
+    expect(repo.claimProcessed("e1", "t1", 1)).toBe(true);
+    expect(repo.isProcessed("e1", 1)).toBe(true);
+    expect(repo.claimProcessed("e1", "t1", 1)).toBe(false);
+    repo.unmarkProcessed("e1", 1);
+    expect(repo.isProcessed("e1", 1)).toBe(false);
+    expect(repo.claimProcessed("e1", "t1", 1)).toBe(true);
   });
 });

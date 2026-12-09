@@ -39,7 +39,8 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       brand: organization ? {
         ...organizationTheme(repo, id),
         logo: organization.logo,
-        tagline: id === 1 ? repo.getSetting("splash_tagline", "") : "",
+        // Per-organization brand copy (empty when this workspace has none).
+        tagline: repo.getOrganizationSetting(id, "splash_tagline", ""),
       } : undefined,
       organizations: user?.role === "admin" && user.can_switch_org ? repo.listOrganizations().map((item) => ({ id: item.id, name: organizationName(repo, item.id) })) : [],
       activeOrganizationId: id,

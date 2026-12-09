@@ -77,7 +77,9 @@ beforeEach(async () => {
       auto: 0,
       at: new Date().toISOString(),
     });
-    repo.parkDeadLetter({ message_id: messageId, subject: "Synthetic failed message", from_addr: "sender@example.test", error });
+    // Parked mail belongs to the connection that failed: this fixture parks it
+    // for the organization under test.
+    repo.parkDeadLetter({ organizationId: 1, message_id: messageId, subject: "Synthetic failed message", from_addr: "sender@example.test", error });
   }
   repo.audit(null, "admin-one", "gmail_test_failed", "PRIMARY_GMAIL_FAILURE_DETAIL");
   repo.audit(null, "admin-two", "gemini_test_failed", "OTHER_TENANT_SERVICE_ERROR_SECRET");
@@ -91,8 +93,8 @@ beforeEach(async () => {
   const app = createApp({
     repo,
     ctx,
-    gmailSync: async () => { providerCalls++; return { ran: true, result: null }; },
-    gmailTest: async () => { providerCalls++; return null; },
+    organizationSync: async () => { providerCalls++; return { ran: true, result: null }; },
+    organizationConnectionTest: async () => { providerCalls++; return { ok: true, error: null, messageCount: 0 }; },
   });
   server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => server!.once("listening", resolve));

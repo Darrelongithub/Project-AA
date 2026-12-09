@@ -20,7 +20,11 @@ export async function ingestNewEmails(
   gmail: GmailClient,
   ctx: PipelineContext,
   lookbackDays: number,
-  opts?: PipelineOptions
+  opts: PipelineOptions | undefined,
+  /** The organization whose CONNECTION this mailbox is. Required: ownership is
+   *  bound here, at the connector boundary, and is never re-derived later from
+   *  a recipient header. */
+  organizationId: number
 ): Promise<ProcessResult[]> {
   const { repo } = ctx;
   let ids: string[];
@@ -28,22 +32,26 @@ export async function ingestNewEmails(
     ids = await gmail.listRecentMessageIds(lookbackDays);
   } catch (e) {
     // One refresh-token failure must not silently stop ingestion: report it
-    // and try again on the next poll.
+    // and try again on the next poll. The notification names the ORGANIZATION
+    // whose mailbox failed, so its own staff — not every tenant — see it.
     const msg = (e as Error).message || String(e);
-    log(`ingestion: mailbox listing failed — ${logField(msg)}`, "error");
+    log(`ingestion: organization #${organizationId} mailbox listing failed — ${logField(msg)}`, "error");
     repo.notify(
       "review_needed",
-      `Gmail sync failed (${gmail.watchTarget()}): ${msg.slice(0, 200)} — check the Gmail connection settings`,
+      `Mail sync failed for organization #${organizationId} (${gmail.watchTarget()}): ${msg.slice(0, 200)} — an administrator must check this organization's connection`,
       null
     );
-    return [];
+    throw e;
   }
-  log(`ingestion: ${ids.length} recent message(s) in ${gmail.watchTarget()}`);
+  log(`ingestion: ${ids.length} recent message(s) in ${gmail.watchTarget()} for organization #${organizationId}`);
   const results: ProcessResult[] = [];
 
   for (const id of ids) {
-    if (repo.isProcessed(id)) continue;
-    if (repo.isDeadLetter(id)) continue; // parked → a human owns it now
+    // Duplicate handling belongs to the CONNECTION: the same message id may
+    // legitimately appear in two tenants' mailboxes, and one tenant having
+    // processed it must not suppress the other.
+    if (repo.isProcessed(id, organizationId)) continue;
+    if (repo.isDeadLetter(id, organizationId)) continue; // parked → a human owns it now
 
     let email;
     try {
@@ -51,12 +59,12 @@ export async function ingestNewEmails(
     } catch (e) {
       const msg = (e as Error).message || String(e);
       if (e instanceof EmailTooLargeError) {
-        repo.parkDeadLetter({ message_id: id, subject: "", from_addr: "", error: msg });
+        repo.parkDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
         repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null);
         log(`ingestion: ${id} parked — ${logField(msg)}`, "error");
         continue;
       }
-      const dl = repo.recordDeadLetter({ message_id: id, subject: "", from_addr: "", error: msg });
+      const dl = repo.recordDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
       if (dl.dead) {
         repo.notify("review_needed", `Message ${id} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`, null);
         log(`ingestion: ${id} dead-lettered after ${dl.attempts} attempts — ${logField(msg)}`, "error");
@@ -66,33 +74,25 @@ export async function ingestNewEmails(
       continue;
     }
 
-    // WHICH tenant owns this message? One mailbox may serve several
-    // organizations, so attribution comes from the address it was delivered
-    // to. Unmatched mail falls back (the only tenant, else the head office)
-    // and SAYS SO: silently filing it under organization 1 is how cases end up
-    // in the wrong workspace with the wrong templates and reference prefix.
-    if (email.organizationId === undefined) {
-      const attribution = repo.organizationForInboundAddress(email.to);
-      if (attribution) {
-        email.organizationId = attribution.organizationId;
-        if (!attribution.matched && repo.listOrganizations().length > 1) {
-          repo.audit(null, "system", "tenant_attribution_fallback",
-            `"${email.subject}" to ${email.to || "(no recipient header)"} named no organization — filed under #${attribution.organizationId}; set each tenant's inbound address under Settings`);
-          log(`ingestion: "${logField(email.subject)}" matched no tenant address — filed under organization #${attribution.organizationId}`, "warn");
-        }
-      }
-    }
+    // OWNERSHIP IS BOUND HERE. The message came out of THIS organization's
+    // mailbox through THIS organization's credentials, so it is this
+    // organization's mail — full stop. A recipient address cannot move it to
+    // another tenant; `processEmail` may still use the address to choose a CASE
+    // TYPE within the organization.
+    email.organizationId = organizationId;
 
-    log(`ingestion: processing "${logField(email.subject)}" from ${logField(email.from)} → organization #${email.organizationId ?? 1}`);
+    log(`ingestion: processing "${logField(email.subject)}" from ${logField(email.from)} → organization #${organizationId}`);
     try {
       results.push(await processEmail(email, ctx, opts));
-      // Successful processing clears any earlier failure record.
-      repo.clearDeadLetterByMessage(email.id);
+      // Successful processing clears any earlier failure record for this
+      // connection only.
+      repo.clearDeadLetterByMessage(email.id, organizationId);
     } catch (e) {
       // One poison email (constraint race, pathological PDF, DB hiccup) must
       // not kill the rest of the batch — and it must not vanish either.
       const msg = (e as Error).message || String(e);
       const dl = repo.recordDeadLetter({
+        organizationId,
         message_id: email.id,
         subject: email.subject,
         from_addr: email.from,
