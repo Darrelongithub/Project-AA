@@ -73,6 +73,9 @@ async function startServer(): Promise<{ csrf: string }> {
   const app = createApp({ repo, ctx });
   server = app.listen(0);
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  // The model credential is a platform capability now, so the operator flag is
+  // what the settings route checks — not "organization 1".
+  repo.setPlatformAdmin(repo.getStaffByUsername("admin")!.id, true);
   const { cookie: c, csrf } = await webLogin(base, "admin", "admin123");
   cookie = c;
   adminSessionToken = /(?:^|;\s*)sid=([^;]+)/.exec(c)?.[1] ?? "";

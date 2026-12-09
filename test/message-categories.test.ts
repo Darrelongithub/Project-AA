@@ -186,12 +186,21 @@ describe("the allow-list is tenant data, edited through real routes", () => {
     repo.createStaff("admin2", "Hillcrest Admin", hashPassword("admin2pass99"), "admin", false, other.id);
     boot();
     const other2 = await webLogin(base, "admin2", "admin2pass99");
+    // Not even the head-office admin may change it: this is not an org-1 right.
     const res = await post("/settings/gemini", { gemini_api_key: "AIza-tenant-two", gemini_model: "gemini-test" }, other2);
     // `admin` over one workspace is not permission to rewrite the key that
     // serves every workspace: the request is refused outright, not redirected.
     expect(res.status).toBe(403);
     expect(repo.hasSecret("gemini_api_key", 1)).toBe(false);
     expect(repo.hasSecret("gemini_api_key", other.id)).toBe(false);
+    // A platform operator can, through the platform console.
+    const operator = repo.getStaffByUsername("admin")!;
+    repo.setPlatformAdmin(operator.id, true);
+    const promoted = await webLogin(base, "admin", "admin123");
+    const ok = await post("/settings/gemini", { gemini_api_key: "AIza-platform-key", gemini_model: "gemini-test" }, promoted);
+    expect(ok.status).toBe(302);
+    expect(repo.hasSecret("gemini_api_key", 1)).toBe(true);
+    repo.setPlatformAdmin(operator.id, false);
   });
 });
 

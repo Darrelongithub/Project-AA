@@ -19,7 +19,7 @@ import { Repo } from "../db/repo";
 import { seedDefaults } from "../db/seed";
 import { seedDemoOrganization } from "../db/demoOrg";
 import { seedDemoClearingOrganization } from "../db/demoClearing";
-import { buildAdapters, type PipelineContext } from "../pipeline/adapters";
+import { buildAdapters, MockSender, type EmailSender, type PipelineContext } from "../pipeline/adapters";
 import { GmailSender } from "../ingestion/sender";
 import {
   backfillOrganizationMailbox,
@@ -35,6 +35,10 @@ import { createApp, runEscalationSweep } from "../web/server";
 import { onceAtATime } from "../util/once";
 import { log, logField } from "../util/log";
 import { runBillingSweep } from "../billing/service";
+import { describeFinding, preflight } from "../util/preflight";
+
+/** Is this process a restore drill? Then it must never reach the outside. */
+const restoreDrill = process.env.RESTORE_DRILL === "1";
 
 /**
  * Environment credentials, when the deployment supplies one mailbox there.
@@ -72,6 +76,28 @@ async function main(): Promise<void> {
     catch { /* best effort when the database itself is part of the failure */ }
   });
   seedDefaults(repo, { live: cfg.mode === "live" });
+
+  // BOOT CHECKS: configuration problems that are silent at runtime become log
+  // lines here. Only impossible combinations stop the boot.
+  const findings = preflight(process.env);
+  for (const finding of findings) log(describeFinding(finding), finding.level === "error" ? "error" : "warn");
+  if (findings.some((finding) => finding.level === "error")) {
+    log("serve: refusing to start with an invalid configuration (see the config_* lines above)", "error");
+    process.exit(1);
+  }
+
+  // BOOTSTRAP: installations that predate the platform console have no
+  // operator. PLATFORM_ADMIN_USERNAME names an existing administrator once;
+  // after that the role is managed in the console.
+  const bootstrapUsername = (process.env.PLATFORM_ADMIN_USERNAME ?? "").trim();
+  if (bootstrapUsername && repo.platformAdminCount() === 0) {
+    if (repo.bootstrapPlatformAdmin(bootstrapUsername)) {
+      repo.audit(null, "system", "platform_admin_granted", `${bootstrapUsername} (PLATFORM_ADMIN_USERNAME)`);
+      log(`serve: "${bootstrapUsername}" promoted to platform administrator (no operator existed)`);
+    } else {
+      log(`serve: PLATFORM_ADMIN_USERNAME names no account ("${bootstrapUsername}")`, "warn");
+    }
+  }
   // DEMO: opt-in second organization, seeded alongside Organization #1.
   if (process.env.SEED_DEMO_ORG === "1") {
     const demo = seedDemoOrganization(repo);
@@ -92,8 +118,9 @@ async function main(): Promise<void> {
   }
 
   // ONE sender for every organization: it resolves the tenant's OWN connection
-  // per send and refuses when that tenant has none.
-  const sender = new GmailSender({ repo, envSecret });
+  // per send and refuses when that tenant has none. A restore drill gets the
+  // recording sender instead, so a restored copy can never mail a customer.
+  const sender: EmailSender = restoreDrill ? new MockSender() : new GmailSender({ repo, envSecret });
   const adapters = buildAdapters(cfg, sender, repo);
   const ctx: PipelineContext = { repo, adapters, jsonlPath: cfg.logToFile ? "./logs/decisions.jsonl" : undefined };
 
@@ -120,6 +147,7 @@ async function main(): Promise<void> {
 
   /** Settings → "Sync now" for the acting administrator's own organization. */
   const syncOne = async (organizationId: number): Promise<{ ran: boolean; result: Error | null }> => {
+    if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
     if (!repo.getMailConnection(organizationId)) {
       return { ran: true, result: new Error("No mailbox is connected for this organization yet.") };
     }
@@ -129,6 +157,7 @@ async function main(): Promise<void> {
 
   /** Settings → "Pull older mail" for the acting administrator's own organization. */
   const backfillOne = async (organizationId: number, days: number): Promise<{ ran: boolean; result: Error | null }> => {
+    if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
     const result = await backfillOrganizationMailbox(deps, organizationId, days, { pipelineOptions });
     return { ran: result.ran, result: result.error };
   };
@@ -138,14 +167,23 @@ async function main(): Promise<void> {
     ctx,
     organizationSync: syncOne,
     organizationBackfill: backfillOne,
-    organizationConnectionTest: (organizationId: number) => testOrganizationConnection({ repo, envSecret }, organizationId),
+    organizationConnectionTest: (organizationId: number) => (restoreDrill
+      ? Promise.resolve({ ok: false, error: new Error("Restore drill: live mailbox polling is disabled."), messageCount: 0 })
+      : testOrganizationConnection({ repo, envSecret }, organizationId)),
     gmailConfigured: cfg.mode === "live",
     gmailAddress: cfg.gmail?.address,
   });
 
   const port = cfg.port;
-  app.listen(port, "0.0.0.0", () => {
+  const server = app.listen(port, "0.0.0.0", () => {
     log(`serve: listening on http://0.0.0.0:${port}`);
+    if (restoreDrill) {
+      log(
+        "serve: RESTORE DRILL — outbound mail is recorded only, mailbox polling is disabled and billing is disabled. " +
+        "Do not use this process to serve customers.",
+        "warn",
+      );
+    }
     const anyConnection = repo.listMailConnections().some((connection) => connection.refresh_token.trim() && connection.address.trim());
     if (!anyConnection) {
       log(
@@ -163,6 +201,34 @@ async function main(): Promise<void> {
     log(`serve: a fresh workspace is empty — configure case types, checklists and rules before connecting mail`);
   });
 
+  // GRACEFUL SHUTDOWN: stop accepting work, let in-flight requests finish,
+  // then close the database so a deploy cannot leave a write half-applied or
+  // a WAL checkpoint pending. A hard timeout guarantees the supervisor can
+  // still replace a wedged process.
+  let closing = false;
+  const shutdown = (signal: string): void => {
+    if (closing) return;
+    closing = true;
+    log(`serve: ${signal} received — draining`);
+    const force = setTimeout(() => {
+      log("serve: drain timed out — forcing exit", "warn");
+      process.exit(1);
+    }, 15_000);
+    force.unref();
+    server.close(() => {
+      try {
+        repo.db.close();
+      } catch (error) {
+        log(`serve: database close failed: ${logField((error as Error).message)}`, "warn");
+      }
+      clearTimeout(force);
+      log("serve: stopped cleanly");
+      process.exit(0);
+    });
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+
   // Escalation sweep every 5 minutes (feature 29). The window is re-read
   // each sweep per organization, so one customer's target hours never move
   // another customer's clock.
@@ -178,26 +244,36 @@ async function main(): Promise<void> {
 
   // Follow-up ladder sweep every 2 minutes (v3 feature 13).
   const { runFollowUpSweep } = await import("../followups");
-  setInterval(() => {
-    runFollowUpSweep(repo, ctx).catch((e) =>
-      log(`followup sweep failed: ${logField((e as Error).message)}`, "error")
-    );
-  }, 2 * 60_000);
+  if (!restoreDrill) {
+    setInterval(() => {
+      runFollowUpSweep(repo, ctx).catch((e) =>
+        log(`followup sweep failed: ${logField((e as Error).message)}`, "error")
+      );
+    }, 2 * 60_000);
+  }
 
   // Paystack renewals and card-verification refunds are reconciled every minute.
   // A single-flight guard prevents duplicate sweeps in this process; provider
   // references/idempotency keys also make process restarts safe.
   const billingSweep = onceAtATime(async () => { await runBillingSweep(repo); });
   const runBilling = (): void => {
+    if (restoreDrill) return; // a restored environment must not initiate charges
     void billingSweep().catch(() => log("billing sweep failed; pending items will be retried", "error"));
   };
-  runBilling();
-  setInterval(runBilling, 60_000);
+  if (!restoreDrill) {
+    runBilling();
+    setInterval(runBilling, 60_000);
+  } else {
+    log("serve: restore drill — billing sweep disabled");
+  }
 
-  // Live inbox polling, one connection at a time inside the pass. Runs always:
-  // a mailbox connected from Settings is picked up by the next tick.
-  await guardedPoll();
-  setInterval(() => { void guardedPoll(); }, 60_000);
+  // Live inbox polling, one connection at a time inside the pass. Runs always
+  // (apart from a restore drill): a mailbox connected from Settings is picked
+  // up by the next tick, no restart needed.
+  if (!restoreDrill) {
+    await guardedPoll();
+    setInterval(() => { void guardedPoll(); }, 60_000);
+  }
 
   // Report which organizations are still missing part of their connection, so
   // an operator can see a half-configured tenant without opening the console.

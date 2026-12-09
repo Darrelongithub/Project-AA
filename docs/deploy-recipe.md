@@ -21,23 +21,102 @@ npm run build
 MODE=live TRUST_PROXY=1 COOKIE_SECURE=1 npm start
 ```
 
-Use a process supervisor (systemd/container orchestrator) with restart-on-failure, a dedicated unprivileged account, restricted ingress, and persistent storage. Configure health monitoring and log rotation without recording secrets or message bodies. Run migrations from the application boot path against a verified backup; do not edit the production SQLite schema by hand.
+Use a process supervisor (systemd/container orchestrator) with restart-on-failure, a dedicated unprivileged account, restricted ingress, and persistent storage. On boot the service logs `config_*` findings for unsafe or incomplete configuration and refuses to start when a setting cannot work (billing enforcement without Paystack/encryption keys or HTTPS, an invalid `PUBLIC_APP_URL`). Treat those as deploy failures, not noise. `SIGTERM` drains in-flight work and closes SQLite before exit, so give the supervisor a stop timeout of at least 20 seconds. Run migrations from the application boot path against a verified backup; do not edit the production SQLite schema by hand.
 
-## OP-8 backup and restore
+### Platform administration (who runs the installation)
 
-Run a backup before upgrades/migrations and on a scheduled cadence, then copy it to protected storage with retention appropriate to the data. The online SQLite backup API produces a consistent snapshot while the service is active:
+- The administrator created by first-run `/setup` is the **platform operator** and sees `/platform`.
+- On an installation created before that console existed, promote an existing administrator once:
+  `PLATFORM_ADMIN_USERNAME=<username> npm start` (one boot) or `npm run platform:grant -- <username>`.
+  Further grants/revocations happen inside `/platform`; tenant administrators can never grant the role.
+- `/platform` is where a new institution is provisioned (institution + its first administrator + a
+  one-time reset code the customer redeems to set their own password), where an institution is suspended
+  or reactivated, and where connection health and subscription state are visible. Operators are exempt
+  from suspension so they can investigate a suspended customer.
+- Suspension closes the product for that institution (all of its sessions are ending) and keeps its data.
+  Reactivation restores access; nothing is deleted.
+
+### Health checks and monitoring
+
+`GET /healthz` runs a real database probe and answers `200 {"ok":true,"database":"ok"}` or
+`503 {"ok":false,"database":"unavailable"}`. Point the supervisor/uptime monitor at it — do not treat an
+HTTP 200 from `/login` as readiness. Alert on: repeated 503s, boot-time
+`config_*` errors, any institution's connection showing **failing** or **not polled for over 36 hours** in
+`/platform` (the panel raises an "Attention" banner and per-row state from `organization_mail_connections`), a
+non-zero `npm run backup` exit, a missing daily backup, and any restore-drill failure. Keep the alert
+channel and the on-call owner written down before the first customer.
+
+## Encryption keys (set these before the first mailbox)
+
+| Key | What it protects | Notes |
+| --- | --- | --- |
+| `SECRETS_ENCRYPTION_KEY` | Mailbox client secrets and refresh tokens, ingest keys — the `secrets` table and `organization_mail_connections` | Required in live mode. `openssl rand -base64 32`. Keep it outside the database and the repo. |
+| `BACKUP_ENCRYPTION_KEY` | The whole database file at rest (every customer document, case and audit line) | Use a **different** key. Store it somewhere other than the backup destination. |
+| `ARCHIVE_ENCRYPTION_KEY` | Retained archive bundles (`npm run retain`) | Separate again. |
+| `BILLING_ENCRYPTION_KEY` | Reusable card authorizations | Required when billing is enforced. |
+
+Values written by the application carry `v1.<keyId>.<payload>` — an explicit version and a key id, AES-256-GCM, so a wrong key or a tampered row fails loudly instead of producing a garbage token. **Plaintext is never written by a current build.** An installation upgraded from an older build may still hold plaintext rows; migrate them explicitly:
 
 ```sh
-BACKUP_DIR=/secure/backups MODE=live DB_PATH=/srv/project-aa/data.sqlite scripts/backup.sh
+npm run backup                     # first
+npm run secrets:encrypt -- --dry-run
+npm run secrets:encrypt
 ```
 
-Verify the resulting file exists, has nonzero size, and is readable by SQLite; protect it as sensitive personal data. Backups can contain personal information and stored operational data. Test restore periodically against a **separate, idle** database path, never over the live database:
+The migration encrypts every plaintext secret, moves a legacy single-mailbox configuration (`gmail_address`/`gmail_client_id` settings plus the `gmail_client_secret`/`gmail_refresh_token` secrets) into **organization 1's own connection**, and clears those legacy keys. It is idempotent. Losing `SECRETS_ENCRYPTION_KEY` means customers reconnect their mailboxes; it does not expose documents.
+
+## Per-institution mailboxes (no shared mailbox)
+
+Each institution connects its own Gmail address from **its own** Settings → Connections. It stores its own OAuth client secret and refresh token (encrypted), its own sync state, and its own sender. `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` may supply a shared OAuth *client* for the installation, but never a refresh token.
+
+There is deliberately no installation-wide mailbox any more. Mail is attributed before case-type routing:
+
+- delivered-to matches exactly one institution's inbound address → that institution;
+- no match, or two institutions claiming the same address → **held** in `/platform` → Held mail. Nothing is created, no customer can see it. The operator releases it to one institution (processed on that institution's next sync) or discards it;
+- a connection is bound to its own institution: mail fetched by tenant B is never filed under tenant A, even if the address says so.
+
+Platform capabilities are separate from the tenant `admin` role: provisioning, suspension, tenant switching, held mail and installation credentials all require `is_platform_admin` (grant with `npm run platform:grant -- <username>` or in `/platform`). Being organization 1 grants nothing.
+
+## Suspension (what it does, on purpose)
+
+`POST /platform/organizations/suspend` ends the institution's sessions, blocks sign-in, pauses intake (no cases, no replies), blocks manual and automated sends, pauses follow-ups and escalation, skips its mailbox polling, and **cancels its future renewal at period end** — a suspended customer is never charged again. Reactivation restores access but does **not** silently restart billing: the customer re-enables it from Billing, so consent stays explicit. The audit line records both the suspension and the billing cancellation.
+
+## OP-8 scheduled, encrypted, off-site backups
+
+`npm run backup` writes an AES-256-GCM encrypted snapshot using SQLite's online backup API (consistent while the service keeps writing). It refuses to write a plaintext backup unless `BACKUP_ENCRYPTION_KEY` is unset **and** `ALLOW_UNENCRYPTED_BACKUPS=1` is set explicitly.
 
 ```sh
-MODE=live DB_PATH=/srv/project-aa/restore-test.sqlite scripts/restore.sh /secure/backups/email-sorter-<stamp>.sqlite
+# /etc/cron.d/project-aa-backup  (runs as the service account)
+17 2 * * *  cd /srv/project-aa && set -a && . ./.env && set +a && \
+  BACKUP_DIR=/srv/backups npm run backup >> /var/log/paa-backup.log 2>&1 && \
+  rclone copy /srv/backups remote:paa-backups/$(date +\%F) --immutable
 ```
 
-Restore refuses to replace a database detected as active. Stop all writers before any production restore; inspect the restore CLI's explicit `--force-active-database` option only for a deliberate, reviewed recovery where the target is known to be idle. Do not use that override to bypass the normal stop-writers procedure. Validate the restored application and row counts before routing traffic back. Preserve the pre-restore database until recovery is confirmed.
+- **Off-site:** the second half of the line copies the encrypted file to object storage with immutable (write-once) semantics and a retention rule. Never keep the only copy on the same host as the database.
+- **Failure alert:** a non-zero exit is visible to cron/monitoring; failures are also appended to `$BACKUP_DIR/backup-alerts.log` and POSTed to `BACKUP_ALERT_WEBHOOK` (https only) when it is set. Alert on *absence* of a fresh backup too — an unmonitored backup is not a backup.
+- **Key custody:** `BACKUP_ENCRYPTION_KEY` lives in the secret manager / host environment, never in `/srv/backups`, the database, or the repository. Losing it loses the backups; losing the backups is worse.
+- **Retention:** keep enough generations to cover the recovery window you promised the owner (e.g. 7 daily + 4 weekly), and delete expired copies from the off-site store, not just the host.
+
+## Restore, and the isolated restore drill
+
+Restore against a **separate, idle** database path, never over a live database:
+
+```sh
+MODE=live DB_PATH=/srv/project-aa/restore-test.sqlite scripts/restore.sh /srv/backups/email-sorter-<stamp>.sqlite.enc
+```
+
+`restore.sh` detects the `.enc` format, requires `BACKUP_ENCRYPTION_KEY`, decrypts to a private temp file, and removes it afterwards. Restore refuses to replace a database detected as active; `--force-active-database` exists only for a reviewed recovery where the target is known idle — never to skip the stop-writers step. Preserve the pre-restore database until recovery is confirmed.
+
+Prove the backup actually comes back, on a throwaway copy, with the guards on:
+
+```sh
+BACKUP_ENCRYPTION_KEY=… SECRETS_ENCRYPTION_KEY=… MODE=mock \
+  scripts/restore-drill.sh /srv/backups/email-sorter-<stamp>.sqlite.enc
+```
+
+The drill restores into a temp directory, boots it with `RESTORE_DRILL=1` on a loopback port, waits for a real `/healthz` 200, asserts the process logged the drill banner and that billing is disabled, then stops it and deletes the copy. In drill mode outbound mail is recorded, not sent; the mailbox poll, the billing sweep, hosted checkout and the Paystack webhook are all disabled. Run it after every restore-procedure change and at least monthly; record the date and result.
+
+Latest drill evidence: **run 2026-12-09 in this workspace** on an encrypted backup produced by `npm run backup` — restore OK, `/healthz` 200, drill guards present, temp copy removed. That is a drill of the procedure, not a rehearsal on production data.
 
 ## Pilot checklist — 10 Dec 2026
 

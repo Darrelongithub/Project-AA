@@ -29,6 +29,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { openDb } from "../src/db/db";
+import { decryptSecret, isEncryptedSecret } from "../src/util/secretbox";
 import { Repo } from "../src/db/repo";
 import type Database from "better-sqlite3";
 
@@ -231,8 +232,13 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
     expect(secrets[0].organization_id).toBe(1);
     const connection = db.prepare("SELECT address, client_id, refresh_token, client_secret FROM organization_mail_connections WHERE organization_id = 1").get() as
       { address: string; client_id: string; refresh_token: string; client_secret: string };
-    expect(connection.refresh_token).toBe("1//legacy-refresh-token");
-    expect(connection.client_secret).toBe("GOCSPX-legacy-client");
+    // Credentials are migrated into the encrypted format (v1.<keyId>.<payload>),
+    // so the raw row holds ciphertext and the row only opens with the key. The
+    // plaintext must be nowhere in the file.
+    expect(isEncryptedSecret(connection.refresh_token)).toBe(true);
+    expect(isEncryptedSecret(connection.client_secret)).toBe(true);
+    expect(decryptSecret(connection.refresh_token)).toBe("1//legacy-refresh-token");
+    expect(decryptSecret(connection.client_secret)).toBe("GOCSPX-legacy-client");
     // The settings bag no longer carries them (it is exported to the UI)…
     for (const [key] of SECRET_KEYS) expect(db.prepare("SELECT value FROM settings WHERE key = ?").get(key)).toBeUndefined();
     expect(db.prepare("SELECT value FROM settings WHERE key = 'from_name'").get()).toBeUndefined();

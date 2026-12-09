@@ -76,16 +76,49 @@ const DEFAULT_OPTS: PipelineOptions = { autoMissingDocsEmails: true, autoStatusA
  *
  * A recipient address is never allowed to OVERRIDE a connector binding.
  */
+type IntakeResolution =
+  | { kind: "resolved"; organizationId: number; source: "connector" | "recipient" | "only-tenant" }
+  | { kind: "unattributed"; reason: "no-owner" | "ambiguous"; detail: string };
+
+/**
+ * WHICH tenant owns this message? Nothing here guesses organization 1.
+ *
+ * Precedence, and nothing else:
+ *   1. the connector/portal DECLARED it (that binding is authoritative, and is
+ *      established at the connector boundary, not from a header);
+ *   2. exactly one organization's configured inbound address appears on it;
+ *   3. the installation has exactly ONE organization, so there is no ambiguity.
+ *
+ * A message that names several organizations is a conflict, not a tie to break;
+ * a message that names none on a multi-tenant installation has no owner. Both
+ * come back "unattributed" so the caller can HOLD the mail for an operator
+ * instead of filing it somewhere a customer can see.
+ */
 function resolveIntakeTenant(
   repo: PipelineContext["repo"],
   email: IncomingEmail
-): { organizationId: number; source: "connector" | "recipient" | "fallback" } {
+): IntakeResolution {
   if (typeof email.organizationId === "number" && Number.isInteger(email.organizationId) && repo.getOrganization(email.organizationId)) {
-    return { organizationId: email.organizationId, source: "connector" };
+    return { kind: "resolved", organizationId: email.organizationId, source: "connector" };
   }
   const attribution = repo.organizationForInboundAddress(email.to);
-  if (attribution) return { organizationId: attribution.organizationId, source: attribution.matched ? "recipient" : "fallback" };
-  return { organizationId: 1, source: "fallback" };
+  if (attribution.kind === "matched") {
+    return { kind: "resolved", organizationId: attribution.organizationId, source: "recipient" };
+  }
+  if (attribution.kind === "conflict") {
+    return {
+      kind: "unattributed",
+      reason: "ambiguous",
+      detail: `recipients name several organizations (#${attribution.organizationIds.join(", #")})`,
+    };
+  }
+  const only = repo.onlyOrganizationId();
+  if (only !== null) return { kind: "resolved", organizationId: only, source: "only-tenant" };
+  return {
+    kind: "unattributed",
+    reason: "no-owner",
+    detail: `recipient ${email.to || "(no recipient header)"} matches no organization's inbound address`,
+  };
 }
 
 export async function processEmail(
@@ -97,7 +130,44 @@ export async function processEmail(
   // The claim is per (organization, message): duplicate handling belongs to the
   // connection that fetched the mail, so one tenant processing a message never
   // suppresses the same message id arriving through another tenant's mailbox.
-  const { organizationId } = resolveIntakeTenant(repo, email);
+  const resolution = resolveIntakeTenant(repo, email);
+  if (resolution.kind !== "resolved") {
+    // Not filed anywhere, not visible to any customer: the caller holds it.
+    repo.audit(null, "system", "intake_unattributed",
+      `${email.id.slice(0, 120)} — ${resolution.detail}; nothing was processed`);
+    log(`pipeline: holding ${logField(email.id.slice(0, 120))}`);
+    return {
+      skipped: true,
+      skipReason: "organization_unattributed",
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "message has no unambiguous owning organization; held for operator review",
+      flags: [],
+      missing: [],
+    };
+  }
+  const { organizationId } = resolution;
+  if (repo.isOrganizationSuspended(organizationId)) {
+    repo.audit(null, "system", "intake_suspended",
+      `${email.id.slice(0, 120)} — organization #${organizationId} is suspended; nothing was processed`);
+    return {
+      skipped: true,
+      skipReason: "organization_suspended",
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "this workspace is suspended; intake is paused, data retained",
+      flags: [],
+      missing: [],
+    };
+  }
   email.organizationId = organizationId;
 
   // Atomic claim FIRST: a concurrent run of the same email loses here and
@@ -133,6 +203,12 @@ async function processEmailInner(
 ): Promise<ProcessResult> {
   const { repo, adapters } = ctx;
   const resolved = resolveIntakeTenant(repo, email);
+  if (resolved.kind !== "resolved") {
+    // processEmail already refuses an unattributed message; a direct caller of
+    // the inner function gets the same answer rather than a guessed tenant.
+    repo.unmarkProcessed(email.id, email.organizationId ?? 0);
+    throw new Error(`processEmailInner: message ${email.id} has no unambiguous owning organization`);
+  }
   const tenantId = resolved.organizationId;
   const billingRepo = new BillingRepository(repo.db);
   const tenantBilling = billingRepo.get(tenantId);
@@ -167,9 +243,10 @@ async function processEmailInner(
   // audit row: it is usually an inbound address nobody has set yet.
   if (repo.listOrganizations().length > 1) {
     const recipient = repo.organizationForInboundAddress(email.to);
-    if (resolved.source === "fallback" || (recipient && !recipient.matched)) {
+    const recipientNamesAnother = recipient.kind === "matched" && recipient.organizationId !== tenantId;
+    if (recipient.kind === "unmatched" || recipientNamesAnother) {
       repo.audit(null, "system", "tenant_attribution_fallback",
-        `"${email.subject}" to ${email.to || "(no recipient header)"} named no organization — filed under #${tenantId}; set each tenant's inbound address under Settings`);
+        `"${email.subject}" to ${email.to || "(no recipient header)"} named no organization — processed for #${tenantId} because the connector declared it; set each tenant's inbound address under Settings`);
     }
   }
 
@@ -1081,6 +1158,7 @@ async function processEmailInner(
       const resolved = repo.attachmentSetFiles(organizationId, setRef);
       const pack = resolved.files.length || resolved.issues.length ? resolved : null;
       const extras: SendExtras = {
+        organizationId,
         banner: tplRow?.include_banner === 0 ? null : emailBanner(repo, organizationId),
         attachments: pack ? pack.files : [],
         ...organizationSender(repo, organizationId),

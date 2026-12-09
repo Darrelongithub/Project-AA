@@ -2,7 +2,6 @@
  * Page renderers — every page is built server-side from the database.
  * Single source of truth: nothing is rendered that isn't in the DB.
  */
-import { DEAD_GEMINI_MODELS, DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import { envInt } from "../util/envnum";
 import { resolveLookbackDays } from "../ingestion/sync";
 import { missingConnectionParts } from "../ingestion/connections";
@@ -2210,13 +2209,16 @@ async function submitToCaseOffice(fields) {
 
 
 /**
- * OR-4: Gmail + Gemini connection setup — ONE home, in Settings.
- * Step-by-step Google Cloud guide (exact scope, redirect URI,
- * OAuth-Playground fallback) plus live status and test buttons.
+ * Connections — PER INSTITUTION.
+ *
+ * The mailbox is the institution's own: its address, its OAuth credentials, its
+ * refresh token, its sync state, its sender. Disconnecting here stops only this
+ * institution. The OAuth *client* may be supplied installation-wide by the
+ * platform operator (GOOGLE_CLIENT_ID/SECRET), and the public origin is a
+ * platform setting because the redirect URI must match one hosted name.
  */
 export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   const { repo } = c;
-  const settings = repo.allSettings();
   const organizationId = c.user.organization_id ?? 1;
   // EVERYTHING in this card belongs to the signed-in administrator's own
   // organization. There is no shared mailbox: what is shown, tested, synced,
@@ -2229,6 +2231,7 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   const gClientSecret = connection?.client_secret.trim() ? "saved" : "";
   const gRefresh = connection?.refresh_token.trim() ? "saved" : "";
   const geminiKeySaved = repo.hasSecret("gemini_api_key", 1);
+  const platformOperator = c.user.is_platform_owner === true || c.user.is_platform_admin === true;
   const connected = Boolean(connection && connection.disabled !== "1" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
   // AUX-2: a plain-`http://` redirect URI on a NON-LOOPBACK host can never
   // be registered with a Google OAuth web client — the classic
@@ -2250,10 +2253,10 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   return `
 <div id="connections">
 <h1 style="margin-top:34px">Connections</h1>
-<div class="sub">Gmail inbox and Gemini document AI — set up once, live immediately, no restarts.</div>
+<div class="sub">This institution's mailbox, document AI and inbound channels.</div>
 
 <div class="card" id="gmail">
-  <h2>Gmail connection ${connected
+  <h2>Gmail mailbox connection ${connected
     ? `<span class="badge b-green">connected — live sorting on</span>`
     : `<span class="badge b-orange">not connected</span>`}</h2>
   <p class="small muted" style="margin-top:-6px">Connect the case intake mailbox so incoming mail is fetched, triaged and sorted automatically every minute.</p>
@@ -2283,7 +2286,7 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   <form method="post" action="/settings/gmail/credentials">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      <div style="flex:1.5"><label>Gmail address to connect</label><input type="email" name="gmail_address" value="${esc(gAddress)}" placeholder="intake@yourcompany.com" required></div>
+      <div style="flex:1.5"><label>Mailbox address</label><input type="email" name="gmail_address" value="${esc(connection?.address ?? "")}" placeholder="intake@yourinstitution.org" required></div>
       <div style="flex:0;align-self:flex-end"><button class="btn ghost">Save</button></div>
       <div style="flex:0;align-self:flex-end"><a class="btn" href="/settings/gmail/connect" style="background:#1a73e8;color:#fff;border-color:#1a73e8">Connect with Google…</a></div>
     </div>
@@ -2299,12 +2302,13 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
     </div>
     </details>
   </form>
+
   ${connected ? `
-  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
     <form method="post" action="/settings/gmail/test" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost">Test connection</button></form>
     <form method="post" action="/settings/gmail/sync" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost">Sync now</button></form>
     <form method="post" action="/settings/gmail/backfill" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><select name="days" class="small"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">365 days</option></select> <button class="btn ghost">Pull older mail</button></form>
-    <form method="post" action="/settings/gmail/disconnect" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger">Disconnect</button></form>
+    <form method="post" action="/settings/gmail/disconnect" style="margin:0" onsubmit="return confirm('Disconnect this institution\'s mailbox? Fetching and sending stop for this institution only.')"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger">Disconnect</button></form>
   </div>` : ""}
   <p class="small muted" style="margin-top:10px">${connected
     ? `Signed in as <b>${esc(gAddress)}</b>. New incoming mail for <b>${esc(c.user.organization_id ? organizationName(repo, organizationId) : "this organization")}</b> is fetched automatically every minute from <b>All Mail</b> (excluding sent, spam and trash), covering the last ${resolveLookbackDays(repo, organizationId)} days — older mail is brought in with “Pull older mail”.${connection?.last_sync_at ? ` Last successful sync: <b>${esc(fmtDate(connection.last_sync_at))}</b>.` : " First sync pending (runs every minute)."}`
@@ -2313,25 +2317,9 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
 </div>
 
 <div class="card" id="gemini">
-  <h2>Document AI (Gemini) ${geminiKeySaved
-    ? `<span class="badge b-green">key saved — AI reads what OCR can't</span>`
-    : `<span class="badge b-gray">optional</span>`}</h2>
-  <p class="small muted" style="margin-top:-6px">When a document beats text extraction and OCR (bad scans, photos, handwriting), Gemini reads it as a vision model. Get a free key at <b>aistudio.google.com/apikey</b> (Google account → “Get API key”). The key is tested with one real call on save and goes live <b>immediately</b>, no restart. Without a key the console still works; unreadable files simply land in the review queue.</p>
-  <form method="post" action="/settings/gemini">
-    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
-    <div class="formrow">
-      <div style="flex:2"><label>Gemini API key ${geminiKeySaved ? "(saved — paste a new value to replace)" : ""}</label><input type="password" name="gemini_api_key" value="" placeholder="AIza…" autocomplete="new-password"></div>
-      ${(() => {
-    const storedModel = settings["gemini_model"] ?? "";
-    const dead = DEAD_GEMINI_MODELS.has(storedModel);
-    return `<div><label>Model</label><input type="text" name="gemini_model" value="${esc(storedModel || DEFAULT_GEMINI_MODEL)}" placeholder="${esc(DEFAULT_GEMINI_MODEL)}"></div>
-    ${dead ? `<p class="small" style="color:var(--red)">Please note: <span class="mono">${esc(storedModel)}</span> no longer exists in the Gemini API | that is the 404 you are seeing. The current Flash model is <span class="mono">${esc(DEFAULT_GEMINI_MODEL)}</span> (GA 2026-09-02) | put it in the field and test again.</p>` : ""}`;
-  })()}
-      <div style="flex:0"><label>&nbsp;</label><button class="btn">Save &amp; test key</button></div>
-    </div>
-  </form>
-  ${geminiKeySaved ? `<form method="post" action="/settings/gemini" style="margin-top:8px"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger small" name="clear" value="1">Remove key</button></form>` : ""}
-  ${settings["gemini_last_error"] ? `<p class="small" style="color:var(--red)">Last test failed: ${esc(settings["gemini_last_error"])}</p>` : ""}
+  <h2>Document reading (Gemini) ${geminiKeySaved ? `<span class="badge b-green">configured</span>` : `<span class="badge b-gray">OCR only</span>`}</h2>
+  <p class="small muted">Document AI is an installation-wide credential (a key from <span class="mono">aistudio.google.com</span>): one key serves every institution, so it is managed in the platform console — never by an individual institution.${platformOperator ? "" : " Ask the platform operator to change it."}</p>
+  ${platformOperator ? `<p><a class="btn ghost" href="/platform#installation">Manage in the platform console</a></p>` : ""}
 </div>
 </div>`;
 }
@@ -2699,11 +2687,11 @@ function caseTypesTab(c: Ctx, selectedOrganizationId?: number): string {
       <h2>Organizations &amp; CaseTypes</h2>
       <p class="small muted">Organizations own their CaseTypes, document definitions, rule trees and reference prefixes. A new organization starts empty — nothing is copied from another tenant, and no configuration is bundled with the product.</p>
       ${orgPicker}
-      <form method="post" action="/config/organizations/create" class="formrow">
+      ${c.user.is_platform_admin === true ? `<form method="post" action="/config/organizations/create" class="formrow">
         ${csrf}<div style="flex:2"><label>New organization</label><input name="name" placeholder="People Operations" required></div>
         <div><label>Reference prefix</label><input name="ref_prefix" placeholder="HR" pattern="[A-Za-z]{1,8}" required></div>
         <div style="flex:0"><label>&nbsp;</label><button class="btn">Create organization</button></div>
-      </form>
+      </form>` : ""}
       <form method="post" action="/config/case-types/create" class="formrow" style="border-top:1px solid var(--line2);padding-top:14px;margin-top:14px">
         ${csrf}<input type="hidden" name="organization_id" value="${organizationId}">
         <div><label>CaseType code</label><input name="code" placeholder="HR_ONBOARDING" required></div>
@@ -4216,7 +4204,16 @@ export function staffPage(c: Ctx, flash?: string, resetCode?: string): string {
           <input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${st.id}">
           <input name="display_name" value="${esc(st.display_name)}" required maxlength="80" aria-label="Display name for ${esc(st.username)}" style="width:190px">
           <button class="btn small ghost">Rename</button></form></td>
-        <td><span class="badge b-gray">${esc(capFirst(st.role))}</span></td>
+        <td><span class="badge b-gray">${esc(capFirst(st.role))}</span>
+          ${st.is_platform_admin ? `<span class="badge b-purple" title="Installation operator — a tenant administrator cannot change this account">platform</span>` : ""}
+          ${st.id !== c.user.id && (c.user.is_platform_admin === true || !st.is_platform_admin)
+            ? `<form method="post" action="/staff/role" style="margin:6px 0 0">${`<input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${st.id}">`}
+                 <select name="role" class="small" aria-label="Role for ${esc(st.username)}">
+                   <option value="admin" ${st.role === "admin" ? "selected" : ""}>admin</option>
+                   <option value="user" ${st.role === "user" ? "selected" : ""}>user</option>
+                 </select><button class="btn small ghost">Set role</button></form>`
+            : ""}
+        </td>
         <td>${st.active ? `<span class="badge b-green">active</span>` : `<span class="badge b-red">disabled</span>`}</td>
         <td>
           <form method="post" action="/staff/toggle" style="display:inline"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${st.id}"><button class="btn small ghost">${st.active ? "Disable" : "Enable"}</button></form>
@@ -4377,7 +4374,7 @@ export function securityConsolePage(c: Ctx): string {
   </tr>`).join("");
 
   const metric = (value: number, label: string, detail: string) => `<div class="stat"><div class="n">${value}</div><div class="l">${esc(label)}</div><div class="context">${esc(detail)}</div></div>`;
-  const gmailStatus = gmailPaused ? "Paused" : gmailConfigured ? "Configured" : "Not configured";
+  const gmailStatus = gmailPaused ? "Disconnected" : gmailConfigured ? "Connected" : "Not configured";
   const geminiStatus = geminiConfigured ? "Configured" : "Not configured";
 
   return head(c, "Security Console", "security", `
@@ -4402,7 +4399,7 @@ export function securityConsolePage(c: Ctx): string {
 
   <section class="card nopad">
     <div class="card-head"><h2>Gemini &amp; Gmail service health</h2><a class="small" href="/settings#connections">Settings → Connections</a></div>
-    <p class="small muted" style="padding:0 24px">These integrations are shared across the installation in the current runtime. Status uses saved configuration and the latest recorded result; it is not a live connectivity test.</p>
+    <p class="small muted" style="padding:0 24px">Gmail is this institution's own mailbox; Gemini is the installation's document-reading key. Status uses saved configuration and the latest recorded result — it is not a live connectivity test, and no other institution's state is shown here.</p>
     <div class="kv" style="padding:0 24px 20px">
       <div><span>Gmail</span><b><span class="badge ${gmailPaused ? "b-orange" : gmailConfigured ? "b-green" : "b-gray"}">${gmailStatus}</span></b></div>
       <div><span>Last successful sync</span><b>${gmailLastSync ? esc(fmtDate(gmailLastSync)) : "Not recorded"}</b></div>
