@@ -114,7 +114,7 @@ describe("the global switch is a real kill switch", () => {
 
   it("holds an automated reply that every other gate has released", async () => {
     boot();
-    expect(repo.getSetting("automation_mode", "")).toBe("draft"); // shipped default: OFF
+    expect(repo.getOrganizationSetting(1, "automation_mode", "")).toBe("draft"); // shipped default: OFF
     const result = await processEmail(mail({ attachments: await completeRequest("SAFE ONE") }), ctx);
     expect(result.skipped).toBeFalsy();
     expect(result.autoSent).toBe(false);
@@ -125,23 +125,23 @@ describe("the global switch is a real kill switch", () => {
 
   it("releasing the global switch is not enough — the category must be allowlisted", async () => {
     boot();
-    repo.setSetting("automation_mode", "auto"); // released, allowlist still empty
+    repo.setOrganizationSetting(1, "automation_mode", "auto"); // released, allowlist still empty
     const held = await processEmail(mail({ attachments: await completeRequest("SAFE TWO") }), ctx);
     expect(held.autoSent).toBe(false);
     expect(sender.sent.length).toBe(0);
-    expect(repo.automationMode("document_submission")).toBe("draft");
+    expect(repo.automationMode("document_submission", 1)).toBe("draft");
 
     releaseAutomation(repo); // now the category is explicitly allowed
     const sent = await processEmail(mail({ attachments: await completeRequest("SAFE THREE") }), ctx);
     expect(sent.autoSent).toBe(true);
     expect(sender.sent.length).toBe(1);
-    expect(repo.automationMode("document_submission")).toBe("auto");
+    expect(repo.automationMode("document_submission", 1)).toBe("auto");
   });
 
   it("a category taken off the allowlist stops sending again", async () => {
     boot();
     releaseAutomation(repo);
-    repo.setAutomationMode("document_submission", "draft");
+    repo.setAutomationMode("document_submission", "draft", 1);
     const result = await processEmail(mail({ attachments: await completeRequest("SAFE FOUR") }), ctx);
     expect(result.autoSent).toBe(false);
     expect(sender.sent.length).toBe(0);

@@ -140,10 +140,34 @@ function rawOf(requestIndex = requests.length - 1): string {
   return b64urlDecode(raw).toString("utf8");
 }
 
+/**
+ * The sender under test is the REAL production one, now resolved per
+ * organization. This module exercises one tenant's wire shape, so the sandbox
+ * client stands in for that tenant's own configured client.
+ */
+function senderForSandbox(repo: Repo): GmailSender {
+  return new GmailSender({ repo, clientFor: () => sandboxClient() });
+}
+
+/** A repo whose organization 1 has a complete, connected mailbox. */
+function sandboxRepo(organizationId = 1): Repo {
+  const repo = new Repo(openDb(":memory:"));
+  seedDefaults(repo);
+  configureTestOrganization(repo);
+  repo.saveMailConnection(organizationId, {
+    address: "intake@example.org", clientId: "sandbox-client-id",
+    clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token",
+  });
+  return repo;
+}
+
 describe("outbound: the reply Gmail actually receives", () => {
+  let wireRepo: Repo;
+  beforeEach(() => { wireRepo = sandboxRepo(); });
+
   it("sends a plain reply as valid RFC 2822, in the right thread", async () => {
-    await new GmailSender(sandboxClient()).send(
-      "sam@example.org", "We received your request", "Hello Sam,\n\nYour request is with our desk.\n", "thread-1"
+    await senderForSandbox(wireRepo).send(
+      "sam@example.org", "We received your request", "Hello Sam,\n\nYour request is with our desk.\n", "thread-1", undefined, 1
     );
     expect(requests.length).toBe(1);
     expect(requests[0].method).toBe("POST");
@@ -158,19 +182,19 @@ describe("outbound: the reply Gmail actually receives", () => {
   });
 
   it("shapes the MIME with the organization's From name and Reply-To", async () => {
-    await new GmailSender(sandboxClient()).send("sam@example.org", "S", "B", "thread-1", {
+    await senderForSandbox(wireRepo).send("sam@example.org", "S", "B", "thread-1", {
       fromName: "Nairobi Freight Desk", fromAddress: "intake@example.org", replyTo: "desk@example.org",
-    });
+    }, 1);
     const raw = rawOf();
     expect(raw).toContain('From: "Nairobi Freight Desk" <intake@example.org>');
     expect(raw).toContain("Reply-To: desk@example.org");
   });
 
   it("carries attachments and the inline banner as multipart, bytes intact", async () => {
-    await new GmailSender(sandboxClient()).send("sam@example.org", "Your documents", "Body text.", "thread-1", {
+    await senderForSandbox(wireRepo).send("sam@example.org", "Your documents", "Body text.", "thread-1", {
       attachments: [{ filename: "price-list.pdf", mimeType: "application/pdf", content: PDF_BYTES }],
       banner: BANNER,
-    });
+    }, 1);
     const raw = rawOf();
     expect(raw).toContain("Content-Type: multipart/mixed");
     expect(raw).toContain("multipart/related"); // text + inline banner
@@ -192,7 +216,7 @@ describe("outbound: the reply Gmail actually receives", () => {
 
   it("a staff-edited subject cannot inject headers, and non-ASCII is encoded", async () => {
     const hostile = "Your reply\r\nBcc: attacker@example.org\r\nX-Injected: yes";
-    await new GmailSender(sandboxClient()).send("sam@example.org", hostile, "Body.", "thread-1");
+    await senderForSandbox(wireRepo).send("sam@example.org", hostile, "Body.", "thread-1", undefined, 1);
     const raw = rawOf();
     const lines = raw.split("\r\n");
     // The injected text survives only as part of the SUBJECT VALUE on one line —
@@ -204,7 +228,7 @@ describe("outbound: the reply Gmail actually receives", () => {
     expect(subjectLines[0]).toBe("Subject: Your reply Bcc: attacker@example.org X-Injected: yes");
 
     requests = [];
-    await new GmailSender(sandboxClient()).send("sam@example.org", "Réponse — votre demande", "Body.", "thread-1");
+    await senderForSandbox(wireRepo).send("sam@example.org", "Réponse — votre demande", "Body.", "thread-1", undefined, 1);
     const encodedSubject = rawOf().split("\r\n").find((line) => line.startsWith("Subject:"))!;
     expect(encodedSubject).toMatch(/=\?UTF-8\?B\?.*\?=/); // RFC 2047, not raw bytes
     expect(sanitizeHeaders("a@b.c", "plain").subject).toBe("plain");
@@ -212,7 +236,7 @@ describe("outbound: the reply Gmail actually receives", () => {
 
   it("retries as a new message when the thread no longer exists", async () => {
     failNextSend = { status: 400, reason: "notFound", message: "No thread found for id thread-1" };
-    await new GmailSender(sandboxClient()).send("sam@example.org", "S", "B", "thread-1");
+    await senderForSandbox(wireRepo).send("sam@example.org", "S", "B", "thread-1", undefined, 1);
     expect(requests.length).toBe(2);
     expect(requests[0].body).toContain("thread-1");
     expect(requests[1].body).not.toContain("thread-1"); // the contact still gets the reply
@@ -220,12 +244,18 @@ describe("outbound: the reply Gmail actually receives", () => {
 
   it("propagates a hard API failure instead of pretending to send", async () => {
     failNextSend = { status: 500, reason: "backendError", message: "Backend Error" };
-    await expect(new GmailSender(sandboxClient()).send("sam@example.org", "S", "B", "thread-1")).rejects.toThrow();
+    await expect(senderForSandbox(wireRepo).send("sam@example.org", "S", "B", "thread-1", undefined, 1)).rejects.toThrow();
     expect(requests.length).toBe(1); // no blind retry on a non-thread error
   });
 
-  it("declares that it really delivers", () => {
-    expect(new GmailSender(sandboxClient()).delivers).toBe(true);
+  it("declares that it really delivers — for THIS organization only", () => {
+    const other = wireRepo.createOrganization({ name: "No Mail Tenant", refPrefix: "NMT" });
+    const sender = senderForSandbox(wireRepo);
+    expect(sender.delivers).toBe(true);
+    expect(sender.deliversFor(1)).toBe(true);
+    // A tenant with no connection of its own is NOT delivered for: its replies
+    // are held rather than sent through tenant 1's mailbox.
+    expect(sender.deliversFor(other.id)).toBe(false);
   });
 });
 
@@ -291,7 +321,8 @@ describe("end to end: a configured tenant's automated reply is delivered", () =>
       action: { ...statusRule.action, reply_action: "send" },
     });
 
-    const sender = new GmailSender(sandboxClient());
+    repo.saveMailConnection(1, { address: "intake@example.org", clientId: "sandbox-client-id", clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token" });
+    const sender = senderForSandbox(repo);
     const ctx: PipelineContext = {
       repo,
       adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender },

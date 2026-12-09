@@ -103,6 +103,30 @@ export function requireRole(...roles: Array<StaffUser["role"]>) {
   };
 }
 
+/**
+ * PLATFORM-OWNER guard — service administration, not workspace administration.
+ *
+ * Distinct from `requireRole("admin")` on purpose. Creating organizations,
+ * switching between customer workspaces, managing the installation-wide AI
+ * key, configuring payment credentials and seeing platform-wide operational
+ * data belong to whoever runs the service. A customer's administrator holds an
+ * `admin` role over THEIR workspace and must not acquire any of those merely by
+ * having that role, nor by holding a subscription.
+ *
+ * Fails closed: no platform owner on the request means a plain refusal.
+ */
+export function requirePlatformOwner(req: Request, res: Response, next: NextFunction): void {
+  if (!req.staff) {
+    res.redirect("/login");
+    return;
+  }
+  if (req.staff.is_platform_owner !== true) {
+    res.status(403).send("403 — this is a platform-level operation, not a workspace setting.");
+    return;
+  }
+  next();
+}
+
 /** CSRF check for all state-changing POSTs from authenticated staff. */
 export function csrfCheck(req: Request, res: Response, next: NextFunction): void {
   if (req.method !== "POST") return next();

@@ -50,10 +50,16 @@ let server: ReturnType<ReturnType<typeof createApp>["listen"]> | undefined;
 let base = "";
 let ctx: PipelineContext;
 let cookie = "";
+/** The signed-in admin's session token, lifted from the session cookie: the
+ *  Gmail OAuth state is bound to BOTH the organization and the session. */
+let adminSessionToken = "";
 
 beforeEach(() => {
   repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
+  // The installation has a tenant before anybody signs in — its own first-run
+  // step created it. Every organization-bound credential below belongs to it.
+  repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
   repo.createStaff("admin", "System Administrator", hashPassword("admin123"), "admin");
 });
 
@@ -69,6 +75,7 @@ async function startServer(): Promise<{ csrf: string }> {
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const { cookie: c, csrf } = await webLogin(base, "admin", "admin123");
   cookie = c;
+  adminSessionToken = /(?:^|;\s*)sid=([^;]+)/.exec(c)?.[1] ?? "";
   return { csrf };
 }
 
@@ -89,7 +96,7 @@ function rawGet(path: string, hostHeader: string): Promise<{ status: number; htm
 
 describe("N1 — removing the Gemini key must return the server to mock reading", () => {
   it("boot with a saved key activates the live adapters (pre-state)", async () => {
-    repo.setSecret("gemini_api_key", "AIzaFAKE-KEY");
+    repo.setSecret("gemini_api_key", "AIzaFAKE-KEY", 1);
     await startServer();
     // Boot-time rebuild saw the saved key and built the live adapters —
     // exactly what a previously-verified key does in production.
@@ -97,7 +104,7 @@ describe("N1 — removing the Gemini key must return the server to mock reading"
   });
 
   it("clearing the key restores mock vision + heuristic watcher (RED: stale Gemini stayed live)", async () => {
-    repo.setSecret("gemini_api_key", "AIzaFAKE-KEY");
+    repo.setSecret("gemini_api_key", "AIzaFAKE-KEY", 1);
     const { csrf } = await startServer();
     expect(ctx.adapters.vision.constructor.name).toBe("BudgetedVisionAdapter");
 
@@ -109,7 +116,7 @@ describe("N1 — removing the Gemini key must return the server to mock reading"
       redirect: "manual",
     });
     expect(res.status).toBe(302);
-    expect(repo.getSecret("gemini_api_key")).toBe("");
+    expect(repo.getSecret("gemini_api_key", 1)).toBe("");
 
     // The live adapters must be GONE. (Before the fix: the stale Gemini
     // vision + watcher are still live, contradicting the "back to mock
@@ -144,7 +151,7 @@ describe("AUX-1 — the OAuth callback must surface Google's error_description",
     await startServer();
     const state = "a".repeat(64);
     const browserToken = "b".repeat(64);
-    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, organizationId: 1, sessionToken: adminSessionToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
     const res = await fetch(
       `${base}/settings/gmail/callback?state=${state}&error=access_denied&error_description=${encodeURIComponent("User denied the request")}`,
@@ -162,7 +169,7 @@ describe("AUX-1 — the OAuth callback must surface Google's error_description",
     await startServer();
     const state = "c".repeat(64);
     const browserToken = "d".repeat(64);
-    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, organizationId: 1, sessionToken: adminSessionToken, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
     const res = await fetch(`${base}/settings/gmail/callback?state=${state}&error=redirect_uri_mismatch`, {
       headers: { cookie: `${cookie}; oauth_browser=${browserToken}` },

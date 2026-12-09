@@ -122,7 +122,7 @@ describe("the inbound address is editable in Settings", () => {
   });
 });
 
-describe("ingestion files mail under the tenant it was delivered to", () => {
+describe("ingestion files mail under the tenant whose CONNECTOR fetched it", () => {
   const message = (over: Partial<IncomingEmail>): IncomingEmail => ({
     id: over.id ?? "att-1", threadId: over.threadId ?? "att-thread", from: "sam@example.org", fromName: "Sam Okonkwo",
     subject: "Freight quote for a consignment", body: "Please quote our consignment.",
@@ -139,9 +139,11 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     };
   }
 
-  it("a message addressed to tenant 2 opens a tenant-2 case with tenant-2 wording", async () => {
+  it("mail fetched through tenant 2's connection opens a tenant-2 case with tenant-2 wording", async () => {
     const org2 = secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-2", to: "freight@hillcrest.example" })]) as never, ctx, 14);
+    // The organization is bound at the CONNECTOR boundary, not inferred from
+    // the recipient afterwards.
+    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-2", to: "freight@hillcrest.example" })]) as never, ctx, 14, undefined, org2);
     expect(results.length).toBe(1);
     const caseRow = repo.getApplicant(results[0].applicantId!)!;
     expect(caseRow.organization_id).toBe(org2);
@@ -153,9 +155,13 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     expect(repo.recentAudit(20).some((a) => a.event === "tenant_attribution_fallback")).toBe(false);
   });
 
-  it("a message that names no tenant falls back to the head office and says so", async () => {
+  it("a message that names no tenant stays with the fetching organization, and the guess is audited", async () => {
+    // Two tenants exist, and the message arrives at an address that belongs to
+    // neither. Ownership is still unambiguous — the connector that fetched it —
+    // so the case must land there. What gets audited is the weaker fact that
+    // the recipient header agreed with nobody.
     secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-3", to: "unknown@example.org", subject: "Service request", body: "Please advise on our service request." })]) as never, ctx, 14);
+    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-3", to: "unknown@example.org", subject: "Service request", body: "Please advise on our service request." })]) as never, ctx, 14, undefined, 1);
     const caseRow = repo.getApplicant(results[0].applicantId!)!;
     expect(caseRow.organization_id).toBe(1);
     expect(caseRow.ref_number).toMatch(/^ORG-/);
@@ -163,12 +169,29 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     expect(fallback).toBeTruthy();
     expect(fallback!.detail).toContain("named no organization");
     expect(fallback!.detail).toContain("unknown@example.org");
+    // And it never became Hillcrest's.
+    expect(repo.allApplicants(0, [])).toHaveLength(0);
   });
 
-  it("the pipeline attributes too, so no entry point depends on the caller", async () => {
+  it("mail fetched by one tenant's connector can NEVER become another tenant's case", async () => {
+    // The reproduction: an address belonging to tenant 2 shows up in tenant 1's
+    // mailbox. Before, the recipient address decided ownership and the message
+    // became a Hillcrest case. Ownership is now bound at the connector, so the
+    // recipient is just an address inside tenant 1.
     const org2 = secondTenant("freight@hillcrest.example");
-    const result = await processEmail(message({ id: "att-4", to: "freight@hillcrest.example" }), ctx);
-    expect(repo.getApplicant(result.applicantId!)!.organization_id).toBe(org2);
+    const results = await ingestNewEmails(
+      // A message tenant 1 would accept on its own terms (its own subject and
+      // body), but addressed to Hillcrest's inbound address.
+      fakeMailbox([message({
+        id: "att-cross", to: "freight@hillcrest.example",
+        subject: "Service request", body: "Please advise on our service request.",
+      })]) as never,
+      ctx, 14, undefined, 1,
+    );
+    const caseRow = repo.getApplicant(results[0].applicantId!)!;
+    expect(caseRow.organization_id).toBe(1); // the FETCHING organization
+    expect(caseRow.organization_id).not.toBe(org2);
+    expect(repo.allApplicants(0, [])).toHaveLength(0); // nothing landed in Hillcrest
   });
 
   it("a connector that declares the tenant still wins over the address", async () => {

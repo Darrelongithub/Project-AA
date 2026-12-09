@@ -53,6 +53,8 @@ async function waitForPassStart(): Promise<void> {
 beforeAll(async () => {
   repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
+  // The installation has its own tenant (created during first-run setup).
+  repo.createOrganization({ name: "Sync Tenant", refPrefix: "SYN" });
   repo.createStaff("admin", "Sync Admin", hashPassword("admin123"), "admin");
   const sender = new MockSender();
   const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender } };
@@ -63,7 +65,7 @@ beforeAll(async () => {
     return null;
   });
 
-  const app = createApp({ repo, ctx, gmailSync: guarded, gmailBackfill: guarded });
+  const app = createApp({ repo, ctx, organizationSync: guarded, organizationBackfill: guarded });
   await new Promise<void>((resolve) => {
     server = app.listen(0, "127.0.0.1", () => resolve());
   });
@@ -85,12 +87,12 @@ describe("Sync now vs an in-flight pass", () => {
 
     const second = await post("/settings/gmail/sync", {});
     expect(second.status).toBe(302);
-    expect(second.headers.get("location") || "").toContain(encodeURIComponent("A sync is already running"));
+    expect(second.headers.get("location") || "").toContain(encodeURIComponent("A sync for this organization is already running"));
 
     releasePass();
     const first = await inFlight;
     expect(first.status).toBe(302);
-    expect(first.headers.get("location") || "").toContain(encodeURIComponent("Inbox synced"));
+    expect(first.headers.get("location") || "").toContain(encodeURIComponent("inbox synced"));
   });
 
   it("a backfill during a running pass is skipped with the same honesty — then works once free", async () => {
@@ -104,7 +106,7 @@ describe("Sync now vs an in-flight pass", () => {
 
     releasePass();
     const first = await inFlight;
-    expect(first.headers.get("location") || "").toContain(encodeURIComponent("Inbox synced"));
+    expect(first.headers.get("location") || "").toContain(encodeURIComponent("inbox synced"));
 
     // Once the guard is free, the backfill runs for real.
     const ok = await post("/settings/gmail/backfill", { days: "30" });

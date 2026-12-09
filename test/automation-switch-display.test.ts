@@ -82,9 +82,9 @@ afterEach(() => { server?.close(); });
 describe("the global automation switch on screen", () => {
   it("reads as held when the database has no stored mode", async () => {
     // An old or purged database: the key simply isn't there.
-    repo.db.prepare("DELETE FROM settings WHERE key = 'automation_mode'").run();
-    expect(repo.getSetting("automation_mode", "MISSING")).toBe("MISSING");
-    expect(repo.automationAllowedGlobally()).toBe(false);
+    repo.db.prepare("DELETE FROM organization_settings WHERE organization_id = 1 AND key = 'automation_mode'").run();
+    expect(repo.getOrganizationSetting(1, "automation_mode", "MISSING")).toBe("MISSING");
+    expect(repo.automationAllowedGlobally(1)).toBe(false);
 
     const home = await (await fetch(`${base}/`, { headers: { cookie: session.cookie } })).text();
     expect(home).toContain("draft first");
@@ -110,8 +110,8 @@ describe("the global automation switch on screen", () => {
   it("keeps the global line and the category table consistent", async () => {
     // The category rows already went through automationMode(); the bug made the
     // headline above them disagree with every row below it.
-    repo.db.prepare("DELETE FROM settings WHERE key = 'automation_mode'").run();
-    repo.setAutomationMode("document_submission", "auto"); // allowlisted, globally held
+    repo.db.prepare("DELETE FROM organization_settings WHERE organization_id = 1 AND key = 'automation_mode'").run();
+    repo.setAutomationMode("document_submission", "auto", 1); // allowlisted, globally held
     const settings = await (await fetch(`${base}/settings`, { headers: { cookie: session.cookie } })).text();
     expect(selected(settings, "draft")).toBe(true);
     // Every row follows the global switch, so the headline and the table agree.

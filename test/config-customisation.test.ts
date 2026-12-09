@@ -248,10 +248,10 @@ describe("settings controls that could never be saved", () => {
     expect(page).toContain('name="retention_days"');
     const res = await post("/settings/general", { retention_days: "365", sla_target_hours: "4" });
     expect(msg(res.location)).toMatch(/saved/i);
-    expect(repo.getSetting("retention_days", "")).toBe("365");
+    expect(repo.getOrganizationSetting(1, "retention_days", "")).toBe("365");
     // An invalid value keeps the stored one rather than storing garbage.
     await post("/settings/general", { retention_days: "soon" });
-    expect(repo.getSetting("retention_days", "")).toBe("365");
+    expect(repo.getOrganizationSetting(1, "retention_days", "")).toBe("365");
   });
 });
 
@@ -283,8 +283,8 @@ describe("Reply configuration configures replies", () => {
       sla_target_hours: "2", escalation_hours: "6", unanswered_target_hours: "3", followup_ladder_days: "2,5,9",
     });
     expect(msg(res.location)).toMatch(/saved/i);
-    expect(repo.getSetting("sla_target_hours", "")).toBe("2");
-    expect(repo.getSetting("followup_ladder_days", "")).toBe("2,5,9");
+    expect(repo.getOrganizationSetting(1, "sla_target_hours", "")).toBe("2");
+    expect(repo.getOrganizationSetting(1, "followup_ladder_days", "")).toBe("2,5,9");
   });
 });
 

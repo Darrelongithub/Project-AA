@@ -222,16 +222,27 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
   });
 
   it("moves secrets out of settings exactly once and migrates from_name to the org row", () => {
+    // Platform secrets stay in the secret store. Mailbox credentials are
+    // CUSTOMER-owned: they move onto the owning organization's connection, not
+    // into a shared installation slot every tenant could read.
     const secrets = db.prepare("SELECT key, value, organization_id FROM secrets ORDER BY key").all() as Array<{ key: string; value: string; organization_id: number }>;
-    expect(secrets.map((s) => s.key)).toEqual(SECRET_KEYS.map(([k]) => k).sort());
-    for (const [key, value] of SECRET_KEYS) expect(secrets.find((s) => s.key === key)!.value).toBe(value);
+    expect(secrets.map((s) => s.key)).toEqual(["gemini_api_key"]);
+    expect(secrets[0].value).toBe("sk-legacy-gemini-9f3");
+    expect(secrets[0].organization_id).toBe(1);
+    const connection = db.prepare("SELECT address, client_id, refresh_token, client_secret FROM organization_mail_connections WHERE organization_id = 1").get() as
+      { address: string; client_id: string; refresh_token: string; client_secret: string };
+    expect(connection.refresh_token).toBe("1//legacy-refresh-token");
+    expect(connection.client_secret).toBe("GOCSPX-legacy-client");
     // The settings bag no longer carries them (it is exported to the UI)…
     for (const [key] of SECRET_KEYS) expect(db.prepare("SELECT value FROM settings WHERE key = ?").get(key)).toBeUndefined();
     expect(db.prepare("SELECT value FROM settings WHERE key = 'from_name'").get()).toBeUndefined();
     // …and a re-open neither duplicates nor resurrects anything.
     const again = openDb(file);
     try {
-      expect((again.prepare("SELECT COUNT(*) AS n FROM secrets").get() as { n: number }).n).toBe(SECRET_KEYS.length);
+      expect((again.prepare("SELECT COUNT(*) AS n FROM secrets").get() as { n: number }).n).toBe(1);
+      // One mailbox, one owner: the legacy connection is never copied to a
+      // second organization.
+      expect((again.prepare("SELECT COUNT(*) AS n FROM organization_mail_connections").get() as { n: number }).n).toBe(1);
       expect(again.prepare("SELECT value FROM settings WHERE key = 'from_name'").get()).toBeUndefined();
     } finally {
       again.close();

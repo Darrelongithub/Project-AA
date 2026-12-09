@@ -142,6 +142,17 @@ export interface StaffUser {
   /** DEMO: installation-owner admins (home = Organization #1) may switch the
    *  active organization from the sidebar; tenant admins never see it. */
   can_switch_org?: boolean;
+  /**
+   * PLATFORM-OWNER powers: manage the service and its customer provisioning
+   * (create organizations, switch between them, installation-wide AI keys,
+   * payment credentials, platform-wide operational data).
+   *
+   * Deliberately separate from `role === "admin"`. A customer administrator is
+   * an admin OF THEIR WORKSPACE; a subscription (or an `admin` role) must never
+   * grant these. Only an account in the platform-owner tenant (the head-office
+   * organization named by `primary_organization_id`) holds them.
+   */
+  is_platform_owner?: boolean;
 }
 
 export interface RequirementSetEntry {

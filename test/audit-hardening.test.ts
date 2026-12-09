@@ -90,7 +90,7 @@ describe("finding 2 — processed-claim race", () => {
     const att = await mkAtt("a.pdf", "request_form", "Crash Person");
     const email = mkEmail("crash-email-1", "crash@example.org", [att]);
     await expect(processEmail(email, ctx)).rejects.toThrow("disk exploded mid-pipeline");
-    expect(repo.isProcessed("crash-email-1")).toBe(false); // claim released → next poll retries
+    expect(repo.isProcessed("crash-email-1", 1)).toBe(false); // claim released → next poll retries
   });
 });
 
