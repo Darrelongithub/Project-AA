@@ -88,6 +88,7 @@ describe("backfill route + settings card", () => {
 
   function boot(): void {
     backfillCalls = [];
+    repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
     repo.createStaff("admin", "Sync Admin", hashPassword("admin123"), "admin");
     const sender = new MockSender();
     const ctx: PipelineContext = { repo, adapters: { vision: null as never, watcher: null as never, sender } };

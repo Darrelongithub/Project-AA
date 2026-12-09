@@ -122,7 +122,7 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
             repo.notify("review_needed", `${a.ref_number}: reminder could not be delivered — mail is not connected`, a.id);
             log(`followups: ${a.ref_number} rung ${rung} held; mail is not connected`, "warn");
           } else {
-            const extras: SendExtras = { banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
+            const extras: SendExtras = { organizationId, banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
             try {
               await ctx.adapters.sender.send(a.email_address, subject, rendered.body, "", extras, organizationId);
               repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });

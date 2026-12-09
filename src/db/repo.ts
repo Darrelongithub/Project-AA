@@ -41,10 +41,31 @@ import type { VisionCacheStore } from "../extraction/gemini";
 import { isValidCachedVision } from "../extraction/gemini";
 import type { VisionExtraction } from "../types";
 import { retentionDue } from "./retention";
+import { decryptSecret, encryptSecret, isEncryptedSecret, secretsEncryptionAvailable } from "../util/secretbox";
 
 const nowIso = () => new Date().toISOString();
 
 export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect";
+
+/**
+ * Mailbox credentials are stored as versioned authenticated ciphertext. These
+ * two helpers are the only places that translate between storage and the row
+ * shape the rest of the app sees, so no route can accidentally persist a
+ * plaintext token or read one back.
+ */
+function sealMailSecret(value: string | null | undefined, current: string): string {
+  if (value === undefined || value === null || value.trim() === "") return current;
+  return encryptSecret(value.trim());
+}
+
+function openMailSecrets<Row extends { client_secret: string; refresh_token: string }>(row: Row): Row {
+  return { ...row, client_secret: openSecret(row.client_secret), refresh_token: openSecret(row.refresh_token) };
+}
+
+/** `disabled` is a text column ("1" when paused) for historical reasons. */
+function isMailConnectionDisabled(row: { disabled: string }): boolean {
+  return row.disabled === "1" || row.disabled === "true";
+}
 
 /** One organization's own mailbox connection (see `organization_mail_connections`). */
 export interface MailConnection {
@@ -70,6 +91,52 @@ export interface OAuthTransaction {
   /** The tenant the flow was started for (null for pre-tenant rows). */
   organizationId: number | null;
 }
+
+/** A tenant's Gmail connection, credentials decrypted, or null when absent. */
+export interface GmailConnection {
+  organizationId: number;
+  address: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  disabledAt: string | null;
+  lastSyncAt: string | null;
+  lastError: string;
+  updatedAt: string;
+}
+
+/** Presence/health only — never a decrypted secret. */
+export interface GmailConnectionStatus {
+  organizationId: number;
+  address: string;
+  clientIdPresent: boolean;
+  clientSecretStored: boolean;
+  refreshTokenStored: boolean;
+  disabled: boolean;
+  complete: boolean;
+  lastSyncAt: string | null;
+  lastError: string;
+  updatedAt: string | null;
+}
+
+/** What a recipient address tells us about ownership. Never a guess. */
+function timingSafeEqualText(a: string, b: string): boolean {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+/** Read a stored secret that may predate encryption. */
+function openSecret(stored: string | null | undefined): string {
+  if (!stored) return "";
+  return isEncryptedSecret(stored) ? decryptSecret(stored) : stored;
+}
+
+export type InboundAttribution =
+  | { kind: "matched"; organizationId: number }
+  | { kind: "unmatched" }
+  | { kind: "conflict"; organizationIds: number[] };
 
 /**
  * The per-organization public ingest key (Phase 18 webhook). It is a
@@ -273,24 +340,343 @@ export class Repo {
    * Callers surface that — silently filing another tenant's mail under
    * organization 1 is how cases end up in the wrong workspace.
    */
-  organizationForInboundAddress(recipients: string | Array<string | null | undefined> | null | undefined): { organizationId: number; matched: boolean } | null {
+  organizationForInboundAddress(recipients: string | Array<string | null | undefined> | null | undefined): InboundAttribution {
     const addresses = ([] as Array<string | null | undefined>).concat(recipients ?? [])
       .flatMap((raw) => String(raw ?? "").split(/[,;\s]+/))
       .map((part) => part.replace(/^<|>$/g, "").trim().toLowerCase())
       .filter((part) => part.includes("@"));
     const rows = this.db.prepare("SELECT id, inbound_address FROM organizations").all() as Array<{ id: number; inbound_address: string | null }>;
+    const matches = new Set<number>();
     for (const address of addresses) {
-      const hit = rows.find((row) => (row.inbound_address ?? "").toLowerCase() === address);
-      if (hit) return { organizationId: hit.id, matched: true };
+      for (const row of rows) {
+        if ((row.inbound_address ?? "").toLowerCase() === address) matches.add(row.id);
+      }
     }
-    if (rows.length === 1) return { organizationId: rows[0].id, matched: false };
-    if (rows.some((row) => row.id === 1)) return { organizationId: 1, matched: false };
-    return rows.length ? { organizationId: rows[0].id, matched: false } : null;
+    if (matches.size === 0) return { kind: "unmatched" };
+    if (matches.size === 1) return { kind: "matched", organizationId: [...matches][0] };
+    // Two institutions' addresses on one message: this is a conflict, not a
+    // tie to be broken by row order. The mail is held for an operator.
+    return { kind: "conflict", organizationIds: [...matches].sort((a, b) => a - b) };
+  }
+
+  /** The single organization in this installation, or null when there are zero
+   *  or several. Used ONLY to resolve mail that names no tenant at all — a
+   *  multi-tenant installation never gets an implicit destination. */
+  onlyOrganizationId(): number | null {
+    const rows = this.db.prepare("SELECT id FROM organizations ORDER BY id LIMIT 2").all() as Array<{ id: number }>;
+    return rows.length === 1 ? rows[0].id : null;
+  }
+
+  isOrganizationSuspended(organizationId: number): boolean {
+    return this.organizationSuspension(organizationId).suspendedAt !== null;
   }
 
   listOrganizations(): Organization[] {
     return (this.db.prepare("SELECT id FROM organizations ORDER BY id").all() as Array<{ id: number }>)
       .map((r) => this.getOrganization(r.id)!).filter(Boolean);
+  }
+
+  // ── Platform administration (installation owner) ────────────────────────
+  //
+  // A platform administrator runs the installation: provisions institutions,
+  // suspends them, and reads integration/usage health. This is deliberately
+  // NOT the same thing as an institution's own admin — tenant admins never
+  // receive these methods' capabilities, and no platform action is reachable
+  // from a tenant route.
+
+  /** Is this staff account an installation operator? */
+  isPlatformAdmin(staffId: number): boolean {
+    const row = this.db.prepare("SELECT is_platform_admin FROM staff_users WHERE id = ?").get(staffId) as { is_platform_admin: number } | undefined;
+    return row?.is_platform_admin === 1;
+  }
+
+  setPlatformAdmin(staffId: number, enabled: boolean): void {
+    this.db.prepare("UPDATE staff_users SET is_platform_admin = ? WHERE id = ?").run(enabled ? 1 : 0, staffId);
+  }
+
+  platformAdminCount(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM staff_users WHERE is_platform_admin = 1 AND active = 1").get() as { n: number };
+    return row.n;
+  }
+
+  /** Promote a username named by the operator at boot, when no operator exists. */
+  bootstrapPlatformAdmin(username: string): boolean {
+    const staff = this.getStaffByUsername(username);
+    if (!staff) return false;
+    this.setPlatformAdmin(staff.id, true);
+    return true;
+  }
+
+  /** Active administrators in one institution — used to refuse the last-admin removal. */
+  activeAdminCount(organizationId: number): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM staff_users WHERE COALESCE(organization_id, 1) = ? AND role = 'admin' AND active = 1")
+      .get(organizationId) as { n: number };
+    return row.n;
+  }
+
+  setStaffRole(id: number, role: "admin" | "user"): void {
+    this.db.prepare("UPDATE staff_users SET role = ? WHERE id = ?").run(role, id);
+  }
+
+  /** Suspension state of one institution (NULL fields = active). */
+  organizationSuspension(organizationId: number): { suspendedAt: string | null; reason: string | null } {
+    const row = this.db
+      .prepare("SELECT suspended_at, suspended_reason FROM organizations WHERE id = ?")
+      .get(organizationId) as { suspended_at: string | null; suspended_reason: string | null } | undefined;
+    return { suspendedAt: row?.suspended_at ?? null, reason: row?.suspended_reason ?? null };
+  }
+
+  setOrganizationSuspended(organizationId: number, reason: string | null): void {
+    if (reason === null) {
+      this.db.prepare("UPDATE organizations SET suspended_at = NULL, suspended_reason = NULL WHERE id = ?").run(organizationId);
+      return;
+    }
+    this.db
+      .prepare("UPDATE organizations SET suspended_at = datetime('now'), suspended_reason = ? WHERE id = ?")
+      .run(reason.slice(0, 300), organizationId);
+  }
+
+  /**
+   * One row per institution for the platform console: identity, age, staff,
+   * case volume, last observed activity, integration readiness and billing
+   * state. Counts only — no applicant content leaves a tenant's scope here.
+   */
+  listPlatformOrganizations(): Array<{
+    id: number; name: string; refPrefix: string; createdAt: string;
+    suspendedAt: string | null; suspendedReason: string | null;
+    activeStaff: number; staffTotal: number; cases: number;
+    lastEmailAt: string | null; lastCaseAt: string | null;
+    inboundAddress: string;
+    billingStatus: string; trialEndsAt: string | null; periodEnd: string | null;
+    billingEmail: string; lastPaymentStatus: string | null; lastFailureCode: string | null;
+  }> {
+    const rows = this.db.prepare(`
+      SELECT o.id AS id, o.name AS name, o.ref_prefix AS refPrefix, o.created_at AS createdAt,
+             o.suspended_at AS suspendedAt, o.suspended_reason AS suspendedReason,
+             o.inbound_address AS inboundAddress,
+             (SELECT COUNT(*) FROM staff_users s WHERE COALESCE(s.organization_id, 1) = o.id AND s.active = 1) AS activeStaff,
+             (SELECT COUNT(*) FROM staff_users s WHERE COALESCE(s.organization_id, 1) = o.id) AS staffTotal,
+             (SELECT COUNT(*) FROM applicants a WHERE a.organization_id = o.id) AS cases,
+             (SELECT MAX(e.at) FROM emails e WHERE e.organization_id = o.id) AS lastEmailAt,
+             (SELECT MAX(a.updated_at) FROM applicants a WHERE a.organization_id = o.id) AS lastCaseAt,
+             COALESCE(b.status, 'card_required') AS billingStatus,
+             b.trial_ends_at AS trialEndsAt, b.current_period_end AS periodEnd,
+             COALESCE(b.billing_email, '') AS billingEmail,
+             b.last_payment_status AS lastPaymentStatus, b.last_failure_code AS lastFailureCode
+      FROM organizations o
+      LEFT JOIN billing_subscriptions b ON b.organization_id = o.id
+      ORDER BY o.id
+    `).all() as Array<{
+      id: number; name: string; refPrefix: string; createdAt: string;
+      suspendedAt: string | null; suspendedReason: string | null; inboundAddress: string | null;
+      activeStaff: number; staffTotal: number; cases: number;
+      lastEmailAt: string | null; lastCaseAt: string | null;
+      billingStatus: string; trialEndsAt: string | null; periodEnd: string | null;
+      billingEmail: string; lastPaymentStatus: string | null; lastFailureCode: string | null;
+    }>;
+    return rows.map((row) => ({ ...row, inboundAddress: row.inboundAddress ?? "" }));
+  }
+
+  // ── Per-organization Gmail connections ──────────────────────────────────
+  //
+  // The mailbox belongs to the institution. There is one row per organization
+  // (`organization_mail_connections`) and there is deliberately no
+  // installation-wide fallback: an organization with no connection simply has
+  // no mailbox. These accessors are the presentation-layer view of that row —
+  // status without secrets, credentials with them — and the storage itself is
+  // owned by getMailConnection/saveMailConnection below. Credentials are
+  // written as versioned authenticated ciphertext (src/util/secretbox.ts).
+
+  gmailConnectionStatus(organizationId: number): GmailConnectionStatus | null {
+    const row = this.getMailConnection(organizationId);
+    if (!row) return null;
+    const clientSecretStored = Boolean(row.client_secret);
+    const refreshTokenStored = Boolean(row.refresh_token);
+    const disabled = isMailConnectionDisabled(row);
+    return {
+      organizationId: row.organization_id,
+      address: row.address,
+      clientIdPresent: Boolean(row.client_id),
+      clientSecretStored,
+      refreshTokenStored,
+      disabled,
+      complete: Boolean(row.address && row.client_id && clientSecretStored && refreshTokenStored && !disabled),
+      lastSyncAt: row.last_sync_at,
+      lastError: row.last_sync_error ?? "",
+      updatedAt: row.updated_at ?? null,
+    };
+  }
+
+  /** Credentials decrypted for one org. Throws SecretBoxError when the key is
+   *  missing/rotated or a value was tampered with — callers surface it as that
+   *  tenant's connection error, never as another tenant's. */
+  getGmailConnection(organizationId: number): GmailConnection | null {
+    const row = this.getMailConnection(organizationId);
+    if (!row) return null;
+    return {
+      organizationId: row.organization_id,
+      address: row.address,
+      clientId: row.client_id,
+      clientSecret: row.client_secret,
+      refreshToken: row.refresh_token,
+      disabledAt: isMailConnectionDisabled(row) ? row.updated_at ?? nowIso() : null,
+      lastSyncAt: row.last_sync_at,
+      lastError: row.last_sync_error ?? "",
+      updatedAt: row.updated_at,
+    };
+  }
+
+  /** Every org with a connection row (complete or not), for the sync loop. */
+  listGmailConnections(): GmailConnection[] {
+    return this.listMailConnections()
+      .map((row) => this.getGmailConnection(row.organization_id))
+      .filter((row): row is GmailConnection => row !== null);
+  }
+
+  /**
+   * Save this tenant's mailbox credentials. Empty optional secret fields keep
+   * the stored value (the UI is write-only). Any provided secret is encrypted
+   * or the write is refused.
+   */
+  saveGmailConnection(organizationId: number, input: {
+    address: string;
+    clientId: string;
+    clientSecret?: string;
+    refreshToken?: string;
+  }): void {
+    const address = input.address.trim();
+    if (!address || !address.includes("@")) throw new Error("A mailbox address is required");
+    this.saveMailConnection(organizationId, {
+      address,
+      clientId: (input.clientId ?? "").trim(),
+      clientSecret: input.clientSecret?.trim() ? input.clientSecret.trim() : undefined,
+      refreshToken: input.refreshToken?.trim() ? input.refreshToken.trim() : undefined,
+    });
+    // A connection is only meaningful with an inbound address for this tenant,
+    // so mail can be routed unambiguously.
+    const org = this.getOrganization(organizationId);
+    if (org && !org.inbound_address) this.setOrganizationInboundAddress(organizationId, address);
+  }
+
+  /**
+   * Disconnect a tenant's mailbox. The credentials are destroyed (the row
+   * itself is kept so the address and sync history survive and reconnecting is
+   * a deliberate act, not an accidental resurrection of a stale token).
+   */
+  clearGmailConnection(organizationId: number): void {
+    this.disconnectMailConnection(organizationId);
+  }
+
+  setGmailConnectionDisabled(organizationId: number, disabled: boolean): void {
+    this.setMailConnectionDisabled(organizationId, disabled);
+  }
+
+  recordGmailSync(organizationId: number, at: string): void {
+    const row = this.getMailConnection(organizationId);
+    if (!row) throw new Error(`recordGmailSync: organization ${organizationId} has no mailbox connection`);
+    this.recordMailSync(organizationId, row.generation, { at, clearError: true });
+  }
+
+  recordGmailError(organizationId: number, message: string): void {
+    const row = this.getMailConnection(organizationId);
+    if (!row) return;
+    this.recordMailSync(organizationId, row.generation, { at: nowIso(), error: message });
+  }
+
+  // ── Intake holds (attribution the product refuses to guess) ─────────────
+  //
+  // Mail whose owner cannot be established is not filed anywhere and is not
+  // visible to any customer. An operator releases it to a chosen tenant (the
+  // next sync for that tenant processes it) or discards it.
+
+  holdIntake(input: {
+    provider?: string;
+    messageId: string;
+    connectionOrganizationId?: number | null;
+    deliveredTo?: string;
+    envelopeFrom?: string;
+    subject?: string;
+    reason: string;
+    detail?: string;
+  }): number {
+    const result = this.db.prepare(
+      `INSERT OR IGNORE INTO intake_holds
+         (provider, message_id, connection_organization_id, delivered_to, envelope_from, subject, reason, detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      input.provider ?? "gmail",
+      input.messageId,
+      input.connectionOrganizationId ?? null,
+      (input.deliveredTo ?? "").slice(0, 320),
+      (input.envelopeFrom ?? "").slice(0, 320),
+      (input.subject ?? "").slice(0, 400),
+      input.reason,
+      (input.detail ?? "").slice(0, 500),
+    );
+    return Number(result.lastInsertRowid);
+  }
+
+  listIntakeHolds(limit = 100): Array<{
+    id: number; provider: string; messageId: string; connectionOrganizationId: number | null;
+    deliveredTo: string; envelopeFrom: string; subject: string; reason: string; detail: string;
+    heldAt: string; releasedAt: string | null; releasedBy: string | null;
+    releasedOrganizationId: number | null; completedAt: string | null; discardedAt: string | null;
+  }> {
+    return (this.db.prepare(
+      `SELECT id, provider, message_id AS messageId, connection_organization_id AS connectionOrganizationId,
+              delivered_to AS deliveredTo, envelope_from AS envelopeFrom, subject, reason, detail,
+              held_at AS heldAt, released_at AS releasedAt, released_by AS releasedBy,
+              released_organization_id AS releasedOrganizationId, completed_at AS completedAt,
+              discarded_at AS discardedAt
+       FROM intake_holds ORDER BY id DESC LIMIT ?`
+    ).all(limit)) as never;
+  }
+
+  countOpenIntakeHolds(): number {
+    const row = this.db.prepare(
+      "SELECT COUNT(*) AS n FROM intake_holds WHERE completed_at IS NULL AND discarded_at IS NULL"
+    ).get() as { n: number };
+    return row.n;
+  }
+
+  releaseIntakeHold(id: number, organizationId: number, actor: string): boolean {
+    if (!this.getOrganization(organizationId)) return false;
+    const result = this.db.prepare(
+      `UPDATE intake_holds
+         SET released_at = datetime('now'), released_by = ?, released_organization_id = ?
+       WHERE id = ? AND completed_at IS NULL AND discarded_at IS NULL AND released_at IS NULL`
+    ).run(actor.slice(0, 80), organizationId, id);
+    return Number(result.changes) === 1;
+  }
+
+  discardIntakeHold(id: number, actor: string): boolean {
+    const result = this.db.prepare(
+      `UPDATE intake_holds SET discarded_at = datetime('now'), released_by = ?
+       WHERE id = ? AND completed_at IS NULL AND discarded_at IS NULL`
+    ).run(actor.slice(0, 80), id);
+    return Number(result.changes) === 1;
+  }
+
+  /** Holds an operator has released to this tenant and that still need to be
+   *  fetched and processed. */
+  listReleasedHoldsForOrganization(organizationId: number, limit = 20): Array<{ id: number; messageId: string; provider: string }> {
+    return this.db.prepare(
+      `SELECT id, message_id AS messageId, provider FROM intake_holds
+       WHERE released_organization_id = ? AND released_at IS NOT NULL
+         AND completed_at IS NULL AND discarded_at IS NULL
+       ORDER BY id LIMIT ?`
+    ).all(organizationId, limit) as Array<{ id: number; messageId: string; provider: string }>;
+  }
+
+  completeIntakeHold(id: number, detail: string): void {
+    this.db.prepare(
+      "UPDATE intake_holds SET completed_at = datetime('now'), detail = ? WHERE id = ?"
+    ).run(detail.slice(0, 500), id);
+  }
+
+  setOrganizationInboundAddress(organizationId: number, address: string): void {
+    this.db.prepare("UPDATE organizations SET inbound_address = ? WHERE id = ?").run(address.trim().toLowerCase(), organizationId);
   }
 
   organizationRefPrefix(organizationId = 1): string {
@@ -1872,13 +2258,13 @@ export class Repo {
    */
   getStaffByUsername(username: string): (StaffUser & { password_hash: string }) | undefined {
     return this.db
-      .prepare("SELECT id, username, display_name, password_hash, role, active, demo, organization_id FROM staff_users WHERE username = ? COLLATE NOCASE")
+      .prepare("SELECT id, username, display_name, password_hash, role, active, demo, organization_id, is_platform_admin FROM staff_users WHERE username = ? COLLATE NOCASE")
       .get(username) as never;
   }
 
   getStaff(id: number): StaffUser | undefined {
     return this.db
-      .prepare("SELECT id, username, display_name, role, active, demo, organization_id FROM staff_users WHERE id = ?")
+      .prepare("SELECT id, username, display_name, role, active, demo, organization_id, is_platform_admin FROM staff_users WHERE id = ?")
       .get(id) as StaffUser | undefined;
   }
 
@@ -1898,15 +2284,23 @@ export class Repo {
     if ((staff.demo ?? 0) === 1) return false;
     const home = this.getStaff(staff.id)?.organization_id ?? staff.organization_id ?? null;
     if (home === null) return false;
-    let ownerTenant = 1;
-    try { ownerTenant = this.primaryOrganizationId(); } catch { ownerTenant = 1; }
-    return Number(home) === Number(ownerTenant);
+    // The head-office tenant has to be NAMED. `primary_organization_id` has a
+    // read-side default of 1 so pre-tenant installations keep working, but that
+    // default must NOT confer platform powers: on a fresh multi-tenant install
+    // it would hand the first customer's administrator the whole installation.
+    // Until an operator names the head office (or grants the operator role
+    // explicitly), there is no platform owner — which is the safe answer.
+    const named = this.getSetting("primary_organization_id", "").trim();
+    if (!named) return false;
+    const ownerTenant = Number(named);
+    if (!Number.isSafeInteger(ownerTenant) || ownerTenant < 1) return false;
+    return Number(home) === ownerTenant;
   }
 
   listStaff(organizationId?: number): StaffUser[] {
     const sql = organizationId === undefined
-      ? "SELECT id, username, display_name, role, active, demo, organization_id FROM staff_users ORDER BY id"
-      : "SELECT id, username, display_name, role, active, demo, organization_id FROM staff_users WHERE COALESCE(organization_id, 1) = ? ORDER BY id";
+      ? "SELECT id, username, display_name, role, active, demo, organization_id, is_platform_admin FROM staff_users ORDER BY id"
+      : "SELECT id, username, display_name, role, active, demo, organization_id, is_platform_admin FROM staff_users WHERE COALESCE(organization_id, 1) = ? ORDER BY id";
     return (organizationId === undefined
       ? this.db.prepare(sql).all()
       : this.db.prepare(sql).all(organizationId)) as StaffUser[];
@@ -1953,7 +2347,8 @@ export class Repo {
       .prepare(
         `SELECT s.csrf AS csrf, s.expires_at AS expires_at, u.id AS id, u.username AS username,
                 u.display_name AS display_name, u.role AS role, u.active AS active, u.demo AS demo,
-                u.organization_id AS organization_id, u.active_organization_id AS active_organization_id
+                u.organization_id AS organization_id, u.active_organization_id AS active_organization_id,
+                u.is_platform_admin AS is_platform_admin
          FROM sessions s JOIN staff_users u ON u.id = s.staff_id
          WHERE s.token = ?`
       )
@@ -1964,17 +2359,18 @@ export class Repo {
       csrf: row.csrf,
       staff: (() => {
         const home = row.organization_id ?? null;
-        let ownerTenant = 1;
-        try { ownerTenant = this.primaryOrganizationId(); } catch { ownerTenant = 1; }
-        const isPlatformOwner = row.role === "admin" && (row.demo ?? 0) !== 1 && home !== null && Number(home) === Number(ownerTenant);
-        // Switching between customer workspaces is a platform-owner power: it is
-        // how the service is administered, not something a customer's own
-        // administrator does on a subscription.
-        const canSwitch = isPlatformOwner;
+        const isPlatformOwner = this.isPlatformOwner({
+          id: row.id, role: row.role, organization_id: home, demo: row.demo,
+        });
+        // Switching between customer workspaces is platform power: it is how the
+        // service is administered, not something a customer's own administrator
+        // does on a subscription. An explicitly granted operator can switch too.
+        const canSwitch = isPlatformOwner || row.is_platform_admin === 1;
         const active = canSwitch && row.active_organization_id && this.getOrganization(row.active_organization_id) ? row.active_organization_id : home;
         return {
           id: row.id, username: row.username, display_name: row.display_name, role: row.role, active: row.active, demo: row.demo,
           organization_id: active, can_switch_org: canSwitch, is_platform_owner: isPlatformOwner,
+          is_platform_admin: row.is_platform_admin === 1,
         };
       })(),
     };
@@ -2033,6 +2429,14 @@ export class Repo {
   /** End every live session of a member (always run after their password changes). */
   purgeStaffSessions(staffId: number): number {
     const r = this.db.prepare("DELETE FROM sessions WHERE staff_id = ?").run(staffId);
+    return Number(r.changes);
+  }
+
+  /** End every session belonging to one institution (suspension, incident). */
+  purgeOrganizationSessions(organizationId: number): number {
+    const r = this.db
+      .prepare("DELETE FROM sessions WHERE staff_id IN (SELECT id FROM staff_users WHERE COALESCE(organization_id, 1) = ?)")
+      .run(organizationId);
     return Number(r.changes);
   }
 
@@ -2170,12 +2574,13 @@ export class Repo {
     if (Number.isInteger(id) && id > 0 && !this.getOrganization(id)) return null;
     const owner = this.requireOrganizationId(organizationId, "getMailConnection");
     const row = this.db.prepare("SELECT * FROM organization_mail_connections WHERE organization_id = ?").get(owner) as MailConnection | undefined;
-    return row ?? null;
+    return row ? openMailSecrets(row) : null;
   }
 
   /** Organizations that currently hold a connection (connected or paused). */
   listMailConnections(): MailConnection[] {
-    return this.db.prepare("SELECT * FROM organization_mail_connections ORDER BY organization_id").all() as MailConnection[];
+    return (this.db.prepare("SELECT * FROM organization_mail_connections ORDER BY organization_id").all() as MailConnection[])
+      .map(openMailSecrets);
   }
 
   /**
@@ -2220,8 +2625,10 @@ export class Repo {
         generation = organization_mail_connections.generation + 1,
         updated_at = datetime('now')`)
       .run(owner, address, pick(input.clientId, existing?.client_id ?? ""),
-        pick(input.clientSecret, existing?.client_secret ?? ""),
-        pick(input.refreshToken, existing?.refresh_token ?? ""),
+        // A provided secret is encrypted here or the write fails; an omitted
+        // one keeps the ciphertext that is already stored.
+        sealMailSecret(input.clientSecret, existing?.client_secret ?? ""),
+        sealMailSecret(input.refreshToken, existing?.refresh_token ?? ""),
         pick(input.publicBaseUrl, existing?.public_base_url ?? ""),
         input.disabled === undefined || input.disabled === null ? existing?.disabled ?? "" : input.disabled.trim(),
         existing?.connected_at ?? nowIso());
@@ -2392,15 +2799,44 @@ export class Repo {
       this.requireOrganizationId(organizationId, `getSecret(${key})`);
     }
     const row = this.db.prepare("SELECT value FROM secrets WHERE organization_id = ? AND key = ?").get(Number(organizationId), key) as { value: string } | undefined;
-    return row?.value ?? "";
+    const value = row?.value ?? "";
+    if (!value || !isEncryptedSecret(value)) return value;
+    // A tampered or wrong-key row must be a visible error, not an empty secret
+    // that silently disables a connection.
+    return decryptSecret(value);
   }
 
+  /**
+   * Secrets are stored in the versioned encrypted format whenever a key is
+   * configured (`npm run secrets:encrypt` rewrites legacy plaintext rows). A
+   * legacy plaintext row is still READ so an upgrade cannot lock anyone out.
+   */
   setSecret(key: string, value: string, organizationId: number): void {
     if (!SECRET_KEYS.includes(key)) throw new Error(`Unknown secret key: ${key}`);
     const owner = this.requireOrganizationId(organizationId, `setSecret(${key})`);
+    let stored = value;
+    if (value !== "") {
+      if (secretsEncryptionAvailable()) {
+        stored = encryptSecret(value);
+      } else if (!this.warnedUnencryptedSecrets) {
+        this.warnedUnencryptedSecrets = true;
+        console.warn(
+          "secrets: SECRETS_ENCRYPTION_KEY is not set — new secrets are stored UNENCRYPTED. " +
+          "Set the key and run `npm run secrets:encrypt`.",
+        );
+      }
+    }
     this.db
       .prepare("INSERT INTO secrets (organization_id, key, value, updated_at) VALUES (?,?,?,datetime('now')) ON CONFLICT(organization_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')")
-      .run(owner, key, value);
+      .run(owner, key, stored);
+  }
+
+  private warnedUnencryptedSecrets = false;
+
+  /** True when this row is already in the encrypted format (for the migration CLI). */
+  secretIsEncrypted(key: string, organizationId: number): boolean {
+    const row = this.db.prepare("SELECT value FROM secrets WHERE organization_id = ? AND key = ?").get(Number(organizationId), key) as { value: string } | undefined;
+    return isEncryptedSecret(row?.value);
   }
 
   deleteSecret(key: string, organizationId: number): void {
@@ -2441,7 +2877,9 @@ export class Repo {
     const row = this.db
       .prepare("SELECT value FROM secrets WHERE organization_id = ? AND key = ? AND value <> ''")
       .get(organizationId, WEBHOOK_KEY_SECRET) as { value: string } | undefined;
-    return row?.value ?? null;
+    const stored = row?.value ?? "";
+    if (!stored) return null;
+    return isEncryptedSecret(stored) ? decryptSecret(stored) : stored;
   }
 
   /** Issue on demand: organizations created before this feature, or whose key
@@ -2475,11 +2913,23 @@ export class Repo {
    */
   organizationForWebhookKey(key: string): number | null {
     if (!/^[A-Za-z0-9_-]{20,64}$/.test(key)) return null;
-    const row = this.db
-      .prepare("SELECT organization_id FROM secrets WHERE key = ? AND value = ?")
-      .get(WEBHOOK_KEY_SECRET, key) as { organization_id: number } | undefined;
-    if (!row) return null;
-    return this.getOrganization(row.organization_id) ? row.organization_id : null;
+    // Values are encrypted with a per-row nonce, so an exact SQL match is
+    // impossible by design. Compare against the decrypted values instead, in
+    // constant time, and keep the same single failure story for a wrong key.
+    const rows = this.db
+      .prepare("SELECT organization_id, value FROM secrets WHERE key = ?")
+      .all(WEBHOOK_KEY_SECRET) as Array<{ organization_id: number; value: string }>;
+    for (const row of rows) {
+      let stored = row.value;
+      if (!stored) continue;
+      if (isEncryptedSecret(stored)) {
+        try { stored = decryptSecret(stored); } catch { continue; }
+      }
+      if (timingSafeEqualText(stored, key)) {
+        return this.getOrganization(row.organization_id) ? row.organization_id : null;
+      }
+    }
+    return null;
   }
 
   /** Public ingest calls per minute, per key. A corrupt or absent value falls

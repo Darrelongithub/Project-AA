@@ -120,6 +120,8 @@ async function createAuthenticatedSettingsApp(): Promise<void> {
   seedDefaults(repo);
   configureTestOrganization(repo);
   repo.createStaff("proof-admin", "Proof Admin", hashPassword("proof-admin-pass-1"), "admin");
+  // The model key is installation-wide and platform-only now.
+  repo.setPlatformAdmin(repo.getStaffByUsername("proof-admin")!.id, true);
   ctx = {
     repo,
     adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender: new MockSender() },

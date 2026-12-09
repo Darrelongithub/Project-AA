@@ -104,6 +104,10 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
 
   const rawWebhookBody = express.raw({ type: "application/json", limit: "128kb" });
   app.post("/billing/paystack/webhook", (req, res, next) => {
+    if (process.env.RESTORE_DRILL === "1") {
+      res.status(503).json({ ok: false, error: "restore_drill" });
+      return;
+    }
     noStore(res);
     rawWebhookBody(req, res, (err: unknown) => {
       if (!err) return next();

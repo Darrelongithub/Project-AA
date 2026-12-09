@@ -61,6 +61,7 @@ describe("gemini model on the settings page", () => {
     seedDefaults(repo);
     repo.createStaff("admin", "Admin", hashPassword("admin123"), "admin");
     if (withStoredModel) repo.setSetting("gemini_model", "gemini-1.5-flash");
+    repo.setPlatformAdmin(repo.getStaffByUsername("admin")!.id, true);
     const sender = new MockSender();
     const ctx: PipelineContext = { repo, adapters: { vision: null as never, watcher: null as never, sender } };
     const app = createApp({ repo, ctx });
@@ -76,7 +77,7 @@ describe("gemini model on the settings page", () => {
   it("pre-fills the CURRENT model when none is stored (no fresh install points at a dead model)", async () => {
     boot(false);
     const { cookie } = await webLogin(base, "admin", "admin123");
-    const html = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
+    const html = await (await fetch(`${base}/platform`, { headers: { cookie } })).text();
     expect(html).toContain(`name="gemini_model" value="gemini-3.8-flash"`);
     expect(html).not.toMatch(/no longer exists/i);
   });
@@ -84,7 +85,7 @@ describe("gemini model on the settings page", () => {
   it("tells the admin plainly when the stored model is one Google has removed", async () => {
     boot(true);
     const { cookie } = await webLogin(base, "admin", "admin123");
-    const html = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
+    const html = await (await fetch(`${base}/platform`, { headers: { cookie } })).text();
     // The stored (dead) model is still shown in the field…
     expect(html).toContain(`name="gemini_model" value="gemini-1.5-flash"`);
     // …and the page says it is dead and names the current model.

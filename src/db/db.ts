@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as path from "path";
 import legacyStorage from "../../migrations/legacy-storage.json";
 import { markDatabaseActive } from "./activity";
+import { encryptSecret, secretsEncryptionAvailable } from "../util/secretbox";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS applicants (
@@ -211,6 +212,9 @@ CREATE TABLE IF NOT EXISTS staff_users (
   active        INTEGER NOT NULL DEFAULT 1,
   demo          INTEGER NOT NULL DEFAULT 0,
   organization_id INTEGER,
+  -- Explicit platform-operator grant (in addition to the computed rule that
+  -- makes an administrator of the platform-owner tenant an operator).
+  is_platform_admin INTEGER NOT NULL DEFAULT 0,
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -386,6 +390,10 @@ CREATE TABLE IF NOT EXISTS organizations (
   logo TEXT,
   ref_prefix TEXT NOT NULL DEFAULT 'ORG',
   theme TEXT NOT NULL DEFAULT '{"primary":"#334155","accent":"#0f766e"}',
+  -- Suspension: non-NULL means the institution and everything it owns is
+  -- blocked. Data is retained; only access and mail are stopped.
+  suspended_at TEXT,
+  suspended_reason TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS case_types (
@@ -466,6 +474,30 @@ CREATE TABLE IF NOT EXISTS secrets (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (organization_id, key)
 );
+-- ── Intake holds (attribution the product refuses to guess) ─────────────────
+-- Mail whose organization cannot be established unambiguously is held here.
+-- It is NOT filed into any tenant and NOT disclosed to customers; only a
+-- platform operator sees it and decides where it belongs.
+CREATE TABLE IF NOT EXISTS intake_holds (
+  id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider                  TEXT NOT NULL DEFAULT 'gmail',
+  message_id                TEXT NOT NULL,
+  connection_organization_id INTEGER,
+  delivered_to              TEXT NOT NULL DEFAULT '',
+  envelope_from             TEXT NOT NULL DEFAULT '',
+  subject                   TEXT NOT NULL DEFAULT '',
+  reason                    TEXT NOT NULL,
+  detail                    TEXT NOT NULL DEFAULT '',
+  held_at                   TEXT NOT NULL DEFAULT (datetime('now')),
+  released_at               TEXT,
+  released_by               TEXT,
+  released_organization_id  INTEGER,
+  completed_at              TEXT,
+  discarded_at              TEXT,
+  UNIQUE (provider, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_intake_holds_open ON intake_holds(discarded_at, completed_at, id);
+
 CREATE TABLE IF NOT EXISTS workflow_rules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -674,6 +706,7 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["document_definitions", "axis", "TEXT"],
   ["document_definitions", "axis_values", "TEXT"],
   ["applicants", "axis_selections", "TEXT"],
+  ["staff_users", "is_platform_admin", "INTEGER NOT NULL DEFAULT 0"],
   ["staff_users", "google_email", "TEXT"],
   ["staff_users", "google_sub", "TEXT"],
   // Customer-owned configuration is per organization; the shared `secrets`
@@ -892,12 +925,16 @@ function migrateLegacyMailConnection(db: Database.Database, markerKey: string): 
   if (owner === null) return; // no tenant to own it — keep the rows, retry next boot
   const read = (key: string): string => (db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined)?.value ?? "";
   const secretAtHeadOffice = (key: string): string => (db.prepare("SELECT value FROM secrets WHERE organization_id = 1 AND key = ?").get(key) as { value: string } | undefined)?.value ?? "";
+  // The credentials are written in the encrypted format when a key is
+  // configured; a plaintext legacy row is still readable, and
+  // `npm run secrets:encrypt` rewrites it.
+  const seal = (value: string): string => (value && secretsEncryptionAvailable() ? encryptSecret(value) : value);
   const connection = {
     address: read("gmail_address"),
     client_id: read("gmail_client_id"),
     public_base_url: read("gmail_public_base_url"),
-    refresh_token: secretAtHeadOffice("gmail_refresh_token"),
-    client_secret: secretAtHeadOffice("gmail_client_secret"),
+    refresh_token: seal(secretAtHeadOffice("gmail_refresh_token")),
+    client_secret: seal(secretAtHeadOffice("gmail_client_secret")),
     disabled: read("gmail_disabled"),
     last_sync_at: read("gmail_last_sync_at") || null,
     last_sync_error: read("gmail_last_error"),

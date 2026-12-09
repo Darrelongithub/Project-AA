@@ -153,6 +153,13 @@ export interface StaffUser {
    * organization named by `primary_organization_id`) holds them.
    */
   is_platform_owner?: boolean;
+  /**
+   * EXPLICIT platform-operator grant (the `staff_users.is_platform_admin`
+   * column). An installation operator can appoint a second operator without
+   * moving that account into the head-office tenant; the computed
+   * `is_platform_owner` rule is unchanged, and either one grants access.
+   */
+  is_platform_admin?: boolean;
 }
 
 export interface RequirementSetEntry {
@@ -576,7 +583,13 @@ export interface ProcessedCommon {
  * from an FK crash, and the type system now makes that access impossible.
  */
 export type ProcessResult = ProcessedCommon &
-  ({ skipped?: false; applicantId: number; refNumber?: string } | { skipped: true; applicantId: null; refNumber?: string; skipReason?: "already_processed" | "billing_restricted" });
+  ({ skipped?: false; applicantId: number; refNumber?: string }
+    | {
+        skipped: true;
+        applicantId: null;
+        refNumber?: string;
+        skipReason?: "already_processed" | "billing_restricted" | "organization_unattributed" | "organization_suspended";
+      });
 
 export interface DecisionLogEntry {
   id?: number;

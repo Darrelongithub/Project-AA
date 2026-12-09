@@ -657,14 +657,14 @@ describe("production-readiness pass", () => {
     const { cookie } = await login();
     // OR-4: ONE home for connections — Settings.
     const settings = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
-    expect(settings).toContain("Gmail connection");
+    expect(settings).toContain("Gmail mailbox");
     expect(settings).toContain("not connected");
     expect(settings).toContain('action="/settings/gmail/credentials"');
     expect(settings).toContain("Automation mode");
     // Configuration no longer hosts connection controls.
     const cfg = await (await fetch(`${base}/config?tab=replies`, { headers: { cookie } })).text();
     expect(cfg).not.toContain('action="/settings/gmail/credentials"');
-    expect(cfg).not.toContain("Gmail connection");
+    expect(cfg).not.toContain("Gmail mailbox");
   });
 
   it("the legacy course catalogue is gone — assignment is rule data on a case type", async () => {
@@ -783,7 +783,7 @@ describe("QA audit regressions", () => {
     const cfgPage = await (await fetch(`${base}/config?tab=replies`, { headers: { cookie } })).text();
     expect(cfgPage).not.toContain("TOP-SECRET-VALUE");
     // clean up
-    repo.setSetting("gmail_address", ""); repo.setSetting("gmail_client_id", ""); repo.setSetting("gmail_client_secret", "");
+    repo.clearGmailConnection(1);
   });
 
   it("an email containing only the case reference gets a factual status reply — drafted unless the tenant opted in", async () => {
