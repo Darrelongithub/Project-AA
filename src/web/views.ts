@@ -1583,6 +1583,7 @@ export function layout(opts: {
     paletteLinks.push({ label: "Queues", hint: "case queues", href: "/applicants", keys: "case queues cases review waiting documents human decision enquiries applicants" });
     if (opts.user.role === "admin") {
       paletteLinks.push(
+        { label: "Getting Started", hint: "workspace onboarding checklist", href: "/onboarding", keys: "onboarding readiness setup checklist sample queue" },
         { label: "Staff Configuration", hint: "team", href: "/staff", keys: "staff team accounts performance courses ownership" },
         { label: "Configuration", hint: "workspace setup", href: "/config", keys: "courses requirements gmail templates intakes" },
         { label: "Security Console", hint: "security", href: "/admin/security", keys: "security audit logins sessions errors pipeline provenance tampering gmail gemini health" },
@@ -1612,7 +1613,10 @@ export function layout(opts: {
       { href: "/mail", label: "Mail", active: "mail", description: "Correspondence received" },
       { href: "/compose", label: "Compose", active: "compose", description: "Prepare a considered response" },
       ...(role === "admin"
-        ? [{ href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" }]
+        ? [
+            { href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" },
+            { href: "/onboarding", label: "Getting Started", active: "onboarding", description: "Seven-step setup and readiness" },
+          ]
         : []),
       ...(role === "admin"
         ? [
@@ -1630,7 +1634,7 @@ export function layout(opts: {
     ];
     const navIcons: Record<string, keyof typeof ICONS> = {
       "Overview": "grid", "Cases": "chart", "Queues": "inbox", "Mail": "archive",
-      "Compose": "send", "Billing": "card", "Staff Configuration": "users", "Configuration": "gear",
+      "Compose": "send", "Billing": "card", "Getting Started": "grid", "Staff Configuration": "users", "Configuration": "gear",
       "Templates": "clip", "Security Console": "shield", "Settings": "gear", "Account": "users",
       "Platform": "shield",
     };

@@ -2,6 +2,8 @@ import type { Express, Request, Response } from "express";
 import { BillingRepository } from "../db/billing";
 import type { Repo } from "../db/repo";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
+import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, formatPlanLimit, planUsageState, type PlanLimitKey } from "../billing/plans";
+import { getPlanUsage } from "../billing/usage";
 import { billingConsentText, beginBillingCheckout, handlePaystackWebhook, verifyAndProcessCheckout } from "../billing/service";
 import { PaystackError } from "../billing/paystack";
 import express from "express";
@@ -136,7 +138,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const exempt = path === "/billing" || path.startsWith("/billing/") ||
       path === "/admin/billing" || path === "/logout" || path === "/theme" ||
       path === "/healthz" || path === "/login" || path === "/reset-password" ||
-      path === "/org/switch" || path.startsWith("/api/v1/ingest/") ||
+      path.startsWith("/export/") || path === "/org/switch" || path.startsWith("/api/v1/ingest/") ||
       path === "/assets/logo" || path === "/assets/logo-white" ||
       path === "/assets/favicon" || path === "/assets/fonts/manrope.woff2";
     if (exempt) return next();
@@ -193,6 +195,20 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const statusLabel = row.status.replaceAll("_", " ");
     const now = new Date();
     const access = billingAccess(row, now);
+    const planUsage = getPlanUsage(repo.db, organizationId(req), now);
+    const usageKeys: PlanLimitKey[] = ["staff", "mailboxConnections", "monthlyCases", "storageBytes", "monthlyAiCalls"];
+    const usageRows = usageKeys.map((key) => {
+      const used = planUsage.used[key];
+      const limit = planUsage.limits[key];
+      const state = planUsageState(key, used);
+      const usedLabel = key === "storageBytes"
+        ? (used >= 1_073_741_824 ? `${(used / 1_073_741_824).toFixed(2)} GiB` : `${(used / 1_048_576).toFixed(1)} MiB`)
+        : String(used);
+      const warning = state === "approaching" ? `<span class="badge b-orange">Approaching limit</span>`
+        : state === "exhausted" ? `<span class="badge b-red">Limit reached</span>` : "";
+      return `<div class="plan-usage-row"><div><b>${escapeHtml(PLAN_LIMIT_LABELS[key])}</b><span>${escapeHtml(usedLabel)} / ${escapeHtml(formatPlanLimit(key))}${key === "monthlyCases" || key === "monthlyAiCalls" ? " this month" : ""}</span>${warning}</div><progress aria-label="${escapeHtml(PLAN_LIMIT_LABELS[key])}" max="${limit}" value="${Math.min(used, limit)}"></progress></div>`;
+    }).join("");
+    const usagePanel = `<section class="card plan-usage"><div class="card-head"><h2>Plan usage</h2><span class="badge b-gray">${escapeHtml(SUBSCRIPTION_PLAN.code)}</span></div><div class="billing-card-body"><p class="small muted">Provisional pilot allowances — not measured capacity. Counts are tenant-scoped. AI usage counts provider requests; review provider invoices and observed file storage before treating these as cost estimates.</p>${usageRows}<p class="small muted">Limits: ${escapeHtml(SUBSCRIPTION_PLAN.allowancesStatus.replaceAll("_", " "))}. Contact support or resolve usage before a limit is reached.</p></div></section>`;
     const trialEnd = fmtDate(row.trial_ends_at);
     const paidThrough = fmtDate(row.current_period_end);
     const canCancel = isAdmin && !row.cancel_at_period_end && ["trialing", "payment_pending", "active", "payment_failed"].includes(row.status);
@@ -208,8 +224,10 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       "trial-started": { text: "Your 7-day free trial is active. The KES 3 card-verification refund has been requested.", kind: "success" },
       "card-updated": { text: "Your reusable card details were updated. The KES 3 verification refund has been requested.", kind: "success" },
       "card-not-reusable": { text: "This card cannot be used for monthly automatic renewals. Its KES 3 verification transaction is being refunded. Try another card.", kind: "warning" },
-      "payment-confirmed": { text: "Your KES 7,500 payment is verified and access is active.", kind: "success" },
-      "payment-pending": { text: "Payment is still processing. Access will update after provider verification.", kind: "warning" },
+      "payment-confirmed": { text: "Payment confirmed by Paystack. The verified billing period and receipt reference are shown in Payment history below.", kind: "success" },
+      "payment-pending": { text: "Payment is still processing. No receipt or additional access is recorded until Paystack verifies it.", kind: "warning" },
+      "payment-failed": { text: "Payment failed. No new paid period was added; use Restore access below to retry securely.", kind: "warning" },
+      "cancelled": { text: "Future renewal cancellation is confirmed. Current trial or paid access continues only through its displayed end date.", kind: "success" },
       "verification-pending": { text: "We could not confirm checkout yet. Billing status remains unchanged until verified.", kind: "warning" },
     };
     const baseNotice = noticeMessages[String(req.query.notice ?? "")];
@@ -249,12 +267,12 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const retryForm = canRetry ? `<section class="card billing-form-card">
       <div class="card-head"><h2>Restore access</h2></div>
       <div class="billing-card-body">
-        <p>Pay KES 7,500 now for one month of access. Only provider-verified payment restores product access. Monthly renewals remain scheduled at KES 7,500 until canceled.</p>
+        <p>Pay ${escapeHtml(PLAN_PRICE_LABEL)} now for one month of access. Only provider-verified payment restores product access. Monthly renewals remain scheduled at ${escapeHtml(PLAN_PRICE_LABEL)} until canceled.</p>
         <form method="post" action="/billing/retry" class="billing-form">
           <input type="hidden" name="_csrf" value="${escapeHtml(req.csrfToken)}">
           <label>Billing email<input type="email" name="billing_email" required maxlength="254" autocomplete="email" value="${emailValue}"></label>
           <label class="billing-consent"><input type="checkbox" name="billing_consent" required><span>${escapeHtml(billingConsentText("manual_recovery", false))}</span></label>
-          <button class="btn" type="submit">${icon("card", 15)} Pay KES 7,500 securely</button>
+          <button class="btn" type="submit">${icon("card", 15)} Pay ${escapeHtml(PLAN_PRICE_LABEL)} securely</button>
         </form>
       </div>
     </section>` : "";
@@ -281,11 +299,11 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       : row.cancel_at_period_end
         ? "No future renewal scheduled"
         : trialActive
-          ? `KES 7,500/month after trial · trial ends ${escapeHtml(trialEnd)}`
+          ? `First charge: ${escapeHtml(PLAN_PRICE_LABEL)} on ${escapeHtml(trialEnd)} unless you cancel before then`
           : paidActive && !row.card_auth_reusable
-            ? `Paid through ${escapeHtml(paidThrough)} · add a reusable card before renewal`
+            ? `Paid through ${escapeHtml(paidThrough)} · add a reusable card before the next charge`
             : paidActive
-              ? `Paid through ${escapeHtml(paidThrough)}`
+              ? `Next ${escapeHtml(PLAN_PRICE_LABEL)} charge is due ${escapeHtml(paidThrough)} unless you cancel before renewal`
               : row.status === "payment_failed"
                 ? "Payment failed · resolve billing to restore access"
                 : "No subscription payment is currently verified";
@@ -296,7 +314,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
         <div class="card-head"><h2>Subscription overview</h2><span class="badge ${access.decision === "full_access" ? "b-green" : "b-orange"}">${escapeHtml(accessText)}</span></div>
         <div class="billing-card-body">
           <div class="billing-summary-grid">
-            <div><span>Plan</span><b>KES 7,500 / month</b></div>
+            <div><span>Plan</span><b>${escapeHtml(PLAN_PRICE_MONTHLY_LABEL)}</b></div>
             <div><span>Trial ends</span><b>${escapeHtml(trialEnd)}</b></div>
             <div><span>Paid through</span><b>${escapeHtml(paidThrough)}</b></div>
             <div><span>Next billing</span><b>${nextPayment}</b></div>
@@ -305,14 +323,15 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
           </div>
           ${isAdmin && row.last_failure_code ? `<p class="billing-error"><b>Last payment issue:</b> ${escapeHtml(row.last_failure_code)}</p>` : ""}
           ${cancel}
-          <p class="small muted billing-retention">Workspace data is retained while billing is resolved. Billing and account recovery remain available if access is restricted.</p>
+          <p class="small muted billing-retention">After access expires, administrators retain billing/recovery access and can download a full tenant export (cases, stored original attachments, configuration and billing history). Operational case pages, syncing, automation and configuration edits remain locked. Exported data is retained under the workspace retention policy.</p>
+          <p class="small"><a class="btn small ghost" href="/export/workspace.json">Download full workspace data</a> <a href="/export/applicants.csv">Applicants CSV</a> · <a href="/export/queue.csv">Queue CSV</a> · <a href="/export/audit.csv">Audit CSV</a></p>
         </div>
       </section>
-      ${cardForm}${retryForm}${paymentHistory}
+      ${usagePanel}${cardForm}${retryForm}${paymentHistory}
     </div>
     <style>
       .billing-page{max-width:1120px}.billing-heading{display:flex;align-items:center;justify-content:space-between;gap:20px;margin:0 0 22px}.billing-heading h1{margin:4px 0}.billing-heading .sub{margin:0;color:var(--muted)}.billing-heading .eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--muted)}
-      .billing-card-body{padding:20px 24px 24px}.billing-summary .billing-card-body{padding-top:12px}.billing-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px}.billing-summary-grid>div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 0;border-bottom:1px solid var(--line2)}.billing-summary-grid span{color:var(--muted);font-size:13px}.billing-summary-grid b{text-align:right;font-size:13px}.billing-retention{margin:18px 0 0}.billing-error{color:var(--red)}
+      .billing-card-body{padding:20px 24px 24px}.billing-summary .billing-card-body{padding-top:12px}.billing-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px}.billing-summary-grid>div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 0;border-bottom:1px solid var(--line2)}.billing-summary-grid span{color:var(--muted);font-size:13px}.billing-summary-grid b{text-align:right;font-size:13px}.billing-retention{margin:18px 0 0}.billing-error{color:var(--red)}.plan-usage .billing-card-body{padding-top:12px}.plan-usage-row{display:grid;grid-template-columns:minmax(220px,1fr) minmax(120px,1.5fr);gap:16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line2)}.plan-usage-row>div{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.plan-usage-row b{font-size:13px}.plan-usage-row span:not(.badge){color:var(--muted);font-size:13px}.plan-usage-row progress{width:100%;height:8px;accent-color:var(--plum-mid)}
       .billing-callout{display:grid;gap:4px;padding:14px 16px;margin:16px 0;border:1px solid var(--orange-line);border-left:3px solid var(--orange);border-radius:10px;background:var(--orange-bg);font-size:13px;line-height:1.55}.billing-callout b{color:var(--ink)}.billing-callout span{color:var(--muted)}.billing-form{max-width:700px}.billing-form label:not(.billing-consent){max-width:480px}.billing-consent{display:flex;align-items:flex-start;gap:10px;margin:16px 0;color:var(--ink);font-weight:500;line-height:1.55}.billing-consent input{width:auto;margin:4px 0 0;flex:none}.billing-inline-form{margin-top:18px}.billing-history .billing-table-scroll{overflow-x:auto}.billing-reference{font-size:11px;max-width:190px;overflow-wrap:anywhere}.billing-refund-state{margin-top:5px}.billing-flash{margin:0 0 18px}.billing-flash-success{border-left-color:var(--green)!important}.billing-flash-warning{border-left-color:var(--orange)!important}
       @media(max-width:700px){.billing-heading{align-items:flex-start}.billing-summary-grid{grid-template-columns:1fr}.billing-summary-grid>div{align-items:flex-start}.billing-summary-grid b{max-width:58%}.billing-card-body{padding:18px}.billing-history .card-head{align-items:flex-start;flex-direction:column}.billing-history th,.billing-history td{white-space:nowrap}}
     </style>`;
@@ -323,7 +342,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     noStore(res);
     try {
       billing.requestCancelAtPeriodEnd(organizationId(req), `staff:${req.staff!.id}`, new Date().toISOString());
-      res.redirect(303, "/billing");
+      res.redirect(303, "/billing?notice=cancelled");
     } catch (error) {
       res.status(409).type("html").send(render(req, "Billing", `<section class="card"><h1>Cancellation could not be scheduled</h1><p>This subscription cannot be canceled from its current state.</p><a class="btn ghost" href="/billing">Return to Billing</a></section>`));
     }

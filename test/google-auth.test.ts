@@ -257,8 +257,8 @@ describe("Google identity OAuth security and behavior", () => {
   });
 
   it("stores Gmail refresh credentials only through the admin-bound Gmail authorization callback", async () => {
-    // The OAuth client belongs to the organization whose mailbox it authorizes.
-    repo.saveMailConnection(1, { clientId: "gmail-client-id", clientSecret: "gmail-client-secret" });
+    // The OAuth client and mailbox belong to the organization that authorizes them.
+    repo.saveMailConnection(1, { address: "mailbox@example.test", clientId: "gmail-client-id", clientSecret: "gmail-client-secret" });
     const start = await httpFetch(`${base}/settings/gmail/connect`, {
       headers: { cookie: cookie(admin.token) }, redirect: "manual",
     });

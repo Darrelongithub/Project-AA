@@ -73,8 +73,8 @@ export function loadConfig(): AppConfig {
  * shared value that tenants read from each other.
  */
 export const DEFAULT_SETTINGS: Record<string, string> = {
-  webhook_rate_limit_per_minute: "30", // public ingest: accepted calls per key, per organization
-  intake_hotwords: DEFAULT_INTAKE_HOTWORDS, // the starting word list each organization gets
+  webhook_rate_limit_per_minute: "30", // installation-wide fallback for per-organization limits
+  intake_hotwords: DEFAULT_INTAKE_HOTWORDS, // starting word list copied into each organization
 };
 
 /**

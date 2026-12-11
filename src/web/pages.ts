@@ -15,6 +15,8 @@ import { TEMPLATE_PARTIAL_DOCS, inspectTemplate, renderTemplate } from "../draft
 import { organizationName, organizationTheme, orgSetting } from "../branding";
 import { WEBHOOK_PATH_PREFIX } from "./webhook";
 import { PROCESS_TEMPLATES } from "../db/seed";
+import { listInboundAttachments } from "../intake/attachments";
+import type { OnboardingChecklist } from "../onboarding/progress";
 import {
   avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge, gaugeRow,
   icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
@@ -1072,6 +1074,7 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
   const requirements = repo.effectiveRequirements(a);
   const activeDocs = repo.listDocuments(a.id, { activeOnly: true });
   const allDocs = repo.listDocuments(a.id, { activeOnly: false });
+  const originalAttachments = listInboundAttachments(repo.db, a.organization_id ?? c.user.organization_id ?? 1, a.id);
   const flags = repo.activeFlags(a.id);
   const emails = repo.emailsForApplicant(a.id);
   const notes = repo.notesForApplicant(a.id);
@@ -1312,6 +1315,10 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
       </table>
       <p class="small muted" style="margin:14px 0 0">Select a row to see its extracted fields, provenance and raw text.</p>
     </section>
+
+    ${originalAttachments.length ? `<section class="sec"><div class="sec-head"><h2>Original inbound files</h2><span class="small muted">Stored as received · included in usage</span></div>
+      <table><thead><tr><th>File</th><th>Size</th><th>Received</th><th></th></tr></thead><tbody>${originalAttachments.map((file) => `<tr><td>${esc(file.filename)}</td><td class="small">${file.byte_size >= 1_048_576 ? `${(file.byte_size / 1_048_576).toFixed(1)} MiB` : `${Math.max(1, Math.round(file.byte_size / 1024))} KiB`}</td><td class="small">${esc(fmtDate(file.received_at))}</td><td><a class="btn small ghost" href="/inbound-attachments/${file.id}">Download original</a></td></tr>`).join("")}</tbody></table>
+    </section>` : ""}
 
     <!-- Communication history -->
     <section class="sec">
@@ -1942,11 +1949,11 @@ ${categoriesCard(c)}
     </div>
     <div class="formrow">
       ${settingInput("followup_ladder_days", "Reminder sequence (days between reminders, e.g. 3,7,10)")}
-      ${settingInput("retention_days", "Keep completed cases for (days)")}
+      ${settingInput("retention_days", "Retention for completed cases and parked Mail (days)")}
     </div>
     <p><button class="btn">Save response targets</button></p>
     <p class="small muted" style="margin-bottom:0">Current ladder: <b>${esc(orgSettings["followup_ladder_days"] ?? "3,7,10")}</b> days — reminders stop as soon as the case is complete. A response rule can switch the ladder off for its own path.</p>
-    <p class="small muted" style="margin-bottom:0">Retention is how long a <b>completed</b> case is kept before it is archived and cleared by the retention sweep (<code>npm run retain</code>). Nothing is deleted the moment you lower it — the next sweep picks it up, and every removal is recorded.</p>
+    <p class="small muted" style="margin-bottom:0">This organization's retention period applies to completed cases (age measured from last update) and applicant-less Mail rows (age measured from message time). The retention sweep (<code>npm run retain</code>) encrypts each archive before removing its live row; lowering the period takes effect on the next sweep.</p>
   </form>
 </div>
 
@@ -2575,7 +2582,7 @@ function requirementsTab(c: Ctx, _target?: string, _system?: string): string {
     <div><label>Closes</label><input type="date" name="deadline"></div>
     <div style="flex:0"><label>&nbsp;</label><button class="btn small">Add window</button></div>
   </form>`;
-  return `<section class="card"><h2>Configured requirements</h2><p>Required documents and scalar AND / OR / NOT rules belong to each case type. Existing cases keep their frozen configuration until someone runs an explicit re-evaluation.</p>${types.length ? types.map((type) => '<h3>' + esc(type.name) + '</h3><p>' + esc(ruleTreeText(c.repo.caseTypeRules(type))) + '</p><p class="small">' + c.repo.listDocumentDefinitions(type.id).map((definition) => esc(definition.label) + (definition.required && definition.blocking ? ' (required)' : ' (optional)')).join(', ') + '</p>').join('') : '<p class="small muted">No case types configured.</p>'}<a class="btn ghost" href="/config?tab=case-types">Configure case types</a></section><section class="card" id="rules-ops"><h2>Rule operations</h2><form method="post" action="/config/reevaluate-open">${csrf}<button class="btn ghost">Review all open cases</button></form></section><section class="card" id="categories-pointer"><h2>Message categories</h2><p class="small muted">Categories live in Settings: the labels an incoming message may be given | and the allowed list a Gemini key may choose from | are managed <a href="/settings#categories">there</a>.</p></section><section class="card" id="intakes"><h2>Submission windows</h2><p class="small muted">A window named in an incoming message is attached to its case. A deadline here turns an arrival after that date into a <span class="mono">late_submission</span> flag | a person decides whether to accept it; nothing is rejected automatically. Windows are inferred from real mail or added below.</p>${windows}${addWindow}</section><section class="card" id="deadletters"><h2>Parked mail</h2>${c.repo.listDeadLetters().map((letter) => '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;border-top:1px solid var(--line2);padding:10px 0"><div style="flex:1;min-width:240px"><b>' + esc(letter.subject || letter.message_id) + '</b><br><span class="small muted">' + esc(letter.error.slice(0,220)) + '</span></div><div style="display:flex;gap:6px"><form method="post" action="/config/dead-letter/retry" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small">Retry</button></form><form method="post" action="/config/dead-letter/delete" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small ghost" onclick="return confirm(\'Drop this parked message for good? It will not be retried.\')">Drop</button></form></div></div>').join('') || '<p>Nothing parked.</p>'}<p class="small muted" style="margin:10px 0 0">Retry re-queues the message for the next sync. Drop discards it — for mail that can never be ingested, such as an attachment no reader can open.</p></section>`;
+  return `<section class="card"><h2>Configured requirements</h2><p>Required documents and scalar AND / OR / NOT rules belong to each case type. Existing cases keep their frozen configuration until someone runs an explicit re-evaluation.</p>${types.length ? types.map((type) => '<h3>' + esc(type.name) + '</h3><p>' + esc(ruleTreeText(c.repo.caseTypeRules(type))) + '</p><p class="small">' + c.repo.listDocumentDefinitions(type.id).map((definition) => esc(definition.label) + (definition.required && definition.blocking ? ' (required)' : ' (optional)')).join(', ') + '</p>').join('') : '<p class="small muted">No case types configured.</p>'}<a class="btn ghost" href="/config?tab=case-types">Configure case types</a></section><section class="card" id="rules-ops"><h2>Rule operations</h2><form method="post" action="/config/reevaluate-open">${csrf}<button class="btn ghost">Review all open cases</button></form></section><section class="card" id="categories-pointer"><h2>Message categories</h2><p class="small muted">Categories live in Settings: the labels an incoming message may be given | and the allowed list a Gemini key may choose from | are managed <a href="/settings#categories">there</a>.</p></section><section class="card" id="intakes"><h2>Submission windows</h2><p class="small muted">A window named in an incoming message is attached to its case. A deadline here turns an arrival after that date into a <span class="mono">late_submission</span> flag | a person decides whether to accept it; nothing is rejected automatically. Windows are inferred from real mail or added below.</p>${windows}${addWindow}</section><section class="card" id="deadletters"><h2>Parked mail</h2>${c.repo.listDeadLetters(true, c.user.organization_id ?? 1, c.user.demo ?? 0).map((letter) => '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;border-top:1px solid var(--line2);padding:10px 0"><div style="flex:1;min-width:240px"><b>' + esc(letter.subject || letter.message_id) + '</b><br><span class="small muted">' + esc(letter.error.slice(0,220)) + '</span></div><div style="display:flex;gap:6px"><form method="post" action="/config/dead-letter/retry" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small">Retry</button></form><form method="post" action="/config/dead-letter/delete" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small ghost" onclick="return confirm(\'Drop this parked message for good? It will not be retried.\')">Drop</button></form></div></div>').join('') || '<p>Nothing parked.</p>'}<p class="small muted" style="margin:10px 0 0">Retry re-queues the message for the next sync. Drop discards it — for mail that can never be ingested, such as an attachment no reader can open.</p></section>`;
 }
 
 
@@ -4508,7 +4515,7 @@ export function sampleFactsFromRules(nodes: RuleNode[]): string {
   return [...out.entries()].map(([k, v]) => `${capFirst(k.replace(/_/g, " "))}: ${v}`).join("\n");
 }
 
-export function intakeTestPage(c: Ctx, opts: { caseTypeCode?: string; msg?: string }): string {
+export function intakeTestPage(c: Ctx, opts: { caseTypeCode?: string; msg?: string; expectedQueue?: string }): string {
   const orgId = c.user.organization_id ?? 1;
   const types = c.repo.listCaseTypes(orgId);
   const selected = types.find((t) => t.code === opts.caseTypeCode) ?? types[0];
@@ -4546,6 +4553,7 @@ ${esc(facts)}
 
 Thanks,
 Jordan</textarea></div></div>
+  <div class="formrow"><div><label>Intended destination queue</label><select name="expected_queue" required><option value="">Choose where this sample should land</option>${QUEUES.map((queue) => `<option value="${queue.key}"${opts.expectedQueue === queue.key ? " selected" : ""}>${esc(queue.label)}</option>`).join("")}</select><p class="small muted">The onboarding sample is complete only when the pipeline's computed queue matches this intended destination.</p></div></div>
   <h3 style="margin-top:14px">Attach documents</h3>
   <p class="small muted">Each ticked slot attaches a generated PDF labelled with that document. Untick one to see the matrix report it missing.</p>
   <table><tr><th></th><th>Document</th><th>Required</th><th>Blocking</th></tr>
@@ -4554,4 +4562,34 @@ Jordan</textarea></div></div>
   <div style="margin-top:14px"><button class="btn">Submit test message</button></div>
 </form>
 <div class="card"><h2>Rule tree</h2><pre class="mono small" style="white-space:pre-wrap">${esc(JSON.stringify(rules, null, 2))}</pre></div>`);
+}
+
+export function onboardingPage(c: Ctx, checklist: OnboardingChecklist, flash?: string): string {
+  const csrf = `<input type="hidden" name="_csrf" value="${esc(c.csrf)}">`;
+  const rows = checklist.steps.map((step, index) => {
+    const action = step.key === "review_templates" && checklist.hasTemplates && !checklist.templatesReviewed
+      ? `<form method="post" action="/onboarding/templates-reviewed">${csrf}<button class="btn small ghost" type="submit">Mark reviewed</button></form>`
+      : step.key === "intake_channel"
+        ? `<form method="post" action="/onboarding/web-form">${csrf}<input type="hidden" name="enabled" value="${checklist.webFormEnabled ? "0" : "1"}"><button class="btn small ghost" type="submit">${checklist.webFormEnabled ? "Turn off API intake" : "Use the web-form/API intake"}</button></form>`
+        : "";
+    return `<article class="card onboarding-step ${step.complete ? "is-complete" : ""}">
+      <div class="onboarding-number">${step.complete ? "✓" : index + 1}</div>
+      <div class="onboarding-copy"><div class="onboarding-title"><h2>${esc(step.title)}</h2><span class="badge ${step.complete ? "b-green" : "b-orange"}">${step.complete ? "Complete" : "Needs attention"}</span></div>
+        <p>${esc(step.complete ? "Saved or verified for this workspace." : step.missing)}</p>
+        <small class="muted">Completion: ${esc(step.completionSource)}${step.key === "review_templates" && checklist.templatesReviewed ? ` · ${esc(step.missing || "review saved")}` : ""}</small>
+      </div>
+      <div class="onboarding-actions"><a class="btn small ghost" href="${esc(step.href)}">${esc(step.action)}</a>${action}</div>
+    </article>`;
+  }).join("");
+  const state = checklist.complete
+    ? `<div class="onboarding-ready" role="status"><b>Workspace ready</b><span>All setup checks passed. The recorded sample reached its intended queue${checklist.sample ? `: ${esc(checklist.sample.actualQueue)}` : ""}.</span>${checklist.readyAt ? `<small>Ready since ${esc(fmtDate(checklist.readyAt))}</small>` : ""}</div>`
+    : `<div class="onboarding-not-ready" role="status"><b>Not ready yet</b><span>Complete all seven steps, including a sample that reaches the intended queue. No process-specific starter configuration is installed unless you choose one.</span></div>`;
+  const sample = checklist.sample ? `<p class="small muted">Last sample: <a href="/case/${checklist.sample.caseId}">${esc(checklist.sample.reference)}</a> · intended ${esc(checklist.sample.expectedQueue ?? "not set")} · currently ${esc(checklist.sample.actualQueue)}</p>` : "";
+  return head(c, "Getting started", "onboarding", `<div class="onboarding-page">
+    <div class="eyebrow">WORKSPACE SETUP</div><h1>Getting started</h1>
+    <p class="sub">A short, general-purpose checklist for your workspace. Choose your own case types, documents and reply language; industry-specific starter configurations are optional and must be selected by an administrator.</p>
+    ${flash ? `<div class="flash">${esc(flash)}</div>` : ""}${state}${sample}
+    <div class="onboarding-list">${rows}</div>
+    <p class="small muted">Readiness is recomputed from saved configuration and the live sample case. If its queue changes later, the workspace is no longer marked ready until the sample is verified again.</p>
+  </div><style>.onboarding-page{max-width:920px}.onboarding-page>.eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--muted)}.onboarding-list{display:grid;gap:12px}.onboarding-step{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:16px;align-items:start;padding:20px 22px;margin:0}.onboarding-number{width:32px;height:32px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;font-weight:800;color:var(--muted)}.is-complete .onboarding-number{background:var(--green-bg);border-color:var(--green-line);color:var(--green)}.onboarding-title{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.onboarding-title h2{font-size:16px;margin:0}.onboarding-copy p{margin:7px 0;color:var(--muted)}.onboarding-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}.onboarding-actions form{margin:0}.onboarding-ready,.onboarding-not-ready{display:grid;gap:4px;padding:16px 18px;border-radius:10px;margin:0 0 18px}.onboarding-ready{background:var(--green-bg);border:1px solid var(--green-line)}.onboarding-not-ready{background:var(--orange-bg);border:1px solid var(--orange-line)}.onboarding-ready small{color:var(--muted)}@media(max-width:720px){.onboarding-step{grid-template-columns:32px minmax(0,1fr)}.onboarding-actions{grid-column:2;justify-content:flex-start}}</style>`);
 }

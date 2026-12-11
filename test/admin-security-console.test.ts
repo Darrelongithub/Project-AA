@@ -79,7 +79,7 @@ beforeEach(async () => {
     });
     // Parked mail belongs to the connection that failed: this fixture parks it
     // for the organization under test.
-    repo.parkDeadLetter({ organizationId: 1, message_id: messageId, subject: "Synthetic failed message", from_addr: "sender@example.test", error });
+    repo.parkDeadLetter({ organizationId, message_id: messageId, subject: "Synthetic failed message", from_addr: "sender@example.test", error });
   }
   repo.audit(null, "admin-one", "gmail_test_failed", "PRIMARY_GMAIL_FAILURE_DETAIL");
   repo.audit(null, "admin-two", "gemini_test_failed", "OTHER_TENANT_SERVICE_ERROR_SECRET");
