@@ -42,7 +42,7 @@ Use a process supervisor (systemd/container orchestrator) with restart-on-failur
 `503 {"ok":false,"database":"unavailable"}`. Point the supervisor/uptime monitor at it — do not treat an
 HTTP 200 from `/login` as readiness. Alert on: repeated 503s, boot-time
 `config_*` errors, any institution's connection showing **failing** or **not polled for over 36 hours** in
-`/platform` (the panel raises an "Attention" banner and per-row state from `organization_integrations`), a
+`/platform` (the panel raises an "Attention" banner and per-row state from `organization_mail_connections`), a
 non-zero `npm run backup` exit, a missing daily backup, and any restore-drill failure. Keep the alert
 channel and the on-call owner written down before the first customer.
 
@@ -50,7 +50,7 @@ channel and the on-call owner written down before the first customer.
 
 | Key | What it protects | Notes |
 | --- | --- | --- |
-| `SECRETS_ENCRYPTION_KEY` | Mailbox client secrets and refresh tokens, ingest keys — the `secrets` table and `organization_integrations` | Required in live mode. `openssl rand -base64 32`. Keep it outside the database and the repo. |
+| `SECRETS_ENCRYPTION_KEY` | Mailbox client secrets and refresh tokens, ingest keys — the `secrets` table and `organization_mail_connections` | Required in live mode. `openssl rand -base64 32`. Keep it outside the database and the repo. |
 | `BACKUP_ENCRYPTION_KEY` | The whole database file at rest (every customer document, case and audit line) | Use a **different** key. Store it somewhere other than the backup destination. |
 | `ARCHIVE_ENCRYPTION_KEY` | Retained archive bundles (`npm run retain`) | Separate again. |
 | `BILLING_ENCRYPTION_KEY` | Reusable card authorizations | Required when billing is enforced. |

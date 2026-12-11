@@ -83,7 +83,7 @@ describe("connection storage", () => {
       address: "intake@example.org", clientId: "cid", clientSecret: "GOCSPX-secret", refreshToken: "1//token",
     });
     const raw = repo.db.prepare(
-      "SELECT client_secret, refresh_token FROM organization_integrations WHERE organization_id = 1 AND provider = 'gmail'"
+      "SELECT client_secret, refresh_token FROM organization_mail_connections WHERE organization_id = 1"
     ).get() as { client_secret: string; refresh_token: string };
     expect(raw.client_secret).not.toContain("GOCSPX-secret");
     expect(raw.refresh_token).not.toContain("1//token");

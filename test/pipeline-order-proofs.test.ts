@@ -145,7 +145,7 @@ async function configureThroughSettings(): Promise<void> {
   const saved = await post("/settings/gemini", { gemini_api_key: TEST_GEMINI_KEY, gemini_model: TEST_MODEL });
   expect(saved.status).toBe(302);
   expect(decodeURIComponent(saved.headers.get("location") ?? "")).toMatch(/Gemini is live/i);
-  expect(repo.getSecret("gemini_api_key")).toBe(TEST_GEMINI_KEY);
+  expect(repo.getSecret("gemini_api_key", 1)).toBe(TEST_GEMINI_KEY);
   expect(ctx.adapters.categorizer).toBeTypeOf("function");
   expect(geminiCalls).toHaveLength(1); // the Settings key probe, through the SDK HTTP boundary
 }
@@ -239,7 +239,7 @@ describe("Gemini-first email categorization through authenticated Settings", () 
 
     const cleared = await post("/settings/gemini", { clear: "1" });
     expect(decodeURIComponent(cleared.headers.get("location") ?? "")).toContain("falls back to text/OCR only");
-    expect(repo.getSecret("gemini_api_key")).toBe("");
+    expect(repo.getSecret("gemini_api_key", 1)).toBe("");
     expect(ctx.adapters.vision.constructor.name).toBe("MockVisionAdapter");
     expect(geminiCalls).toHaveLength(1); // no environment-key fallback after removal
   });

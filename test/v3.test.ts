@@ -212,7 +212,7 @@ describe("rules versioning (feature 19) & deadlines (features 20, 21)", () => {
 
 describe("draft-first automation (features 16, 17)", () => {
   it("per-category draft mode holds even a clean Green auto-reply", async () => {
-    repo.setAutomationMode("document_submission", "draft");
+    repo.setAutomationMode("document_submission", "draft", 1);
     const res = mustProcessed(await processEmail(
       mkEmail("d1", "td", "tina@example.org", { attachments: await fullSet("TINA NYAMBURA") }),
       ctx
@@ -237,7 +237,7 @@ describe("draft-first automation (features 16, 17)", () => {
   it("a configured rule outranks the per-category automation mode", async () => {
     // The stored rule says "draft": flipping the category to auto must not make
     // the machine speak — the tenant's own configuration wins.
-    repo.setAutomationMode("document_submission", "auto");
+    repo.setAutomationMode("document_submission", "auto", 1);
     const held = mustProcessed(await processEmail(
       mkEmail("d3", "td3", "free@example.org", { attachments: await fullSet("FREE TO SEND CONTACT") }),
       ctx
@@ -260,7 +260,7 @@ describe("draft-first automation (features 16, 17)", () => {
     // Gate 4: no global or per-category draft mode.
     repo.updateCaseTypeProfile(type.id, { default_reply_action: "auto", evidence_gate: 0 });
     releaseAutomation(repo);
-    repo.setAutomationMode("document_submission", "auto");
+    repo.setAutomationMode("document_submission", "auto", 1);
     const sent = mustProcessed(await processEmail(
       mkEmail("d4", "td4", "free2@example.org", { attachments: await fullSet("FREE TO SEND CONTACT TWO") }),
       ctx

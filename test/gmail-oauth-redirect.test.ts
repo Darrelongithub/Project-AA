@@ -70,7 +70,7 @@ describe("D1 — OAuth redirect_uri is never a bare bind address", () => {
   it("route: connecting from a 0.0.0.0 visit hands Google a localhost redirect_uri", async () => {
     const base = await boot();
     const { cookie } = await webLogin(base, "admin", "admin123");
-    repo.saveGmailConnection(1, { address: "intake@example.org", clientId: "12345-abc.apps.googleusercontent.com" });
+    repo.saveMailConnection(1, { clientId: "12345-abc.apps.googleusercontent.com", clientSecret: "csecret" });
 
     const port = (server!.address() as { port: number }).port;
     const location: string = await new Promise((resolve, reject) => {
@@ -105,16 +105,17 @@ describe("D2 — the mailbox-label field is gone; the watcher always reads the i
       body: `_csrf=${encodeURIComponent(csrf)}&gmail_address=a%40b.ke&gmail_client_id=cid&gmail_client_secret=&gmail_label=intake-2026`,
     });
     expect(res.status).toBe(302);
-    expect(repo.getGmailConnection(1)?.clientId).toBe("cid");
+    // The client belongs to the ORGANIZATION's own connection now, and the
+    // retired label field is still ignored.
+    expect(repo.getMailConnection(1)?.client_id).toBe("cid");
     expect(repo.getSetting("gmail_label", "")).toBe(""); // ← ignored from now on
   });
 });
 
 describe("D3 — the connect flow requests the narrowest scope that works", () => {
   it("asks Google for gmail.readonly + gmail.send, and never gmail.modify", async () => {
-    repo.saveGmailConnection(1, {
-      address: "intake@example.org", clientId: "pilot-client-id", clientSecret: "GOCSPX-not-a-real-secret",
-    });
+    // The OAuth client belongs to the organization whose mailbox it authorizes.
+    repo.saveMailConnection(1, { clientId: "pilot-client-id", clientSecret: "GOCSPX-not-a-real-secret" });
     const base = await boot();
     const { cookie } = await webLogin(base, "admin", "admin123");
     const res = await fetch(`${base}/settings/gmail/connect`, { headers: { cookie }, redirect: "manual" });
@@ -145,7 +146,7 @@ describe("D3 — the connect flow requests the narrowest scope that works", () =
     const { cookie } = await webLogin(base, "admin", "admin123");
     const res = await fetch(`${base}/settings/gmail/connect`, { headers: { cookie }, redirect: "manual" });
     expect(res.status).toBe(302);
-    expect(decodeURIComponent(res.headers.get("location")!)).toMatch(/Save this institution's mailbox address first/);
+    expect(decodeURIComponent(res.headers.get("location")!)).toContain("Save this organization's OAuth client ID first");
     expect(res.headers.get("location")).not.toContain("accounts.google.com");
   });
 });

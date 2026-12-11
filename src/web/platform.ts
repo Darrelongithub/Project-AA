@@ -65,7 +65,7 @@ export function platformPage(opts: PlatformPageOptions): string {
   // Open holds only: a released/discarded row is history, not an action item.
   const held = repo.listIntakeHolds(200).filter((row) => row.completedAt === null && row.discardedAt === null).slice(0, 50);
   const heldOpen = repo.countOpenIntakeHolds();
-  const geminiConnected = repo.hasSecret("gemini_api_key") || Boolean(process.env.GEMINI_API_KEY);
+  const geminiConnected = repo.hasSecret("gemini_api_key", repo.primaryOrganizationId()) || Boolean(process.env.GEMINI_API_KEY);
   const geminiModel = repo.getSetting("gemini_model", DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
   const geminiModelDead = DEAD_GEMINI_MODELS.has(geminiModel);
   const publicOrigin = repo.getSetting("gmail_public_base_url", "").trim();

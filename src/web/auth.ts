@@ -73,7 +73,14 @@ export function authMiddleware(repo: Repo) {
     if (sid) {
       const session = repo.getSession(sid);
       if (session) {
-        req.staff = session.staff;
+        // Re-read the operator grant on EVERY request: revoking it must take
+        // effect immediately, and granting it must not require a new sign-in.
+        const granted = repo.isPlatformAdmin(session.staff.id);
+        req.staff = {
+          ...session.staff,
+          is_platform_admin: granted,
+          can_switch_org: granted || session.staff.is_platform_owner === true,
+        };
         req.csrfToken = session.csrf;
         req.sessionId = sid;
       }
@@ -105,20 +112,66 @@ export function requireRole(...roles: Array<StaffUser["role"]>) {
 }
 
 /**
- * Platform (installation) administration. This is a SEPARATE capability from
- * the tenant `admin` role: an institution's administrator must never reach
- * these routes, and a platform operator does not gain access to case content
- * by virtue of this flag.
+ * PLATFORM-OWNER guard — service administration, not workspace administration.
+ *
+ * Distinct from `requireRole("admin")` on purpose. Creating organizations,
+ * switching between customer workspaces, managing the installation-wide AI
+ * key, configuring payment credentials and seeing platform-wide operational
+ * data belong to whoever runs the service. A customer's administrator holds an
+ * `admin` role over THEIR workspace and must not acquire any of those merely by
+ * having that role, nor by holding a subscription.
+ *
+ * The capability comes from the EXPLICIT operator grant, not from holding the
+ * `admin` role in whichever institution happens to be first. On a fresh install
+ * the first institution is the platform-owner tenant, so a role-based rule
+ * would hand every early customer's administrator the whole installation —
+ * exactly the organization-1 shortcut the tenant model exists to remove.
+ *
+ * Fails closed: no grant on the request means a plain refusal.
+ */
+/**
+ * Either an explicitly granted operator (`staff_users.is_platform_admin`, see
+ * `npm run platform:grant`) or an administrator of the NAMED head-office tenant.
+ * Merely being the administrator of organization 1 is not either of those.
+ */
+export function isPlatformOperator(staff: { is_platform_owner?: boolean; is_platform_admin?: boolean } | null | undefined): boolean {
+  return staff?.is_platform_admin === true || staff?.is_platform_owner === true;
+}
+
+export function requirePlatformOwner(req: Request, res: Response, next: NextFunction): void {
+  if (!req.staff) {
+    res.redirect("/login");
+    return;
+  }
+  if (!isPlatformOperator(req.staff)) {
+    res.status(403).send("403 — this is a platform-level operation, not a workspace setting.");
+    return;
+  }
+  next();
+}
+
+/**
+ * PLATFORM-ADMIN guard — the installation console itself.
+ *
+ * Stricter than `requirePlatformOwner`, and deliberately so: being the
+ * administrator of the FIRST institution (the platform-owner tenant on a fresh
+ * install) is not an appointment to run the service. Provisioning institutions,
+ * reading other institutions' connections and releasing held mail all require
+ * the explicit operator grant (`npm run platform:grant`, or the console's own
+ * grant route). That grant is what makes organization #1 stop being a shortcut.
+ *
+ * Absent the grant the answer is a plain 403: the caller is a real workspace
+ * administrator (otherwise the session would not exist), so refusing them
+ * honestly — rather than pretending the console is not there — is both truer
+ * and easier to support.
  */
 export function requirePlatformAdmin(req: Request, res: Response, next: NextFunction): void {
   if (!req.staff) {
     res.redirect("/login");
     return;
   }
-  if (req.staff.role !== "admin" || req.staff.is_platform_admin !== true) {
-    // Deliberately the same answer a tenant admin gets for an unknown route:
-    // the platform surface is not enumerable from inside a customer account.
-    res.status(404).send("Not found");
+  if (!isPlatformOperator(req.staff)) {
+    res.status(403).send("403 — this is a platform-level operation, not a workspace setting.");
     return;
   }
   next();

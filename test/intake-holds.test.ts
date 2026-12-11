@@ -91,7 +91,7 @@ describe("held mail is operator-only", () => {
   it("a tenant admin cannot reach the platform hold actions", async () => {
     const id = repo.holdIntake({ messageId: "conflict-2", reason: "unmatched_address" });
     const res = await post(alphaSession, "/platform/held/release", { hold_id: String(id), organization_id: String(alpha) });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(403);
     expect(repo.listIntakeHolds(10).find((row) => row.id === id)?.releasedOrganizationId).toBeNull();
   });
 

@@ -197,13 +197,13 @@ records what was built, what ran, and what is still not proven.
 | Area | Change | Where |
 |---|---|---|
 | Platform capability | No "organization 1 / head-office admin" shortcut remains. Gemini key, public origin, mailbox-free installation settings, tenant switching, held mail and provisioning all require `is_platform_admin`; a tenant admin gets `404`. A platform admin sees `Platform console` in the nav and changes the model key there. | `src/web/server.ts`, `src/web/platform.ts`, `src/db/repo.ts` (`getSession.can_switch`) |
-| Per-institution mailbox | New `organization_integrations` table, PK `(organization_id, provider)`: address, encrypted client secret + refresh token, `disabled_at`, `last_sync_at`, `last_error`. `src/ingestion/connections.ts` resolves one institution's connection: stored credentials win; env may supply a shared OAuth *client* only; a refresh token is never borrowed. | `src/db/db.ts`, `src/db/repo.ts`, `src/ingestion/connections.ts` |
+| Per-institution mailbox | New `organization_mail_connections` table, PK `organization_id` (one connection per institution): address, encrypted client secret + refresh token, `disabled_at`, `last_sync_at`, `last_error`. `src/ingestion/connections.ts` resolves one institution's connection: stored credentials win; env may supply a shared OAuth *client* only; a refresh token is never borrowed. | `src/db/db.ts`, `src/db/repo.ts`, `src/ingestion/connections.ts` |
 | Per-institution sending | `OrganizationSenderRouter` + `EmailSender.deliversFor`; `SendExtras.organizationId` at every send site (pipeline auto-send, follow-ups, manual template send); `senderDelivers(sender, org)` replaces the global `sender.delivers` check; `organizationSender` takes the From address from that institution's own connection. | `src/ingestion/senderRouter.ts`, `src/pipeline/adapters.ts`, `src/pipeline/index.ts`, `src/followups/index.ts`, `src/web/server.ts`, `src/branding.ts` |
 | Attribution before routing | `organizationForInboundAddress` returns `matched | unmatched | conflict`; the organization-1 fallback is gone; `processEmail` refuses an unattributed or suspended tenant with a visible skip reason. A mailbox's own connection owns its mail; mail addressed to another institution or to two institutions is held. | `src/db/repo.ts`, `src/ingestion/index.ts`, `src/pipeline/index.ts` |
 | Held intake | New `intake_holds` table (operator-only, `UNIQUE (provider, message_id)`), reasons `unmatched_address` / `conflicting_inbound_addresses` / `address_belongs_to_another_tenant`. `/platform` lists them with release-to-one-institution and discard; released mail is fetched and processed on that institution's next sync (`src/ingestion/holds.ts`), bound explicitly. No customer view ever shows held mail. | `src/db/db.ts`, `src/db/repo.ts`, `src/web/platform.ts`, `src/web/server.ts`, `src/ingestion/holds.ts` |
 | Per-institution sync | `serve` builds a mailbox per institution from its own connection, polls every non-suspended connection, records per-institution sync/error, and drains that institution's released holds. `gmailSync`/`gmailBackfill`/`gmailTest` are scoped to the acting institution; the OAuth callback rejects a transaction started in another institution. | `src/cli/serve.ts`, `src/web/server.ts` |
 | Suspension | One meaning on every path: sessions purged, sign-in and pages refused, intake skipped, manual/automated sends refused, follow-ups and escalation skipped, mailbox polling skipped. **Billing policy is explicit:** suspension also cancels the future renewal at period end, and reactivation does not silently restart billing. | `src/web/server.ts`, `src/ingestion/index.ts`, `src/followups/index.ts`, `src/billing/service.ts` |
-| Encrypted credentials | `src/util/secretbox.ts`: `v1.<keyId>.<payload>`, AES-256-GCM, key id in the value, refuses plaintext. `secrets` writes are encrypted when `SECRETS_ENCRYPTION_KEY` is set; `organization_integrations` secrets are always encrypted (a missing key is an error, not a fallback). Legacy plaintext stays readable and is migrated explicitly by `npm run secrets:encrypt`, which also moves a legacy single mailbox into organization 1's connection. | `src/util/secretbox.ts`, `src/db/repo.ts`, `src/cli/encryptSecrets.ts` |
+| Encrypted credentials | `src/util/secretbox.ts`: `v1.<keyId>.<payload>`, AES-256-GCM, key id in the value, refuses plaintext. `secrets` writes are encrypted when `SECRETS_ENCRYPTION_KEY` is set; `organization_mail_connections` secrets are always encrypted (a missing key is an error, not a fallback). Legacy plaintext stays readable and is migrated explicitly by `npm run secrets:encrypt`, which also moves a legacy single mailbox into organization 1's connection. | `src/util/secretbox.ts`, `src/db/repo.ts`, `src/cli/encryptSecrets.ts` |
 | Encrypted backups + alerts + drill | `npm run backup` encrypts the whole database (customer documents included) with `BACKUP_ENCRYPTION_KEY`, refuses plaintext by default, and alerts on failure (log line + optional HTTPS webhook). `restore` decrypts `.enc` transparently. `scripts/restore-drill.sh` restores into a temp copy, boots with `RESTORE_DRILL=1`, requires `/healthz` 200, asserts the drill guards, then deletes the copy. | `src/db/backupCrypto.ts`, `src/db/backupAlerts.ts`, `src/cli/backup.ts`, `src/cli/restore.ts`, `scripts/restore-drill.sh` |
 | Restored copy cannot act | `RESTORE_DRILL=1` disables mailbox polling, follow-up/escalation sweeps, all outbound senders (recording sender), the billing sweep, hosted checkout and the Paystack webhook (503). | `src/cli/serve.ts`, `src/billing/service.ts`, `src/web/billing-routes.ts` |
 
@@ -211,12 +211,13 @@ records what was built, what ran, and what is still not proven.
 
 | File | Covers |
 |---|---|
-| `test/two-organization-connections.test.ts` (new, 6) | two institutions through the real routes: B's credential save leaves A byte-identical; OAuth transaction is bound to the institution that started it and another institution cannot consume the state; disconnect B leaves A's token intact; sync/backfill are called with the acting institution only; sender selection per institution; `resolveGmailConnection` never lends A's token to B |
+| `test/two-organization-connections.test.ts` (new, 6) | two institutions through the real routes: B's credential save leaves A byte-identical; OAuth transaction is bound to the institution that started it and another institution cannot consume the state; disconnect B leaves A's token intact; sync/backfill are called with the acting institution only; sender selection per institution; `connectionCredentials` never lends A's token to B |
 | `test/suspension-all-paths.test.ts` (new, 7) | web (sessions purged, sign-in refused), intake (no case), pipeline skip reason, manual send (nothing sent), follow-ups (nothing sent), escalation sweep (skipped), billing (renewal canceled + audit text) |
-| `test/intake-holds.test.ts` (new, 6) | held mail invisible to tenants, operator-only actions (tenant gets 404), release to exactly one institution, discard, released mail processed on that institution's sync, idempotent holding |
+| `test/intake-holds.test.ts` (new, 6) | held mail invisible to tenants, operator-only actions (a customer administrator gets 403), release to exactly one institution, discard, released mail processed on that institution's sync, idempotent holding |
 | `test/secretbox.test.ts` (new, 11) | round trip, fresh nonce, refuses missing key, malformed key, wrong key, tampered ciphertext, legacy plaintext refusal, truncated payload; connection secrets stored encrypted and never in the status surface; write-only UI keeps stored secrets; disconnect destroys credentials but keeps the address |
 | `test/backups-and-restore-drill.test.ts` (new, 7) | whole-file encrypt/decrypt round trip, no plaintext in the backup, missing key refused, wrong key/tampered file refused, alert line written; in drill mode checkout throws, the sweep makes no provider call, the webhook answers 503 |
-| `test/tenant-attribution.test.ts` (rewritten) | `matched`/`unmatched`/`conflict`; no organization-1 fallback; conflict detection; bound connection owns its mail; cross-tenant address held; suspended mail not processed; pipeline refuses unattributed/suspended |
+| `test/tenant-attribution.test.ts` (rewritten) | `matched`/`unmatched`/`conflict`; no organization-1 fallback; conflict detection; bound connection owns its mail; a message naming another institution is held, not filed; suspended mail not processed; pipeline refuses unattributed/suspended |
+| `test/agent1-isolation.test.ts` (from `main`) | two customer institutions with real mailboxes, per-connection locks/generations, dedupe per (message, organization), held mail and platform powers — kept and made to pass against this branch's attribution rule |
 | `test/platform-console.test.ts` | the old "head office may administer the shared mailbox" tests replaced by per-institution ownership and isolated disconnect |
 | `test/web.test.ts`, `test/owner-acceptance.test.ts`, `test/gmail-*.test.ts`, `test/google-auth.test.ts`, `test/bughunt4.test.ts`, `test/pipeline-order-proofs.test.ts`, `test/gemini-model.test.ts`, `test/v5.test.ts`, `test/message-categories.test.ts`, `test/config-customisation.test.ts`, `test/demo-org.test.ts`, `test/billing-bughunt.test.ts`, `test/preflight.test.ts`, `test/ppr-secrets.test.ts` | updated to the per-institution model, platform-only model key, encrypted secrets, tenant switching as a platform capability, and the two new preflight findings |
 
@@ -225,7 +226,7 @@ records what was built, what ran, and what is still not proven.
 | Gate | Result |
 |---|---|
 | `npm run typecheck` | clean |
-| `npm test` | **116 files passed; 1016 passed, 1 skipped** |
+| `npm test` | **117 files passed; 1043 passed, 1 skipped** (after the merge below) |
 | `npm run eval:synthetic` | bars MET; no misclassified messages |
 | `npm run simulate` | 409/409 checks |
 | `npm run stress` | 1000/1000 clean; determinism 11/11 |
@@ -243,6 +244,40 @@ made that a real browser was driven.
 
 **Live Gmail, Paystack and deployment: unverified.** No real Google token exchange, mailbox fetch, send,
 Paystack charge or host deployment was performed here, and none is claimed.
+
+### 6.3b Re-verification after merging `main` (2026-12-09)
+
+`main` had meanwhile landed its own take on per-institution connections (PR #23). The two were
+reconciled by hand — no `-X ours`/`-X theirs`, no silently dropped hunk — onto **one** storage model and
+one attribution rule, then everything was re-run from scratch:
+
+| Gate | Result after the merge |
+|---|---|
+| `npm run typecheck` | clean |
+| `npm test` | **117 files passed; 1043 passed, 1 skipped** |
+| `npm run build` | clean |
+| `npm run eval:synthetic` | bars MET; no misclassified messages |
+| `npm run simulate` | 409/409 checks |
+| `npm run stress` | 1000/1000 clean; determinism 11/11 |
+| Boot smoke (fresh DB, `npm run serve`) | `/healthz` **200**; `SIGTERM` → `serve: stopped cleanly` |
+| `npm run backup` then `scripts/restore-drill.sh` | encrypted backup written; drill restored it, booted `RESTORE_DRILL=1`, `/healthz` 200, banner + billing guard present |
+| `npm run secrets:encrypt -- --dry-run`, real run, re-run | 3 plaintext rows → ciphertext; legacy mailbox migrated to the owning organization's connection; second run "nothing to do" |
+| `npm audit --omit=dev` | 0 vulnerabilities |
+
+What the merge changed in behaviour, deliberately:
+
+- **One mailbox table.** `organization_mail_connections` is the only storage; the
+  `gmailConnectionStatus`/`getGmailConnection`/`saveGmailConnection` family is a presentation layer over
+  it. The parallel `organization_integrations` table is gone.
+- **Credentials encrypted on write** in that table too, not just in `secrets`; a missing
+  `SECRETS_ENCRYPTION_KEY` refuses the write instead of storing plaintext.
+- **Attribution is stricter than either parent.** Mail fetched through an institution's mailbox is
+  checked against the recipient header: if it names another institution, or two at once, the message is
+  **held** for an operator — it is filed nowhere. `processEmail` refuses an unattributable message and a
+  suspended institution rather than falling back to organization 1.
+- **Platform powers need an explicit grant** (`staff_users.is_platform_admin`, re-read on every request)
+  or an administrator of the tenant `primary_organization_id` *names*; the setting has no implicit value,
+  so organization 1 confers nothing by default. `requirePlatformAdmin` answers 403 without that.
 
 ### 6.4 Still open after this work
 

@@ -17,10 +17,9 @@ import { Repo } from "../src/db/repo";
 import { seedDefaults } from "../src/db/seed";
 import { hashPassword } from "../src/util/password";
 import { createApp } from "../src/web/server";
-import { MockSender, MockVisionAdapter, senderDelivers, type EmailSender, type PipelineContext } from "../src/pipeline/adapters";
+import { MockSender, MockVisionAdapter, senderDeliversFor, type EmailSender, type SendExtras, type PipelineContext } from "../src/pipeline/adapters";
 import { makeHeuristicWatcher } from "../src/watcher";
-import { OrganizationSenderRouter } from "../src/ingestion/senderRouter";
-import { resolveGmailConnection } from "../src/ingestion/connections";
+import { connectionCredentials, connectionIsConnected } from "../src/ingestion/connections";
 import { webLogin } from "./helpers";
 
 let repo: Repo;
@@ -153,10 +152,11 @@ describe("two institutions, two mailboxes", () => {
     expect(out.status).toBe(302);
     expect(repo.gmailConnectionStatus(orgB)?.disabled).toBe(true);
     expect(repo.getGmailConnection(orgB)?.refreshToken).toBe("");
-    expect(resolveGmailConnection(repo, orgB)?.config).toBeNull();
+    expect(connectionCredentials(repo.getMailConnection(orgB))).toBeNull();
+    expect(connectionIsConnected(repo.getMailConnection(orgB))).toBe(false);
 
     expect(JSON.stringify(repo.getGmailConnection(orgA))).toBe(before);
-    expect(resolveGmailConnection(repo, orgA)?.config?.refreshToken).toBe("alpha-token");
+    expect(connectionCredentials(repo.getMailConnection(orgA))?.refreshToken).toBe("alpha-token");
   });
 
   it("sync and backfill are asked for one institution, and only that one", async () => {
@@ -164,14 +164,14 @@ describe("two institutions, two mailboxes", () => {
     repo.saveGmailConnection(orgB, {
       address: "intake@beta.example", clientId: "beta-client", clientSecret: "beta-secret", refreshToken: "beta-token",
     });
-    const syncCalls: Array<number | undefined> = [];
-    const backfillCalls: Array<[number, number | undefined]> = [];
+    const syncCalls: number[] = [];
+    const backfillCalls: Array<[number, number]> = [];
     const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender: new MockSender() } };
     const app = createApp({
       repo, ctx,
-      gmailSync: async (organizationId?: number) => { syncCalls.push(organizationId); return { ran: true, result: null }; },
-      gmailBackfill: async (days: number, organizationId?: number) => {
-        backfillCalls.push([days, organizationId]);
+      organizationSync: async (organizationId: number) => { syncCalls.push(organizationId); return { ran: true, result: null }; },
+      organizationBackfill: async (organizationId: number, days: number) => {
+        backfillCalls.push([organizationId, days]);
         return { ran: true, result: null };
       },
     });
@@ -184,43 +184,41 @@ describe("two institutions, two mailboxes", () => {
     expect((await post(a, "/settings/gmail/sync", {})).status).toBe(302);
     expect((await post(b, "/settings/gmail/backfill", { days: "90" })).status).toBe(302);
     expect(syncCalls).toEqual([orgA]);
-    expect(backfillCalls).toEqual([[90, orgB]]);
+    expect(backfillCalls).toEqual([[orgB, 90]]);
     // Neither request touched the other institution's sync state.
     expect(repo.gmailConnectionStatus(orgB)?.lastSyncAt ?? "").toBe("");
   });
 
   it("outbound mail is sent by the institution's own sender", async () => {
     const sent: Array<{ organizationId?: number; to: string }> = [];
-    const recording = (tag: string): EmailSender => ({
+    const recording = (tag: string, owners: number[]): EmailSender => ({
       delivers: true,
-      async send(to, _subject, _body, _threadId, extras) {
-        sent.push({ organizationId: extras?.organizationId, to });
-        if (extras?.organizationId === undefined) throw new Error(`${tag} sent without an organization`);
+      deliversFor: (organizationId: number) => owners.includes(organizationId),
+      async send(to: string, _subject: string, _body: string, _threadId: string, _extras: SendExtras | undefined, organizationId: number) {
+        sent.push({ organizationId, to });
+        if (!organizationId) throw new Error(`${tag} sent without an organization`);
       },
     });
-    const router = new OrganizationSenderRouter((organizationId) => (organizationId === orgA ? recording("A") : new MockSender()), new MockSender());
-    expect(senderDelivers(router, orgA)).toBe(true);
-    expect(senderDelivers(router, orgB)).toBe(false);
+    const sender = recording("A", [orgA]);
+    expect(senderDeliversFor(sender, orgA)).toBe(true);
+    // The institution with no connection never borrows another's sender.
+    expect(senderDeliversFor(sender, orgB)).toBe(false);
 
-    await router.send("applicant@example.test", "s", "b", "t", { organizationId: orgA });
-    expect(sent).toEqual([{ organizationId: orgA, to: "applicant@example.test" }]);
-    // An organisation with no connection never borrows another's sender: it
-    // falls back to the draft-recording sender, which delivers nothing.
-    await router.send("applicant@example.test", "s", "b", "t", { organizationId: orgB });
+    await sender.send("applicant@example.test", "s", "b", "t", undefined, orgA);
     expect(sent).toEqual([{ organizationId: orgA, to: "applicant@example.test" }]);
   });
 
-  it("resolveGmailConnection never lends one tenant's token to another", () => {
+  it("connectionCredentials never lends one tenant's token to another", () => {
     connectA();
-    const beta = resolveGmailConnection(repo, orgB);
-    expect(beta).toBeNull();
-    const alpha = resolveGmailConnection(repo, orgA)!;
-    expect(alpha.config?.refreshToken).toBe("alpha-token");
+    expect(repo.getMailConnection(orgB)).toBeNull();
+    expect(connectionCredentials(repo.getMailConnection(orgB))).toBeNull();
+    const alpha = connectionCredentials(repo.getMailConnection(orgA))!;
+    expect(alpha.refreshToken).toBe("alpha-token");
+    expect(alpha.address).toBe("intake@alpha.example");
     // An environment OAuth client is installation configuration, not a token:
-    // it may complete a missing client, never a missing refresh token.
-    const envOnly = resolveGmailConnection(repo, orgB, {
-      GOOGLE_CLIENT_ID: "env-client", GOOGLE_CLIENT_SECRET: "env-secret",
-    } as NodeJS.ProcessEnv);
-    expect(envOnly).toBeNull();
+    // it may complete a missing client secret, never a missing refresh token.
+    expect(connectionCredentials(repo.getMailConnection(orgB), { clientSecret: "env-secret" })).toBeNull();
+    expect(connectionCredentials({ ...repo.getMailConnection(orgA)!, client_secret: "" }, { clientSecret: "env-secret" })?.clientSecret)
+      .toBe("env-secret");
   });
 });

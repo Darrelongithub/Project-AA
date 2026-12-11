@@ -52,8 +52,8 @@ function main(): void {
     // The legacy shared mailbox becomes organization 1's own connection.
     const legacyAddress = repo.getSetting("gmail_address", "").trim();
     const legacyClientId = repo.getSetting("gmail_client_id", "").trim();
-    const legacySecret = repo.getSecret("gmail_client_secret").trim();
-    const legacyToken = repo.getSecret("gmail_refresh_token").trim();
+    const legacySecret = repo.getSecret("gmail_client_secret", 1).trim();
+    const legacyToken = repo.getSecret("gmail_refresh_token", 1).trim();
     const legacyExists = Boolean(legacyAddress || legacyClientId || legacySecret || legacyToken);
     const orgOneHasConnection = repo.gmailConnectionStatus(1) !== null;
     const migrateAddress = legacyAddress || orgAddressFallback(repo);
@@ -92,8 +92,8 @@ function main(): void {
         });
         repo.setSetting("gmail_address", "");
         repo.setSetting("gmail_client_id", "");
-        repo.deleteSecret("gmail_client_secret");
-        repo.deleteSecret("gmail_refresh_token");
+        repo.deleteSecret("gmail_client_secret", 1);
+        repo.deleteSecret("gmail_refresh_token", 1);
       }
     })();
     repo.audit(null, "system", "secrets_encrypted", `${plaintext.length} secret row(s) encrypted; legacy mailbox migrated: ${migrateLegacy}`);

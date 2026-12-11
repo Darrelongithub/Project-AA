@@ -52,7 +52,7 @@ import type { SendExtras } from "./adapters";
 import { LIFECYCLE_LABELS } from "../types";
 import { log, logField } from "../util/log";
 import { intakeHotwordsFor } from "../config";
-import type { PipelineContext } from "./adapters";
+import { senderDeliversFor, type PipelineContext } from "./adapters";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
@@ -63,17 +63,118 @@ export interface PipelineOptions {
 
 const DEFAULT_OPTS: PipelineOptions = { autoMissingDocsEmails: true, autoStatusAnswers: true };
 
+/**
+ * WHICH tenant owns this message, decided ONCE and before anything is claimed.
+ *
+ * Precedence:
+ *   1. `email.organizationId` — the connector (a mailbox connection, a portal,
+ *      the intake tester) binds ownership when it fetches the message. A
+ *      mailbox connection ALWAYS sets it, so mail fetched with customer A's
+ *      credentials can never become customer B's case.
+ *   2. no connector binding (a raw message from a shared mailbox or a test):
+ *      the recipient address may NAME an organization, and the fallback is
+ *      written to the audit trail so silent mis-attribution is visible.
+ *
+ * A recipient address is never allowed to OVERRIDE a connector binding.
+ */
+type IntakeResolution =
+  | { kind: "resolved"; organizationId: number; source: "connector" | "recipient" | "only-tenant" }
+  | { kind: "unattributed"; reason: "no-owner" | "ambiguous"; detail: string };
+
+/**
+ * WHICH tenant owns this message? Nothing here guesses organization 1.
+ *
+ * Precedence, and nothing else:
+ *   1. the connector/portal DECLARED it (that binding is authoritative, and is
+ *      established at the connector boundary, not from a header);
+ *   2. exactly one organization's configured inbound address appears on it;
+ *   3. the installation has exactly ONE organization, so there is no ambiguity.
+ *
+ * A message that names several organizations is a conflict, not a tie to break;
+ * a message that names none on a multi-tenant installation has no owner. Both
+ * come back "unattributed" so the caller can HOLD the mail for an operator
+ * instead of filing it somewhere a customer can see.
+ */
+function resolveIntakeTenant(
+  repo: PipelineContext["repo"],
+  email: IncomingEmail
+): IntakeResolution {
+  if (typeof email.organizationId === "number" && Number.isInteger(email.organizationId) && repo.getOrganization(email.organizationId)) {
+    return { kind: "resolved", organizationId: email.organizationId, source: "connector" };
+  }
+  const attribution = repo.organizationForInboundAddress(email.to);
+  if (attribution.kind === "matched") {
+    return { kind: "resolved", organizationId: attribution.organizationId, source: "recipient" };
+  }
+  if (attribution.kind === "conflict") {
+    return {
+      kind: "unattributed",
+      reason: "ambiguous",
+      detail: `recipients name several organizations (#${attribution.organizationIds.join(", #")})`,
+    };
+  }
+  const only = repo.onlyOrganizationId();
+  if (only !== null) return { kind: "resolved", organizationId: only, source: "only-tenant" };
+  return {
+    kind: "unattributed",
+    reason: "no-owner",
+    detail: `recipient ${email.to || "(no recipient header)"} matches no organization's inbound address`,
+  };
+}
+
 export async function processEmail(
   email: IncomingEmail,
   ctx: PipelineContext,
   opts: PipelineOptions = DEFAULT_OPTS
 ): Promise<ProcessResult> {
   const { repo } = ctx;
+  // The claim is per (organization, message): duplicate handling belongs to the
+  // connection that fetched the mail, so one tenant processing a message never
+  // suppresses the same message id arriving through another tenant's mailbox.
+  const resolution = resolveIntakeTenant(repo, email);
+  if (resolution.kind !== "resolved") {
+    // Not filed anywhere, not visible to any customer: the caller holds it.
+    repo.audit(null, "system", "intake_unattributed",
+      `${email.id.slice(0, 120)} — ${resolution.detail}; nothing was processed`);
+    log(`pipeline: holding ${logField(email.id.slice(0, 120))}`);
+    return {
+      skipped: true,
+      skipReason: "organization_unattributed",
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "message has no unambiguous owning organization; held for operator review",
+      flags: [],
+      missing: [],
+    };
+  }
+  const { organizationId } = resolution;
+  if (repo.isOrganizationSuspended(organizationId)) {
+    repo.audit(null, "system", "intake_suspended",
+      `${email.id.slice(0, 120)} — organization #${organizationId} is suspended; nothing was processed`);
+    return {
+      skipped: true,
+      skipReason: "organization_suspended",
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "this workspace is suspended; intake is paused, data retained",
+      flags: [],
+      missing: [],
+    };
+  }
+  email.organizationId = organizationId;
 
   // Atomic claim FIRST: a concurrent run of the same email loses here and
   // skips, so one message can never be processed (and replied to) twice.
-  if (!repo.claimProcessed(email.id, email.threadId)) {
-    log(`pipeline: skipping ${email.id} (already processed or claimed)`);
+  if (!repo.claimProcessed(email.id, email.threadId, organizationId)) {
+    log(`pipeline: skipping ${email.id} (already processed or claimed for organization #${organizationId})`);
     return {
       skipped: true,
       applicantId: null,
@@ -91,7 +192,7 @@ export async function processEmail(
     return await processEmailInner(email, ctx, opts);
   } catch (e) {
     // Release the claim: the ingest dead-letter machinery owns retries.
-    repo.unmarkProcessed(email.id);
+    repo.unmarkProcessed(email.id, organizationId);
     throw e;
   }
 }
@@ -102,53 +203,20 @@ async function processEmailInner(
   opts: PipelineOptions
 ): Promise<ProcessResult> {
   const { repo, adapters } = ctx;
-  // WHICH tenant? No implicit organization 1. A message that arrives without
-  // a resolved owner (or names several) is not processed at all: callers hold
-  // it for an operator instead of inventing a destination.
-  const attribution = email.organizationId === undefined
-    ? repo.organizationForInboundAddress(email.to)
-    : null;
-  const tenantId = email.organizationId
-    ?? (attribution?.kind === "matched" ? attribution.organizationId : null)
-    ?? repo.onlyOrganizationId();
-  if (tenantId === null) {
-    repo.unmarkProcessed(email.id);
-    return {
-      skipped: true,
-      skipReason: "organization_unattributed",
-      applicantId: null,
-      finalStatus: "Red",
-      lifecycle: "application_received",
-      autoSent: false,
-      autoKind: null,
-      category: "other",
-      reasoning: "message has no unambiguous owning organization; held for operator review",
-      flags: [],
-      missing: [],
-    };
+  const resolved = resolveIntakeTenant(repo, email);
+  if (resolved.kind !== "resolved") {
+    // processEmail already refuses an unattributed message; a direct caller of
+    // the inner function gets the same answer rather than a guessed tenant.
+    repo.unmarkProcessed(email.id, email.organizationId ?? 0);
+    throw new Error(`processEmailInner: message ${email.id} has no unambiguous owning organization`);
   }
-  if (repo.isOrganizationSuspended(tenantId)) {
-    repo.unmarkProcessed(email.id);
-    return {
-      skipped: true,
-      skipReason: "organization_suspended",
-      applicantId: null,
-      finalStatus: "Red",
-      lifecycle: "application_received",
-      autoSent: false,
-      autoKind: null,
-      category: "other",
-      reasoning: "this workspace is suspended; intake is paused",
-      flags: [],
-      missing: [],
-    };
-  }
+  const tenantId = resolved.organizationId;
   const billingRepo = new BillingRepository(repo.db);
   const tenantBilling = billingRepo.get(tenantId);
   const entitlement = billingAccess(tenantBilling, new Date());
   const mode = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   if (mode === "enforce" && entitlement.decision !== "full_access") {
-    repo.unmarkProcessed(email.id);
+    repo.unmarkProcessed(email.id, tenantId);
     billingRepo.recordAudit(tenantId, "system", "billing_pipeline_blocked", `intake skipped by billing enforcement (${entitlement.reason})`);
     return {
       skipped: true,
@@ -167,9 +235,21 @@ async function processEmailInner(
   if (mode === "observe" && entitlement.decision !== "full_access") {
     billingRepo.recordAudit(tenantId, "system", "billing_pipeline_observed", `intake would be blocked (${entitlement.reason})`);
   }
-  // Which tenant this message belongs to: declared by the connector/portal,
-  // else resolved from the address it was delivered to, else the head office.
+  // Which tenant this message belongs to: declared by the connector/portal
+  // (bound at the connector boundary), else resolved from the recipient.
   const intakeOrganizationId = tenantId;
+  // Say it out loud when the recipient header names no configured organization.
+  // The case still belongs to the organization that fetched the mail (that
+  // binding is authoritative), but a header that agrees with nobody is worth an
+  // audit row: it is usually an inbound address nobody has set yet.
+  if (repo.listOrganizations().length > 1) {
+    const recipient = repo.organizationForInboundAddress(email.to);
+    const recipientNamesAnother = recipient.kind === "matched" && recipient.organizationId !== tenantId;
+    if (recipient.kind === "unmatched" || recipientNamesAnother) {
+      repo.audit(null, "system", "tenant_attribution_fallback",
+        `"${email.subject}" to ${email.to || "(no recipient header)"} named no organization — processed for #${tenantId} because the connector declared it; set each tenant's inbound address under Settings`);
+    }
+  }
 
   // Classify FIRST: a configured Gemini categorizer must get its chance before
   // either the intake scorer can park mail or an intake rule can ignore it.
@@ -908,7 +988,7 @@ async function processEmailInner(
   //    drafted normally — it just gets queued instead of sent. A case type
   //    declares its own default (new case types default to draft — automation
   //    is opt-in per case type). ────────────────────────────────────────────
-  const replyMode: "auto" | "draft" = profileReplyMode === "draft" || profileReplyMode === "hold" ? "draft" : repo.automationMode(category);
+  const replyMode: "auto" | "draft" = profileReplyMode === "draft" || profileReplyMode === "hold" ? "draft" : repo.automationMode(category, intakeOrganizationId);
   const replyAttempted = autoKind !== null || ruleTemplateKey !== null;
   const heldForApproval = replyAttempted && replyMode === "draft";
   if (heldForApproval) {
@@ -1090,9 +1170,10 @@ async function processEmailInner(
         repo.audit(applicant.id, "system", "pack_incomplete", pack.issues.join("; "));
         repo.notify("review_needed", `${applicantNow.ref_number}: outgoing pack is incomplete — ${pack.issues[0]}`, applicant.id);
       }
-      if (!senderDelivers(adapters.sender, organizationId)) {
-        // An offline/mock sender is not a successful send. Keep the prepared
-        // reply in the human queue, and do not write an outbound email, an
+      if (!senderDeliversFor(adapters.sender, organizationId)) {
+        // An offline/mock sender — or a sender that has no connection for THIS
+        // organization — is not a successful send. Keep the prepared reply in
+        // the human queue, and do not write an outbound email, an
         // automatic-send outbox row, or an auto_sent decision record.
         repo.addOutbox({
           applicant_id: applicant.id,
@@ -1104,13 +1185,13 @@ async function processEmailInner(
           needs_approval: draftNeedsApproval ? 1 : 0,
         });
         repo.audit(applicant.id, "system", "email_not_delivered",
-          `no mail connection is configured, so "${draft.subject}" was NOT delivered to ${applicantNow.email_address}; reply kept as a draft`);
+          `no mail connection is configured for organization #${organizationId}, so "${draft.subject}" was NOT delivered to ${applicantNow.email_address}; reply kept as a draft`);
         autoSendUnavailable = true;
         queueForHuman = true;
         lifecycleAfter = "awaiting_review";
         log(`pipeline: reply held as a draft; mail is NOT connected for ${applicantNow.ref_number}`, "warn");
       } else {
-        await adapters.sender.send(applicantNow.email_address, draft.subject, draft.body, email.threadId, extras);
+        await adapters.sender.send(applicantNow.email_address, draft.subject, draft.body, email.threadId, extras, organizationId);
         repo.insertEmail({
           applicant_id: applicant.id,
           message_id: `${email.id}:auto-reply`,
@@ -1168,7 +1249,7 @@ async function processEmailInner(
   // ── Follow-up ladder (v3 feature 13) ─────────────────────────────────────
   // Missing-docs notices schedule the first reminder; a Green verdict cancels
   // any pending ladder for this applicant.
-  const ladderDaysStr = repo.getSetting("followup_ladder_days", "3,7,10");
+  const ladderDaysStr = repo.getOrganizationSetting(intakeOrganizationId, "followup_ladder_days", "3,7,10");
   const ladder = ladderDaysStr
     .split(",")
     .map((s) => Number(s.trim()))
@@ -1194,7 +1275,7 @@ async function processEmailInner(
     // SLA clock starts (feature 28); staff action stops it. A response rule
     // may declare its own target hours.
     // A corrupt setting must not crash intake (NaN → Invalid Date → throw).
-    const slaHours = replyAction?.sla_hours ?? envInt(repo.getSetting("sla_target_hours", "4"), 4);
+    const slaHours = replyAction?.sla_hours ?? envInt(repo.getOrganizationSetting(intakeOrganizationId, "sla_target_hours", "4"), 4);
     const due = new Date(Date.now() + slaHours * 3600_000).toISOString();
     const cur = repo.requireApplicant(applicant.id, "pipeline.human-review");
     if (!cur.sla_handled_at) repo.updateApplicant(applicant.id, { sla_due_at: due });

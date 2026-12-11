@@ -11,15 +11,24 @@ believed on its own.
 | --- | --- | --- |
 | Institution (tenant) | `organizations` | Platform operator (provision), the institution (name/branding/ref prefix) |
 | Tenant configuration (case types, documents, rules, templates, staff) | tenant-scoped rows | That institution's `admin` |
-| **Mailbox** (address, OAuth client secret, refresh token, sync state) | `organization_integrations`, PK `(organization_id, provider)` | That institution's `admin` |
+| **Mailbox** (address, OAuth client secret, refresh token, sync state) | `organization_mail_connections`, PK `organization_id` (one mailbox per institution) | That institution's `admin` |
 | **Sender** (From name/address/reply-to) | resolved per institution from its own connection + branding | That institution |
-| Documents, model key (Gemini), public origin, held mail, suspension, tenant switching | installation | `is_platform_admin` only |
+| Documents, model key (Gemini), public origin, held mail, suspension, tenant switching | installation | a platform operator (see below) |
 
-There is no installation-wide mailbox. Being **organization 1** grants no
-capability: the old "head-office admin" checks (Gmail credentials, the Gemini
-key, tenant switching) now require `is_platform_admin` and answer `404` to
-everyone else. `test/platform-console.test.ts` and
-`test/two-organization-connections.test.ts` pin this.
+There is no installation-wide mailbox. **Being organization 1 grants no
+capability.** Platform powers come from one of exactly two things:
+
+1. an explicit operator grant — `staff_users.is_platform_admin`, set by
+   `npm run platform:grant -- <username>` or by another operator in `/platform`;
+2. an administrator of the tenant that `primary_organization_id` *names*. The
+   setting has no implicit value here: until an operator names a head office,
+   there is no derived platform owner at all, so a fresh install cannot hand the
+   first customer's administrator the whole installation by accident.
+
+The grant is re-read from the database on every request, so revoking it takes
+effect immediately. Every platform route answers `403` to anyone else.
+`test/platform-console.test.ts`, `test/agent1-isolation.test.ts` and
+`test/intake-holds.test.ts` pin this.
 
 ## 2. Attribution happens before case-type routing
 
@@ -33,12 +42,16 @@ conflict  — more than one institution claims a recipient address
 ```
 
 - `matched` → processed as that institution.
-- `unmatched` → resolved only when the installation has exactly **one**
-  institution; otherwise **held**.
+- `unmatched` → processed as the institution whose **connector** fetched it
+  (a binding, not a guess). For address-only ingress (public webhook, CLI) it is
+  resolved only when the installation has exactly **one** institution;
+  otherwise it is **held**.
 - `conflict` → always **held** (never broken by row order).
-- A connection is bound to its own institution: mail fetched by institution B is
-  B's, whatever the address says. If the address belongs to another institution
-  or is ambiguous, the message is held rather than handed across.
+- A connection is bound to its own institution: mail fetched through institution
+  B's mailbox is B's. The recipient header is then *checked* against that
+  binding — if it names another institution, or two at once, the message is
+  **held**, not filed: it could be a forward, a mis-send, or correspondence
+  about one institution that another happens to hold.
 - A suspended institution's mail is skipped entirely — no case, no reply.
 
 ## 3. Held intake is operator-only
@@ -58,12 +71,12 @@ connection that fetched it. Held mail:
 
 ## 4. Senders are per institution
 
-`OrganizationSenderRouter` resolves a sender from the *sending* institution's own
-connection; an institution with no connection gets the draft-recording sender
-(delivers nothing) rather than another institution's mailbox. Every send path
-sets `SendExtras.organizationId`, and delivery capability is asked per
-institution (`senderDelivers`). The From address comes from that institution's
-connection, not from a shared setting.
+`GmailSender` resolves a client from the *sending* institution's own connection
+(`organization_mail_connections`); an institution with no connection gets the
+draft-recording sender (delivers nothing) rather than another institution's
+mailbox. Every send path carries the organization explicitly, delivery
+capability is asked per institution (`senderDeliversFor`), and the From address
+comes from that institution's connection, not from a shared setting.
 
 ## 5. Suspension — one meaning, every path
 
@@ -93,7 +106,10 @@ unambiguous. `test/suspension-all-paths.test.ts` exercises every row above.
 - `secrets` rows are encrypted on write by a current build; legacy plaintext rows
   are readable so an upgrade cannot lock anyone out, and
   `npm run secrets:encrypt` rewrites them (and migrates a legacy single mailbox
-  into organization 1's connection).
+  into the one organization that owned it — never a copy to every tenant).
+- Mailbox credentials (`organization_mail_connections.client_secret`,
+  `refresh_token`) are **always** encrypted on write: without
+  `SECRETS_ENCRYPTION_KEY` the write is refused rather than stored in clear.
 - A database backup contains every customer document, so it is encrypted as a
   whole with a **separate** key (`BACKUP_ENCRYPTION_KEY`); plaintext backups
   require an explicit `ALLOW_UNENCRYPTED_BACKUPS=1`.

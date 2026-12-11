@@ -33,10 +33,10 @@ function main(): void {
   const repo = new Repo(openDb(cfg.dbPath));
   seedDefaults(repo, { live: cfg.mode === "live" });
 
-  // A corrupt setting must not crash the run with an opaque RangeError from
-  // Invalid Date — fall back to the documented 730-day default.
-  const retentionDays = envInt(repo.getSetting("retention_days", "730"), 730);
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 3600_000).toISOString();
+  /** A corrupt value must not crash the run with an opaque RangeError from an
+   *  Invalid Date — fall back to the documented 730-day default. */
+  const retentionDaysFor = (organizationId: number): number =>
+    envInt(repo.getOrganizationSetting(organizationId, "retention_days", "730"), 730);
   const archiveDir = path.resolve(path.dirname(path.resolve(cfg.dbPath)), "archive");
   fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
   const archiveDirStat = fs.lstatSync(archiveDir);
@@ -56,9 +56,15 @@ function main(): void {
 
   // retentionDue normalises the two date formats before comparing — a raw
   // string compare archives cases up to 24 h early on the boundary day.
-  const candidates = repo.allApplicants(realm).filter(
-    (a) => a.lifecycle === "completed" && retentionDue(a.updated_at, cutoff)
-  );
+  // Each customer's own retention window decides when ITS completed cases are
+  // archived: one organization holding records for two years must not have them
+  // swept because another organization keeps theirs for one.
+  const candidates = repo.allApplicants(realm).filter((a) => {
+    if (a.lifecycle !== "completed") return false;
+    const days = retentionDaysFor(a.organization_id ?? 1);
+    const cutoff = new Date(Date.now() - days * 24 * 3600_000).toISOString();
+    return retentionDue(a.updated_at, cutoff);
+  });
 
   let archived = 0;
   let failed = 0;
@@ -66,10 +72,12 @@ function main(): void {
   for (const candidate of candidates) {
     let archivePath = "";
     try {
+      const days = retentionDaysFor(candidate.organization_id ?? 1);
+      const cutoff = new Date(Date.now() - days * 24 * 3600_000).toISOString();
       const reference = repo.archiveAndDeleteDueApplicant(
         candidate.id,
         cutoff,
-        retentionDays,
+        days,
         (record) => {
           // Reference numbers come from persisted rows. Refuse path separators
           // or unexpected characters rather than letting a row choose a path.
@@ -119,7 +127,7 @@ function main(): void {
 
   console.log(
     `retain: ${archived} completed case(s) archived and removed; ${noLongerDue} no longer eligible; ` +
-    `${failed} failed; ${candidates.length} initial candidate(s) (retention ${retentionDays} days; ` +
+    `${failed} failed; ${candidates.length} initial candidate(s) (retention is each organization's own window; ` +
     `realm: ${allRealms ? "live + demo" : "live only"}).`
   );
   if (failed > 0) process.exitCode = 1;

@@ -73,11 +73,11 @@ async function get(path: string, session: { cookie: string }): Promise<Response>
 
 describe("platform console access", () => {
   it("is invisible to an institution administrator", async () => {
-    expect((await get("/platform", tenant)).status).toBe(404);
+    expect((await get("/platform", tenant)).status).toBe(403);
     const attempted = await post("/platform/organizations/create", tenant, {
       name: "Rogue College", ref_prefix: "RG", admin_username: "rogue", admin_display_name: "Rogue Admin",
     });
-    expect(attempted.status).toBe(404);
+    expect(attempted.status).toBe(403);
     expect(repo.listOrganizations().some((o) => o.name === "Rogue College")).toBe(false);
   });
 
@@ -92,7 +92,7 @@ describe("platform console access", () => {
 
   it("refuses institution creation from a tenant's own configuration page", async () => {
     const res = await post("/config/organizations/create", tenant, { name: "Shadow Org", ref_prefix: "SH" });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(403);
     expect(repo.listOrganizations().some((o) => o.name === "Shadow Org")).toBe(false);
   });
 });

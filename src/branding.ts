@@ -5,26 +5,30 @@ import { EMAIL_BANNER_BASE64 } from "./web/logo";
 
 export const DEFAULT_ORGANIZATION_NAME = "Organization";
 
-export function organizationName(repo: Pick<Repo, "getOrganization" | "getSetting">, organizationId = 1): string {
+export function organizationName(repo: Pick<Repo, "getOrganization" | "getOrganizationSetting">, organizationId: number): string {
   const organization = repo.getOrganization(organizationId);
   if (organization?.name?.trim()) {
     // Organization #1 may still be edited by an older Settings client that
-    // writes the mirrored legacy key. New organizations never consult it.
+    // writes the mirrored name into that organization's own settings. Another
+    // tenant's value is never consulted.
     if (organizationId === 1) {
-      const mirrored = repo.getSetting("institution_name", "").trim();
+      const mirrored = repo.getOrganizationSetting(1, "institution_name", "").trim();
       if (mirrored && mirrored !== DEFAULT_ORGANIZATION_NAME) return mirrored;
     }
     return organization.name.trim();
   }
   // Compatibility for databases created before the organization table. This is
   // a migration bridge, not a product identity; new organizations always have a row.
-  return repo.getSetting("institution_name", DEFAULT_ORGANIZATION_NAME).trim() || DEFAULT_ORGANIZATION_NAME;
+  // A fresh install has no organization at all yet: its public pages show the
+  // neutral placeholder rather than borrowing a tenant's name (or crashing).
+  if (!organization) return DEFAULT_ORGANIZATION_NAME;
+  return repo.getOrganizationSetting(organizationId, "institution_name", DEFAULT_ORGANIZATION_NAME).trim() || DEFAULT_ORGANIZATION_NAME;
 }
 
 /** Kept as a source-compatible alias for integrations written before WLR. */
 export const institutionName = organizationName;
 
-export function organizationTheme(repo: Repo, organizationId = 1): OrganizationTheme {
+export function organizationTheme(repo: Repo, organizationId: number): OrganizationTheme {
   const theme = repo.getOrganization(organizationId)?.theme;
   const previousDefault = theme && (
     (theme.primary.toLowerCase() === "#334155" && theme.accent.toLowerCase() === "#0f766e") ||
@@ -38,63 +42,62 @@ export function organizationTheme(repo: Repo, organizationId = 1): OrganizationT
   return theme;
 }
 
-export function organizationLogo(repo: Repo, organizationId = 1): string | null {
+export function organizationLogo(repo: Repo, organizationId: number): string | null {
   return repo.getOrganization(organizationId)?.logo ?? null;
 }
 
-/** PPR P1-5: sender identity applied to every outgoing message. */
+/**
+ * PPR P1-5: sender identity applied to every outgoing message.
+ *
+ * The From ADDRESS is the connected mailbox of THIS organization: mail a
+ * customer sends must leave through that customer's own sender, never through
+ * whichever mailbox happens to be connected for somebody else. When the
+ * organization has no connection, no From address is forced and the send path
+ * reports that mail is not connected for it.
+ */
 export function organizationSender(
-  repo: Pick<Repo, "getOrganization" | "gmailConnectionStatus">,
-  organizationId = 1
+  repo: Pick<Repo, "getOrganization" | "getMailConnection">,
+  organizationId: number
 ): { fromName: string | null; fromAddress: string | null; replyTo: string | null } {
   const org = repo.getOrganization(organizationId);
+  const connection = repo.getMailConnection(organizationId);
   return {
     fromName: org?.from_name?.trim() || null,
-    // THIS institution's mailbox. A shared setting would send one tenant's
-    // replies As another tenant — the exact cross-tenant leak this work removes.
-    fromAddress: repo.gmailConnectionStatus(organizationId)?.address?.trim() || null,
+    fromAddress: connection?.address?.trim() || null,
     replyTo: org?.reply_to?.trim() || null,
   };
 }
 
 /**
- * Read a branding setting for one organization.
+ * Read a branding setting for ONE organization.
  *
- * Settings are installation-global in this schema, so the per-organization key
- * (`<key>_<organizationId>`) is read first and the bare legacy key is honoured
- * **only for organization 1** — the original single tenant whose uploads are
- * stored under the un-suffixed name. Reading the bare key for every tenant
- * handed organization 1's banner to every other organization (BUG-10).
+ * These belong to the customer: a banner, a signature and a tagline are that
+ * organization's identity and are read from that organization's settings only.
+ * Nothing falls back to another tenant (reading the bare installation key for
+ * every tenant is what handed organization 1's banner to everyone — BUG-10).
  */
 export function orgSetting(
-  repo: Pick<Repo, "getSetting">,
+  repo: Pick<Repo, "getOrganizationSetting">,
   key: string,
   organizationId: number,
   fallback = ""
 ): string {
-  const scoped = repo.getSetting(`${key}_${organizationId}`, "").trim();
-  if (scoped) return scoped;
-  if (organizationId === 1) return repo.getSetting(key, "").trim();
-  return fallback;
+  return repo.getOrganizationSetting(organizationId, key, "").trim() || fallback;
 }
 
-/**
- * Write a branding setting for one organization — the write-side counterpart of
- * `orgSetting`. Organization 1 also keeps the legacy bare key in sync, so
- * anything still reading the un-suffixed name sees the same value.
- */
+/** Write a branding setting for one organization — the counterpart of `orgSetting`. */
 export function setOrgSetting(
-  repo: Pick<Repo, "setSetting">,
+  repo: Pick<Repo, "setOrganizationSetting" | "deleteOrganizationSetting">,
   key: string,
   organizationId: number,
   value: string
 ): void {
-  repo.setSetting(`${key}_${organizationId}`, value);
-  if (organizationId === 1) repo.setSetting(key, value);
+  if (value === "") repo.deleteOrganizationSetting(organizationId, key);
+  else repo.setOrganizationSetting(organizationId, key, value);
 }
 
 /** Resolve an organization logo into the email-banner shape when possible. */
-export function emailBanner(repo: Repo, organizationId = 1): { mime: string; base64: string } | null {
+export function emailBanner(repo: Repo, organizationId: number): { mime: string; base64: string } | null {
   // Prefer this organization's own uploaded banner, then its logo, then the
   // built-in default mark.
   const configured = orgSetting(repo, "email_banner", organizationId);
@@ -112,8 +115,8 @@ export function emailBanner(repo: Repo, organizationId = 1): { mime: string; bas
 
 /** Optional email signature block (name, title, phone, extra line). */
 export function organizationSignature(
-  repo: Pick<Repo, "getSetting" | "getOrganization">,
-  organizationId = 1
+  repo: Pick<Repo, "getOrganizationSetting" | "getOrganization">,
+  organizationId: number
 ): { name: string; title: string; phone: string; line: string } {
   // Scoped per organization: one tenant's signature must never ride on another
   // tenant's mail (BUG-10).

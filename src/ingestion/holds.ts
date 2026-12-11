@@ -26,7 +26,7 @@ export async function processReleasedHolds(
   let processed = 0;
   for (const hold of repo.listReleasedHoldsForOrganization(organizationId)) {
     try {
-      if (repo.isProcessed(hold.messageId)) {
+      if (repo.isProcessed(hold.messageId, organizationId)) {
         repo.completeIntakeHold(hold.id, "already processed");
         continue;
       }

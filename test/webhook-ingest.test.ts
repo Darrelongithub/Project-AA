@@ -155,7 +155,7 @@ describe("webhook ingest: a valid submission opens a case through the normal pip
     expect(outcome.outcome).not.toBe("auto_approved");
     expect(outcome.outcome_route).toBeNull();
     expect(outcome.decision_by).toBeNull();
-    expect(repo.getSetting("automation_mode", "")).toBe("draft");
+    expect(repo.getOrganizationSetting(1, "automation_mode", "")).toBe("draft");
     // A reply is drafted, not dispatched, while the automation switch is on draft.
     expect(sender.sent.some((m) => m.to === "miriam.okafor@example.org")).toBe(false);
   });

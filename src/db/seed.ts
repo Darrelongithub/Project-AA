@@ -2,6 +2,7 @@
 import type { Repo } from "./repo";
 import type { RuleNode } from "../types";
 import { DEFAULT_SETTINGS, addIntakeHotwords } from "../config";
+import { ORGANIZATION_SETTING_DEFAULTS } from "./repo";
 
 export const TEMPLATE_SEEDS = [
   { key: "ack_received", name: "Information received", subject: "Information received — {ref}", body: "Hello {first_name},\n\nWe received the information for your case {ref}.\n\n{checklist}\n\nCurrent stage: {status}. A reviewer will confirm the outcome.\n\n{institution}" },
@@ -23,10 +24,31 @@ export function seedStarterTemplates(repo: Repo, organizationId: number): void {
   })();
 }
 
+/**
+ * Operational defaults for EVERY existing organization, written into that
+ * organization's own settings.
+ *
+ * Nothing is written to the installation-wide `settings` table here: a boot
+ * must not recreate the shared rows this release just moved out of, or an
+ * operator's organisation-1 value would silently become every tenant's value
+ * again on the next restart. New organizations get the same defaults from
+ * `Repo.createOrganization`.
+ */
 export function seedDefaults(repo: Repo, _opts: { live?: boolean } = {}): void {
   repo.db.transaction(() => {
-    for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-      if (!repo.db.prepare("SELECT 1 FROM settings WHERE key = ?").get(key)) repo.setSetting(key, value);
+    for (const organization of repo.listOrganizations()) {
+      const seed = (key: string, value: string) => {
+        // Only keys this organization has never set. Presence, not truthiness:
+        // an administrator who saved an empty value keeps it instead of having
+        // a default pushed back over their edit.
+        if (!repo.hasOrganizationSetting(organization.id, key)) {
+          repo.setOrganizationSetting(organization.id, key, value);
+        }
+      };
+      for (const [key, value] of Object.entries(ORGANIZATION_SETTING_DEFAULTS)) seed(key, value);
+      // The starter intake word list lives with the installation defaults
+      // (`DEFAULT_SETTINGS`) and is seeded into each organization's own copy.
+      if (DEFAULT_SETTINGS.intake_hotwords) seed("intake_hotwords", DEFAULT_SETTINGS.intake_hotwords);
     }
     repo.purgeExpiredSessions();
   })();

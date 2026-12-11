@@ -133,7 +133,7 @@ describe("the inbound address is editable in Settings", () => {
   });
 });
 
-describe("ingestion files mail under the tenant it was delivered to", () => {
+describe("ingestion files mail under the tenant whose CONNECTOR fetched it", () => {
   const message = (over: Partial<IncomingEmail>): IncomingEmail => ({
     id: over.id ?? "att-1", threadId: over.threadId ?? "att-thread", from: "sam@example.org", fromName: "Sam Okonkwo",
     subject: "Freight quote for a consignment", body: "Please quote our consignment.",
@@ -150,9 +150,11 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     };
   }
 
-  it("a message addressed to tenant 2 opens a tenant-2 case with tenant-2 wording", async () => {
+  it("mail fetched through tenant 2's connection opens a tenant-2 case with tenant-2 wording", async () => {
     const org2 = secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-2", to: "freight@hillcrest.example" })]) as never, ctx, 14);
+    // The organization is bound at the CONNECTOR boundary, not inferred from
+    // the recipient afterwards.
+    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-2", to: "freight@hillcrest.example" })]) as never, ctx, 14, undefined, org2);
     expect(results.length).toBe(1);
     const caseRow = repo.getApplicant(results[0].applicantId!)!;
     expect(caseRow.organization_id).toBe(org2);
@@ -164,69 +166,66 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     expect(repo.recentAudit(20).some((a) => a.event === "tenant_attribution_fallback")).toBe(false);
   });
 
-  it("a message that names no tenant is held, creates no case and stays invisible", async () => {
+  it("a message that names no tenant stays with the fetching organization, and the guess is audited", async () => {
+    // Two tenants exist, and the message arrives at an address that belongs to
+    // neither. Ownership is still unambiguous — the connector that fetched it —
+    // so the case must land there. What gets audited is the weaker fact that
+    // the recipient header agreed with nobody.
     secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-3", to: "unknown@example.org", subject: "Service request", body: "Please advise on our service request." })]) as never, ctx, 14);
-    expect(results.length).toBe(0);
-    expect(repo.countOpenIntakeHolds()).toBe(1);
-    const hold = repo.listIntakeHolds(10)[0];
-    expect(hold.reason).toContain("unmatched");
-    expect(hold.envelopeFrom).toBe("sam@example.org");
-    // Nothing was filed anywhere: no head-office fallback, no tenant-2 case.
-    expect(repo.allApplicants(0, ["SERVICE_REQUEST", "VENDOR_INTAKE", "ACCESS_REQUEST"]).length).toBe(0);
-    expect(repo.recentAudit(20).some((a) => a.event === "tenant_attribution_fallback")).toBe(false);
+    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-3", to: "unknown@example.org", subject: "Service request", body: "Please advise on our service request." })]) as never, ctx, 14, undefined, 1);
+    const caseRow = repo.getApplicant(results[0].applicantId!)!;
+    expect(caseRow.organization_id).toBe(1);
+    expect(caseRow.ref_number).toMatch(/^ORG-/);
+    const fallback = repo.recentAudit(20).find((a) => a.event === "tenant_attribution_fallback");
+    expect(fallback).toBeTruthy();
+    expect(fallback!.detail).toContain("named no organization");
+    expect(fallback!.detail).toContain("unknown@example.org");
+    // And it never became Hillcrest's.
+    expect(repo.allApplicants(0, [])).toHaveLength(0);
   });
 
-  it("a message naming two tenants' addresses is held as a conflict", async () => {
-    repo.updateOrganization(1, { inboundAddress: "intake@example.org" });
-    const org2 = secondTenant("intake@example.org"); // duplicates organization 1's address
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-conflict", to: "intake@example.org" })]) as never, ctx, 14);
-    expect(results.length).toBe(0);
-    const hold = repo.listIntakeHolds(10).find((h) => h.messageId === "att-conflict")!;
-    expect(hold.reason).toBe("conflicting_inbound_addresses");
-    expect(hold.detail).toContain(String(org2));
-    expect(hold.connectionOrganizationId).toBeNull();
-  });
-
-  it("the mailbox's own connection owns its mail, whatever the address says", async () => {
+  it("mail fetched by one tenant's connector can NEVER become another tenant's case", async () => {
+    // The reproduction: an address belonging to tenant 2 shows up in tenant 1's
+    // mailbox. Ownership is bound at the connector AND the address header is
+    // checked against that binding. A message that names ANOTHER institution's
+    // intake address is ambiguous — it could be a forward, a mis-send, or mail
+    // about tenant 2 that tenant 1 happens to hold — so it is HELD for the
+    // operator. It becomes nobody's case: not Hillcrest's, and not tenant 1's.
     const org2 = secondTenant("freight@hillcrest.example");
     const results = await ingestNewEmails(
-      fakeMailbox([message({ id: "att-bound", to: "someone-else@example.org" })]) as never, ctx, 14,
-      { autoMissingDocsEmails: false, autoStatusAnswers: false }, org2,
+      fakeMailbox([message({
+        id: "att-cross", to: "freight@hillcrest.example",
+        subject: "Service request", body: "Please advise on our service request.",
+      })]) as never,
+      ctx, 14, undefined, 1,
     );
-    expect(results.length).toBe(1);
-    expect(repo.getApplicant(results[0].applicantId!)!.organization_id).toBe(org2);
-    expect(repo.countOpenIntakeHolds()).toBe(0);
+    expect(results).toHaveLength(0); // nothing was processed
+    expect(repo.allApplicants(0, [])).toHaveLength(0); // nothing landed in Hillcrest
+    expect(repo.allApplicants(1, [])).toHaveLength(0); // and nothing was filed under tenant 1 either
+    const held = repo.listIntakeHolds(10).find((row) => row.messageId === "att-cross");
+    expect(held).toBeTruthy();
+    expect(held!.reason).toBe("address_belongs_to_another_tenant");
+    expect(held!.connectionOrganizationId).toBe(1);
+    expect(held!.releasedOrganizationId).toBeNull();
+    expect(held!.completedAt).toBeNull();
+    expect(org2).toBeGreaterThan(1);
   });
 
-  it("a bound connection never hands its mail to another tenant's address", async () => {
-    repo.updateOrganization(1, { inboundAddress: "intake@example.org" });
-    const org2 = secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(
-      fakeMailbox([message({ id: "att-cross", to: "intake@example.org" })]) as never, ctx, 14,
-      { autoMissingDocsEmails: false, autoStatusAnswers: false }, org2,
-    );
-    expect(results.length).toBe(0); // would have been filed under organization 1
-    const hold = repo.listIntakeHolds(10).find((h) => h.messageId === "att-cross")!;
-    expect(hold.connectionOrganizationId).toBe(org2);
-    expect(hold.reason).toBe("address_belongs_to_another_tenant");
+  it("the pipeline refuses an unattributable message instead of defaulting to organization 1", async () => {
+    secondTenant("freight@hillcrest.example");
+    const result = await processEmail(message({ id: "att-6", to: "nobody@example.org" }), ctx);
+    expect(result.skipped).toBe(true);
+    if (!result.skipped) throw new Error("expected a skip");
+    expect(result.skipReason).toBe("organization_unattributed");
+    expect(result.applicantId).toBeNull();
   });
 
-  it("suspended mail is not processed even when it is attributable", async () => {
-    const org2 = secondTenant("freight@hillcrest.example");
-    repo.setOrganizationSuspended(org2, "test suspension");
-    const results = await ingestNewEmails(
-      fakeMailbox([message({ id: "att-susp", to: "freight@hillcrest.example" })]) as never, ctx, 14,
-      { autoMissingDocsEmails: false, autoStatusAnswers: false }, org2,
-    );
-    expect(results.length).toBe(0);
-    expect(repo.allApplicants(0, []).filter((a) => a.organization_id === org2).length).toBe(0);
-  });
-
-  it("the pipeline attributes by address when the caller did not", async () => {
-    const org2 = secondTenant("freight@hillcrest.example");
-    const result = await processEmail(message({ id: "att-4", to: "freight@hillcrest.example" }), ctx);
-    expect(repo.getApplicant(result.applicantId!)!.organization_id).toBe(org2);
+  it("the pipeline refuses a suspended tenant", async () => {
+    repo.setOrganizationSuspended(1, "test suspension");
+    const result = await processEmail(message({ id: "att-7", to: "intake@example.org", organizationId: 1 }), ctx);
+    expect(result.skipped).toBe(true);
+    if (!result.skipped) throw new Error("expected a skip");
+    expect(result.skipReason).toBe("organization_suspended");
   });
 
   it("the pipeline refuses an unattributable message instead of defaulting to organization 1", async () => {

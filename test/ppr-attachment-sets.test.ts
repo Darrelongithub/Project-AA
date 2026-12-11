@@ -124,7 +124,9 @@ describe("PPR P0-5: attachment sets replace hardcoded packs (E3 closed)", () => 
     repo.upsertTemplate("enq_reply", "Enquiry reply", "Our information", "Hello {name},\n\nHere is our information.", true, "Enquiry pack", org.id);
     // Automation is opt-in twice over: the global mode holds every automated
     // reply until it is released, and the case type carries its own default.
-    releaseAutomation(repo);
+    // Both gates are the GREENFIELD organization's own — releasing the head
+    // office's switches must not release anybody else's.
+    releaseAutomation(repo, undefined, org.id);
     repo.updateCaseTypeProfile(enq.id, { default_reply_action: "auto", evidence_gate: 0 });
     expect((await post("/config/workflow-rules/save", {
       name: "Enquiries get the handbook",

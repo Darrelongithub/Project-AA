@@ -92,7 +92,7 @@ The default mode is `MODE=mock`; external services are not contacted in that mod
 
 Do **not** grant `gmail.modify`: the application does not delete, label, move, or mark mail as read. No Gmail or Gemini endpoint has been exercised against a real account as part of the repository's automated checks. See the pilot checklist in [`BUGS.md`](BUGS.md#real-mail-pilot-unverified).
 
-Mailbox credentials live in `organization_integrations` and other secrets in `secrets` — never in the rendered/exportable settings bag — and are stored as versioned AES-256-GCM values (`v1.<keyId>.<payload>`) when `SECRETS_ENCRYPTION_KEY` is set, which a live deployment must do. `npm run secrets:encrypt` migrates legacy plaintext rows and a legacy single mailbox. Backups are encrypted separately with `BACKUP_ENCRYPTION_KEY`; see [`docs/deploy-recipe.md`](docs/deploy-recipe.md).
+Mailbox credentials live in `organization_mail_connections` and other secrets in `secrets` — never in the rendered/exportable settings bag — and are stored as versioned AES-256-GCM values (`v1.<keyId>.<payload>`) when `SECRETS_ENCRYPTION_KEY` is set, which a live deployment must do. `npm run secrets:encrypt` migrates legacy plaintext rows and a legacy single mailbox. Backups are encrypted separately with `BACKUP_ENCRYPTION_KEY`; see [`docs/deploy-recipe.md`](docs/deploy-recipe.md).
 
 The Gemini (document AI) key is installation-wide and managed in the **platform console** by a platform operator — being organization 1 grants nothing. It is read only from the secret store; `GEMINI_API_KEY` environment values are not used. `GEMINI_MODEL` remains an optional, non-secret model-name override. Do not put credentials into source control or chat.
 

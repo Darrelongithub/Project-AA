@@ -205,7 +205,7 @@ describe("web: cases, compose, settings slots", () => {
       body: `_csrf=${auth.csrf}&gemini_api_key=AIza-nope&gemini_model=gemini-1.5-flash`,
       redirect: "manual",
     });
-    expect(refused.status).toBe(404);
+    expect(refused.status).toBe(403);
 
     const operator = repo.getStaffByUsername("admin")!;
     repo.setPlatformAdmin(operator.id, true);

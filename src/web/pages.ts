@@ -3,8 +3,8 @@
  * Single source of truth: nothing is rendered that isn't in the DB.
  */
 import { envInt } from "../util/envnum";
-import { resolveGmailConnection } from "../ingestion/connections";
 import { resolveLookbackDays } from "../ingestion/sync";
+import { missingConnectionParts } from "../ingestion/connections";
 import type { Repo } from "../db/repo";
 import type { ApplicantRow, CaseType, DocType, EmailRecord, RuleNode, StaffUser } from "../types";
 import { EMAIL_CATEGORIES, EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, PERMISSIONS, PERMISSION_LABELS } from "../types";
@@ -95,7 +95,7 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
   <p class="sub center">${esc(institution)} · Case operations, considered clearly</p>
   ${okMsg ? `<div class="flash ok" style="position:static;margin-bottom:14px">${esc(okMsg)}</div>` : ""}
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
-  ${googleEnabled ? `<a class="btn" href="/auth/google" style="width:100%;background:#fff;color:#1f1f1f;border:1px solid #dadce0;box-shadow:none;display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.2l6.7-6.7C35.8 2.4 30.3 0 24 0 14.6 0 6.3 5.4 2.1 13.3l7.8 6.1C12 13.5 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4H24v8.5h12.4c-.5 2.6-2.1 4.8-4.4 6.2l7.8 6.1c4.5-4.2 7.1-10.4 7.1-17.9z"/><path fill="#FBBC05" d="M9.9 28.2c-.4-1.2-.6-2.5-.6-3.7s.2-2.5.6-3.7l-7.8-6.1C.7 17.8 0 20.8 0 24s.7 6.2 2.1 9.3l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.6l-7.8-6.1c-2.1 1.4-4.8 2.3-7.7 2.3-5.8 0-10.8-3.9-12.5-9.2l-7.8 6.1C6.3 42.6 14.6 48 24 48z"/></svg> Continue with Google</a><div style="display:flex;align-items:center;gap:12px;margin:10px 0 14px"><div style="flex:1;height:1px;background:var(--line)"></div><span class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-size:11px">or with your username</span><div style="flex:1;height:1px;background:var(--line)"></div></div>` : ""}
+  ${googleEnabled ? `<p class="small">New here? <a href="/signup">Create a workspace with Google</a></p><a class="btn" href="/auth/google" style="width:100%;background:#fff;color:#1f1f1f;border:1px solid #dadce0;box-shadow:none;display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.2l6.7-6.7C35.8 2.4 30.3 0 24 0 14.6 0 6.3 5.4 2.1 13.3l7.8 6.1C12 13.5 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4H24v8.5h12.4c-.5 2.6-2.1 4.8-4.4 6.2l7.8 6.1c4.5-4.2 7.1-10.4 7.1-17.9z"/><path fill="#FBBC05" d="M9.9 28.2c-.4-1.2-.6-2.5-.6-3.7s.2-2.5.6-3.7l-7.8-6.1C.7 17.8 0 20.8 0 24s.7 6.2 2.1 9.3l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.6l-7.8-6.1c-2.1 1.4-4.8 2.3-7.7 2.3-5.8 0-10.8-3.9-12.5-9.2l-7.8 6.1C6.3 42.6 14.6 48 24 48z"/></svg> Continue with Google</a><div style="display:flex;align-items:center;gap:12px;margin:10px 0 14px"><div style="flex:1;height:1px;background:var(--line)"></div><span class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-size:11px">or with your username</span><div style="flex:1;height:1px;background:var(--line)"></div></div>` : ""}
   <form method="post" action="/login">
     ${loginCsrf ? `<input type="hidden" name="_lcsrf" value="${esc(loginCsrf)}">` : ""}
     <label for="login-username">Username</label>
@@ -278,12 +278,11 @@ function adminDashboard(c: Ctx): string {
   const all = repo.allApplicants(realm, scope);
   const missingDocs = repo.commonMissingDocs(realm, scope, 5);
   const triage = repo.triageCounts(realm, scope);
-  // This institution's own mailbox, never a shared one.
-  const gmailStatus = repo.gmailConnectionStatus(orgId);
-  const gmailConfigured = c.gmailConfigured === true;
-  const gmailLabel = gmailStatus?.disabled ? "disconnected" : gmailStatus?.lastError ? "needs attention" : gmailConfigured ? "credentials ready" : "not configured";
-  const lastSync = gmailStatus?.lastSyncAt ?? "";
-  const globalMode = repo.globalAutomationMode();
+  // Mail health is THIS organization's own connection, never the installation's.
+  const connection = repo.getMailConnection(orgId);
+  const gmailConnected = Boolean(connection?.refresh_token.trim() && connection.address.trim());
+  const lastSync = connection?.last_sync_at ?? "";
+  const globalMode = repo.globalAutomationMode(orgId);
   const applications = Number(s.applications);
   const completed = Number(s.completed);
   const completion = applications > 0 ? Math.round((completed / applications) * 100) : null;
@@ -293,8 +292,8 @@ function adminDashboard(c: Ctx): string {
   const weekly = repo.weeklyHandled(realm, scope);
   const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
   const queue = repo.queueView(realm, scope);
-  const unanswered = repo.unansweredCases(scope, realm);
-  const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4);
+  const unanswered = repo.unansweredCases(scope);
+  const target = envInt(repo.getOrganizationSetting(orgId, "unanswered_target_hours", "4"), 4);
   const today = repo.todayStats(realm, scope);
   const accuracy = repo.accuracyStats(realm, scope);
   const categories = repo.categoryCounts(scope, realm);
@@ -473,8 +472,8 @@ ${triageTile(triage)}
 <section class="card">
   <h2>Workspace</h2>
   <div class="kv">
-    <div><span>Gmail</span><b>${esc(gmailLabel)}${lastSync ? ` · last sync ${esc(fmtDate(lastSync))}` : ""} <a class="small" href="/settings#connections">manage</a></b></div>
-    <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key") ? "key saved · live" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
+    <div><span>Gmail</span><b>${gmailConnected ? `connected${lastSync ? ` · synced ${esc(fmtDate(lastSync))}` : ""}` : "not connected"} <a class="small" href="/settings#connections">manage</a></b></div>
+    <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key", 1) ? "key saved · live" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Automation</span><b>${globalMode === "draft" ? "draft first" : "auto"} · <a class="small" href="/settings#automation">change</a></b></div>
     <div><span>Team</span><b>${team.filter((t) => t.active).length}/${team.length} active · <a class="small" href="/staff">Staff configuration</a></b></div>
     <div><span>Replies to date</span><b>${(() => { const ac = repo.accuracyStats(realm); return Number(ac.autoSends) + Number(ac.humanSends); })()}</b></div>
@@ -522,7 +521,7 @@ function officerDashboard(c: Ctx): string {
   const alerts = repo.notificationsFor(c.user.id, 6, realm, scope);
   const missingDocs = repo.commonMissingDocs(realm, scope, 5);
   const triage = repo.triageCounts(realm, scope);
-  const globalMode = repo.globalAutomationMode();
+  const globalMode = repo.globalAutomationMode(orgId);
   const applications = Number(s.applications);
   const completed = Number(s.completed);
   const completion = applications > 0 ? Math.round((completed / applications) * 100) : null;
@@ -532,8 +531,8 @@ function officerDashboard(c: Ctx): string {
   const weekly = repo.weeklyHandled(realm, scope);
   const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
   const queue = repo.queueView(realm, scope);
-  const unanswered = repo.unansweredCases(scope, realm);
-  const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4);
+  const unanswered = repo.unansweredCases(scope);
+  const target = envInt(repo.getOrganizationSetting(orgId, "unanswered_target_hours", "4"), 4);
   const today = repo.todayStats(realm, scope);
   const accuracy = repo.accuracyStats(realm, scope);
   const categories = repo.categoryCounts(scope, realm);
@@ -1091,7 +1090,7 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
   const draftView = outbox ? displayDraft(outbox.body) : null;
   const latestIncoming = [...emails].reverse().find((e) => e.direction === "in");
   const autoSummary = repo
-    .allAutomationConfig()
+    .allAutomationConfig(c.user.organization_id ?? 1)
     .map((cfg) => `${cfg.category.replace(/_/g, " ")} → ${cfg.mode}`)
     .join(" · ");
   const tasks = repo.listTasks(a.id);
@@ -1845,14 +1844,18 @@ ${msgs}`);
 
 export function settingsPage(c: Ctx, flash?: string, gmailRedirectUri?: string, webhookOrigin?: string, webhookIngestKey?: string | null): string {
   const { repo } = c;
-  const settings = repo.allSettings();
+  const organizationId = c.user.organization_id ?? 1;
+  // Customer-owned settings read from THIS organization's own rows only:
+  // installation-wide platform values are never substituted for a tenant's.
+  const orgSettings = repo.allOrganizationSettings(organizationId);
   // Effective, not as-stored: with no row for the key the pipeline holds every
   // reply, so the select must show "draft" rather than trusting its own default.
-  const globalAutomation = repo.globalAutomationMode();
-  const organizationId = c.user.organization_id ?? 1;
+  const globalAutomation = repo.globalAutomationMode(organizationId);
   const organization = repo.getOrganization(organizationId);
+  // Customer-owned settings read THIS organization's own row, never a bare
+  // installation-wide key: a value typed here must not leak to another tenant.
   const settingInput = (key: string, label: string, fallback = "") =>
-    `<div><label>${esc(label)}</label><input type="text" name="${esc(key)}" value="${esc(settings[key] ?? fallback)}"></div>`;
+    `<div><label>${esc(label)}</label><input type="text" name="${esc(key)}" value="${esc(orgSettings[key] ?? fallback)}"></div>`;
   const organizationInput = (key: string, label: string, value: string) =>
     `<div><label>${esc(label)}</label><input type="text" name="${esc(key)}" value="${esc(value)}"></div>`;
 
@@ -1882,7 +1885,7 @@ ${webhookIngestSection(c, webhookOrigin ?? "", webhookIngestKey ?? null)}
   <p class="small muted" style="margin-top:0">Everything else is <b>parked</b>: kept in <a href="/mail?f=all">All Mail</a> so nothing is ever lost, but no case number, queue placement or automatic reply is created for it. Add a word below whenever mail you wanted as a case gets parked.</p>
   <form method="post" action="/settings/general">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
-    <div style="max-width:560px"><label>Intake hotwords (comma separated | your words, always decisive)</label><input type="text" name="intake_hotwords" value="${esc(settings["intake_hotwords"] ?? "")}" style="width:100%"></div>
+    <div style="max-width:560px"><label>Intake hotwords (comma separated | your words, always decisive)</label><input type="text" name="intake_hotwords" value="${esc(orgSettings["intake_hotwords"] ?? "")}" style="width:100%"></div>
     <p><button class="btn">Save hotwords</button></p>
   </form>
   ${(() => {
@@ -1913,7 +1916,7 @@ ${categoriesCard(c)}
   <table style="margin-top:14px"><tr><th>Email category</th><th>Mode</th><th></th></tr>
     ${EMAIL_CATEGORIES
       .map((cat) => {
-        const mode = c.repo.automationMode(cat);
+        const mode = c.repo.automationMode(cat, c.user.organization_id ?? 1);
         return `<tr><td>${esc(cat.replace(/_/g, " "))}</td>
         <td><span class="badge ${mode === "auto" ? "b-green" : "b-orange"}">${mode === "auto" ? "automatic sending" : "draft for approval"}</span></td>
         <td><form method="post" action="/settings/automation/category" style="margin:0">
@@ -1942,7 +1945,7 @@ ${categoriesCard(c)}
       ${settingInput("retention_days", "Keep completed cases for (days)")}
     </div>
     <p><button class="btn">Save response targets</button></p>
-    <p class="small muted" style="margin-bottom:0">Current ladder: <b>${esc(settings["followup_ladder_days"] ?? "3,7,10")}</b> days — reminders stop as soon as the case is complete. A response rule can switch the ladder off for its own path.</p>
+    <p class="small muted" style="margin-bottom:0">Current ladder: <b>${esc(orgSettings["followup_ladder_days"] ?? "3,7,10")}</b> days — reminders stop as soon as the case is complete. A response rule can switch the ladder off for its own path.</p>
     <p class="small muted" style="margin-bottom:0">Retention is how long a <b>completed</b> case is kept before it is archived and cleared by the retention sweep (<code>npm run retain</code>). Nothing is deleted the moment you lower it — the next sweep picks it up, and every removal is recorded.</p>
   </form>
 </div>
@@ -1984,7 +1987,7 @@ ${categoriesCard(c)}
   <form method="post" action="/settings/general" style="margin-top:14px">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      ${settingInput("institution_name", "Name signed on outgoing mail &amp; documents", settings["institution_name"] ?? organization?.name ?? c.institution)}
+      ${settingInput("institution_name", "Name signed on outgoing mail &amp; documents", organization?.name ?? c.institution)}
     </div>
     <p class="small muted">This is the name that closes an email and heads a generated document. It can read differently from the workspace name above — “Riverdale College” in the console, “Customer Operations” on letters — and both start out the same.</p>
     <p><button class="btn ghost">Save response settings</button></p>
@@ -2253,19 +2256,36 @@ async function submitToCaseOffice(fields) {
 export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   const { repo } = c;
   const organizationId = c.user.organization_id ?? 1;
-  const resolved = resolveGmailConnection(repo, organizationId);
-  const status = resolved?.status ?? null;
-  const connected = Boolean(resolved?.config);
-  const disabled = status?.disabled === true;
-  const envClient = Boolean(process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim());
-  const publicOriginSetting = repo.getSetting("gmail_public_base_url", "").trim();
-  // A plain-http redirect URI on a public host cannot be registered for a web
-  // OAuth client. Say so here, where the URI is shown — not in a support call.
-  const loopback = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(gmailRedirectUri ?? "");
-  const insecurePublicRedirect = Boolean(gmailRedirectUri && /^http:\/\//i.test(gmailRedirectUri) && !loopback);
-  const geminiKeySaved = repo.hasSecret("gemini_api_key");
-  const platformOperator = c.user.is_platform_admin === true;
-
+  // EVERYTHING in this card belongs to the signed-in administrator's own
+  // organization. There is no shared mailbox: what is shown, tested, synced,
+  // backfilled or disconnected here is this organization's connection only.
+  const connection = repo.getMailConnection(organizationId);
+  const gAddress = connection?.address || "";
+  const gClientId = connection?.client_id ?? "";
+  // PPR P0-1: secrets are presence-only here — a settings page can never
+  // read the stored credential value back out.
+  const gClientSecret = connection?.client_secret.trim() ? "saved" : "";
+  const gRefresh = connection?.refresh_token.trim() ? "saved" : "";
+  const geminiKeySaved = repo.hasSecret("gemini_api_key", 1);
+  const platformOperator = c.user.is_platform_owner === true || c.user.is_platform_admin === true;
+  const connected = Boolean(connection && connection.disabled !== "1" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
+  // AUX-2: a plain-`http://` redirect URI on a NON-LOOPBACK host can never
+  // be registered with a Google OAuth web client — the classic
+  // behind-a-proxy trap (the app sees the plain HTTP hop to the proxy,
+  // not the public https address). Instead of letting the admin hit
+  // Google's opaque 400, name it and point at the Public base URL field.
+  let proxyUriWarning = "";
+  if (gmailRedirectUri) {
+    try {
+      const u = new URL(gmailRedirectUri);
+      const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(u.hostname);
+      if (u.protocol === "http:" && !loopback && !(connection?.public_base_url ?? "").trim()) {
+        proxyUriWarning = `<p class="small" style="color:var(--red);margin-top:10px"><b>You're behind a proxy | set the <i>Public base URL</i> below before connecting.</b><br>The app currently hands Google <span class="mono">http://${esc(u.host)}/settings/gmail/callback</span>, and Google's OAuth console refuses plain HTTP (non local host) redirect addresses for web clients. Enter your public address (e.g. <span class="mono">https://cases.example.ac.ke</span>), save, and step&nbsp;4 below will show the correct https URI to register.</p>`;
+      }
+    } catch {
+      /* unparseable URI — nothing to warn about */
+    }
+  }
   return `
 <div id="connections">
 <h1 style="margin-top:34px">Connections</h1>
@@ -2276,52 +2296,50 @@ ${insecurePublicRedirect ? `<div class="card" role="alert" style="border-color:#
   <p class="small" style="margin:6px 0 0">The redirect URI below is plain <span class="mono">http://</span> on a public host, which Google will not let you register for a web client. Set the canonical <b>Public base URL</b> in the platform console (or reach the console over https) so the address shown here is the one Google sees.</p>
 </div>` : ""}
 <div class="card" id="gmail">
-  <h2>Gmail mailbox ${connected
-    ? `<span class="badge b-green">connected</span>`
-    : disabled
-      ? `<span class="badge b-orange">disconnected</span>`
-      : `<span class="badge b-orange">not connected</span>`}</h2>
-  <p class="small muted" style="margin-top:-6px">Mail sent to this institution's mailbox is fetched and triaged automatically. Nothing you save here affects any other institution.</p>
-
-  ${resolved?.problem ? `<p class="small" style="color:var(--orange,#b45309)">${esc(resolved.problem)}</p>` : ""}
-  ${connected ? `<p class="small muted">Fetches mail from the last ${resolveLookbackDays(repo, 14)} days on every sync; the window is set for this installation.</p>` : ""}
-  ${status ? `<dl class="kv" style="margin:10px 0 16px">
-    <div><dt>Mailbox</dt><dd class="mono">${esc(status.address || "—")}</dd></div>
-    <div><dt>OAuth client</dt><dd>${status.clientIdPresent ? "stored for this institution" : envClient ? "installation-wide (environment)" : "not configured"}</dd></div>
-    <div><dt>Refresh token</dt><dd>${status.refreshTokenStored ? "stored (encrypted)" : "missing — connect with Google"}</dd></div>
-    <div><dt>Last sync</dt><dd>${status.lastSyncAt ? esc(fmtDate(status.lastSyncAt)) : "never"}</dd></div>
-    ${status.lastError ? `<div><dt>Last error</dt><dd style="color:var(--red)">${esc(status.lastError)}</dd></div>` : ""}
-  </dl>` : ""}
-
+  <h2>Gmail mailbox connection ${connected
+    ? `<span class="badge b-green">connected — live sorting on</span>`
+    : `<span class="badge b-orange">not connected</span>`}</h2>
+  <p class="small muted" style="margin-top:-6px">Connect the case intake mailbox so incoming mail is fetched, triaged and sorted automatically every minute.</p>
+  ${proxyUriWarning}
+  ${!connected && (gAddress || gClientId || gClientSecret || gRefresh)
+    ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail for this organization is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingConnectionParts(connection ?? null, { clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GMAIL_OAUTH_CLIENT_SECRET }).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
+    : ""}
+  <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
+    <li><b>EASY:</b> if your admin set <span class="mono">GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET</span> in the environment, just press <b>Connect with Google…</b> — sign in as the intake Gmail and approve. No console steps needed. Otherwise:</li>
+  <div class="card" style="background:#f0fdf4;border-color:#bbf7d0;margin-bottom:14px;padding:16px 18px">
+    <b style="color:#166534">✓ One-click connect ready</b> — type the Gmail address below, press <b>Connect with Google</b>, sign in as that Gmail and approve <span class="mono">gmail.readonly</span>+<span class="mono">gmail.send</span>. That's it — no Cloud project per user.
+  </div>
+  <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
+    <li>Type the intake Gmail address below and save.</li>
+    <li>Press <b>Connect with Google…</b> → pick that Gmail → <b>Allow</b>. The app requests only <span class="mono">gmail.readonly</span> (read) + <span class="mono">gmail.send</span> (send as you) — never delete/label.</li>
+    <li>Done — mail syncs every minute. Test with “Test connection”.</li>
+  </ol>
+  <details class="small muted" style="margin-bottom:14px"><summary>First-time deploy setup (operator only, once)</summary>
+  <ol class="small" style="margin:8px 0 0 18px;line-height:1.7">
+    <li>In <b>Google Cloud Console</b> (console.cloud.google.com) create or pick ONE project for this deploy.</li>
+    <li><b>APIs &amp; Services → Library</b>: enable the <b>Gmail API</b>.</li>
+    <li><b>APIs &amp; Services → Credentials → Create credentials → OAuth client ID</b>, application type <b>Web application</b>.</li>
+    <li>Under <b>Authorised redirect URIs</b> add exactly this address (copy it — Google rejects placeholders such as <span class="mono">0.0.0.0</span>):<br><input class="mono" style="width:100%;margin-top:4px" readonly value="${esc(gmailRedirectUri ?? "")}" onclick="this.select()"></li>
+    <li>Paste the <b>Client ID</b> and <b>Client secret</b> below, save, then press <b>Connect with Google…</b> and approve. Exactly two scopes are requested — <span class="mono">gmail.readonly</span> (read this mailbox) and <span class="mono">gmail.send</span> (send as it). Nothing else: the app cannot delete, label, move or mark mail as read, and it never asks for the broader <span class="mono">gmail.modify</span>.</li>
+    <li>Prefer manual? Paste a refresh token from OAuth Playground into Advanced → Refresh token.</li>
+  </ol></details>
   <form method="post" action="/settings/gmail/credentials">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      <div style="flex:1.5"><label>Mailbox address</label><input type="email" name="gmail_address" value="${esc(status?.address ?? "")}" placeholder="intake@yourinstitution.org" required></div>
+      <div style="flex:1.5"><label>Mailbox address</label><input type="email" name="gmail_address" value="${esc(connection?.address ?? "")}" placeholder="intake@yourinstitution.org" required></div>
       <div style="flex:0;align-self:flex-end"><button class="btn ghost">Save</button></div>
       <div style="flex:0;align-self:flex-end"><a class="btn" href="/settings/gmail/connect" style="background:#1a73e8;color:#fff;border-color:#1a73e8">Connect with Google…</a></div>
     </div>
-    <p class="small muted" style="margin:6px 0 0">${envClient
-      ? "This installation has an OAuth client configured: save the address, then press Connect and approve as that mailbox."
-      : "No OAuth client is configured for the installation yet — ask the platform operator, or paste your own below."}</p>
-    <details class="small muted" style="margin-top:10px"><summary>How to set up Gmail (step by step)</summary>
-      <ol class="small" style="margin:8px 0 0 18px;line-height:1.7">
-        <li>In <b>Google Cloud Console</b> create (or choose) a project and enable the <b>Gmail API</b>.</li>
-        <li>Configure the OAuth consent screen; add the mailbox as a test user while the app is unverified.</li>
-        <li>Create an <b>OAuth client</b> of type <i>Web application</i> and register this redirect URI exactly:<br><span class="mono">${esc(gmailRedirectUri ?? "")}</span></li>
-        <li>Grant the two scopes this product asks for — <span class="mono">gmail.readonly</span> and <span class="mono">gmail.send</span> — and nothing broader.</li>
-        <li>Save the address above, press <b>Connect with Google…</b>, and approve as the mailbox. The refresh token is stored encrypted for this institution only.</li>
-      </ol>
-      <p class="small" style="margin:8px 0 0">Prefer a manual token? Use the <b>OAuth Playground</b> (<span class="mono">developers.google.com/oauthplayground</span>) with the same two scopes and paste the refresh token below. The callback path is <span class="mono">/settings/gmail/callback</span>.</p>
-    </details>
-    <details class="small muted" style="margin-top:10px"><summary>Advanced: own OAuth client or manual refresh token</summary>
-      <div class="formrow" style="margin-top:8px">
-        <div><label>OAuth client ID</label><input type="text" name="gmail_client_id" value="" placeholder="${status?.clientIdPresent ? "saved — blank keeps it" : "…apps.googleusercontent.com"}"></div>
-        <div><label>OAuth client secret</label><input type="password" name="gmail_client_secret" value="" placeholder="${status?.clientSecretStored ? "saved — enter a new value to replace" : "GOCSPX-…"}" autocomplete="new-password"></div>
-      </div>
-      <div class="formrow" style="margin-top:8px">
-        <div style="flex:2"><label>Refresh token (manual, optional)</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
-      </div>
-      <p class="small" style="margin-top:6px">Redirect URI to register with your own client:<br><input class="mono" style="width:100%" readonly value="${esc(gmailRedirectUri ?? "")}" onclick="this.select()"></p>
+    <p class="small muted" style="margin:6px 0 0">Just enter the Gmail, save, then Connect — you'll sign into Google as that address and approve. No client ID to paste.</p>
+    <details class="small muted" style="margin-top:10px"><summary>Advanced: manual OAuth / custom redirect</summary>
+    <div class="formrow" style="margin-top:8px">
+      <div><label>OAuth client ID (only if not using env GOOGLE_CLIENT_ID)</label><input type="text" name="gmail_client_id" value="${esc(gClientId)}" placeholder="…apps.googleusercontent.com"></div>
+      <div><label>OAuth client secret</label><input type="password" name="gmail_client_secret" value="" placeholder="${gClientSecret ? "saved — enter a new value to replace" : "GOCSPX-…"}" autocomplete="new-password"></div>
+    </div>
+    <div class="formrow" style="margin-top:8px">
+      <div style="flex:2"><label>Public base URL (reverse proxy only)</label><input type="text" name="gmail_public_base_url" value="${esc(connection?.public_base_url ?? "")}" placeholder="https://cases.example.ac.ke"></div>
+      <div style="flex:2"><label>Refresh token (manual)</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
+    </div>
     </details>
   </form>
 
@@ -2332,7 +2350,10 @@ ${insecurePublicRedirect ? `<div class="card" role="alert" style="border-color:#
     <form method="post" action="/settings/gmail/backfill" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><select name="days" class="small"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">365 days</option></select> <button class="btn ghost">Pull older mail</button></form>
     <form method="post" action="/settings/gmail/disconnect" style="margin:0" onsubmit="return confirm('Disconnect this institution\'s mailbox? Fetching and sending stop for this institution only.')"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger">Disconnect</button></form>
   </div>` : ""}
-  <p class="small muted" style="margin-top:10px">Public address used for OAuth callbacks: <span class="mono">${esc(publicOriginSetting || "derived from the request host — the platform operator should pin it")}</span>. ${platformOperator ? `Change it in the <a href="/platform">platform console</a>.` : "Managed by the platform operator."}</p>
+  <p class="small muted" style="margin-top:10px">${connected
+    ? `Signed in as <b>${esc(gAddress)}</b>. New incoming mail for <b>${esc(c.user.organization_id ? organizationName(repo, organizationId) : "this organization")}</b> is fetched automatically every minute from <b>All Mail</b> (excluding sent, spam and trash), covering the last ${resolveLookbackDays(repo, organizationId)} days — older mail is brought in with “Pull older mail”.${connection?.last_sync_at ? ` Last successful sync: <b>${esc(fmtDate(connection.last_sync_at))}</b>.` : " First sync pending (runs every minute)."}`
+    : "Mail is not being fetched for this organization yet — the console still works; process mail manually or connect when ready."}</p>
+  ${connection?.last_sync_error ? `<p class="small" style="color:var(--red)">Last sync failed: ${esc(connection.last_sync_error)}<br><span class="muted">If this says <span class="mono">invalid_grant</span>, the refresh token expired — press “Connect with Google…” again (or paste a fresh refresh token). If new mail still doesn’t appear after a good sync, check that it is in <b>All Mail</b> for ${esc(gAddress || "the connected address")} and within the lookback window.</span></p>` : ""}
 </div>
 
 <div class="card" id="gemini">
@@ -3331,7 +3352,7 @@ function workflowRulesTab(c: Ctx, editRuleId?: number): string {
             <label>Reminder ladder</label>
             <select name="followup" id="fp-followup">
               <option value="">none</option>
-              <option value="ladder">reminder ladder (${esc(c.repo.getSetting("followup_ladder_days", "3,7,10"))} days)</option>
+              <option value="ladder">reminder ladder (${esc(c.repo.getOrganizationSetting(c.user.organization_id ?? 1, "followup_ladder_days", "3,7,10"))} days)</option>
             </select>
           </div>
           <div>
@@ -3715,9 +3736,9 @@ function configurationChecklist(c: Ctx): string {
   const docs = types.reduce((n, type) => n + c.repo.listDocumentDefinitions(type.id).length, 0);
   const rules = types.filter((type) => c.repo.caseTypeRules(type).length > 0).length;
   const templates = c.repo.listTemplates(orgId).length;
-  // This institution's own mailbox — never a shared `gmail_*` setting.
-  const hasGmail = Boolean(c.gmailConfigured);
-  const hasGemini = c.repo.hasSecret("gemini_api_key");
+  const connection = c.repo.getMailConnection(orgId);
+  const hasGmail = Boolean(connection && connection.disabled !== "1" && connection.address.trim() && connection.client_id.trim() && connection.refresh_token.trim());
+  const hasGemini = c.repo.hasSecret("gemini_api_key", 1);
   const checks: Array<{ label: string; detail: string; href: string; done: boolean }> = [
     { label: "Name the organization", detail: "Give the workspace its identity", href: "/settings#organization", done: Boolean(c.institution && c.institution !== "Organization") },
     { label: "Create a case type", detail: "For example, Job application or Registration", href: "/config?tab=case-types", done: types.length > 0 },
@@ -3761,7 +3782,7 @@ export function configPage(c: Ctx, _selectedTemplate?: string, flash?: string, r
   // product with almost nothing on it. Same endpoints, so there is still one
   // source of truth for each value.
   const org = c.repo.getOrganization(settingsOrgId);
-  const automation = c.repo.getSetting("automation_mode", "draft");
+  const automation = c.repo.getOrganizationSetting(settingsOrgId, "automation_mode", "draft");
   const replyBehaviourHtml = `
 <div class="card" id="reply-identity">
   <h2>Who the reply is from</h2>
@@ -3780,7 +3801,7 @@ export function configPage(c: Ctx, _selectedTemplate?: string, flash?: string, r
       <div style="flex:0"><label>&nbsp;</label><button class="btn small">Save sender identity</button></div>
     </div>
   </form>
-  <p class="small muted" style="margin-bottom:0">Leave the From name empty to keep the sending mailbox's own name; leave Reply-to empty to keep replies on the sending mailbox. The name signed at the bottom of a message is <b>${esc(c.repo.getSetting("institution_name", org?.name ?? c.institution))}</b> — change it under <a href="/settings#letters">Settings → Letters &amp; identity</a>.</p>
+  <p class="small muted" style="margin-bottom:0">Leave the From name empty to keep the sending mailbox's own name; leave Reply-to empty to keep replies on the sending mailbox. The name signed at the bottom of a message is <b>${esc(c.repo.getOrganizationSetting(settingsOrgId, "institution_name", org?.name ?? c.institution))}</b> — change it under <a href="/settings#letters">Settings → Letters &amp; identity</a>.</p>
 </div>
 
 <div class="card" id="reply-targets">
@@ -3789,10 +3810,10 @@ export function configPage(c: Ctx, _selectedTemplate?: string, flash?: string, r
   <form method="post" action="/settings/general">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      <div><label>SLA target (hours to first response)</label><input name="sla_target_hours" value="${esc(c.repo.getSetting("sla_target_hours", "4"))}"></div>
-      <div><label>Escalation (hours before escalation)</label><input name="escalation_hours" value="${esc(c.repo.getSetting("escalation_hours", "8"))}"></div>
-      <div><label>Unanswered target (hours)</label><input name="unanswered_target_hours" value="${esc(c.repo.getSetting("unanswered_target_hours", "4"))}"></div>
-      <div><label>Reminder sequence (days, e.g. 3,7,10)</label><input name="followup_ladder_days" value="${esc(c.repo.getSetting("followup_ladder_days", "3,7,10"))}"></div>
+      <div><label>SLA target (hours to first response)</label><input name="sla_target_hours" value="${esc(c.repo.getOrganizationSetting(settingsOrgId, "sla_target_hours", "4"))}"></div>
+      <div><label>Escalation (hours before escalation)</label><input name="escalation_hours" value="${esc(c.repo.getOrganizationSetting(settingsOrgId, "escalation_hours", "8"))}"></div>
+      <div><label>Unanswered target (hours)</label><input name="unanswered_target_hours" value="${esc(c.repo.getOrganizationSetting(settingsOrgId, "unanswered_target_hours", "4"))}"></div>
+      <div><label>Reminder sequence (days, e.g. 3,7,10)</label><input name="followup_ladder_days" value="${esc(c.repo.getOrganizationSetting(settingsOrgId, "followup_ladder_days", "3,7,10"))}"></div>
       <div style="flex:0"><label>&nbsp;</label><button class="btn small">Save response targets</button></div>
     </div>
   </form>
@@ -3811,7 +3832,7 @@ export function configPage(c: Ctx, _selectedTemplate?: string, flash?: string, r
   </form>
   <table style="margin-top:14px"><tr><th>Message category</th><th>Mode</th><th></th></tr>
     ${EMAIL_CATEGORIES.map((cat) => {
-      const mode = c.repo.automationMode(cat);
+      const mode = c.repo.automationMode(cat, settingsOrgId);
       return `<tr><td>${esc(cat.replace(/_/g, " "))}</td>
       <td><span class="badge ${mode === "auto" ? "b-green" : "b-orange"}">${mode === "auto" ? "automatic sending" : "draft for approval"}</span></td>
       <td><form method="post" action="/settings/automation/category" style="margin:0">
@@ -3897,7 +3918,7 @@ export function configPage(c: Ctx, _selectedTemplate?: string, flash?: string, r
   <form method="post" action="/config/classifier-prompt">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <label>Prompt / guidance</label>
-    <textarea name="classifier_prompt" rows="4" style="width:100%" placeholder="e.g. Prefer document_submission when PDFs are attached. Treat short status questions as follow_up.">${esc(c.repo.getSetting("classifier_prompt", ""))}</textarea>
+    <textarea name="classifier_prompt" rows="4" style="width:100%" placeholder="e.g. Prefer document_submission when PDFs are attached. Treat short status questions as follow_up.">${esc(c.repo.getOrganizationSetting(c.user.organization_id ?? 1, "classifier_prompt", ""))}</textarea>
     <p style="margin-top:12px"><button class="btn">Save classifier guidance</button></p>
   </form>
 </div>
@@ -4334,14 +4355,18 @@ export function securityConsolePage(c: Ctx): string {
   const demo = c.user.demo === 1 ? 1 : 0;
   const snapshot = repo.securityConsoleSnapshot(organizationId, demo);
 
-  // This institution's own mailbox connection. Configuration/last-recorded
-  // health only; this page never calls the provider and never exposes stored
-  // credentials — nor another institution's state.
-  const connectionStatus = repo.gmailConnectionStatus(organizationId);
-  const gmailConfigured = Boolean(c.gmailConfigured);
-  const gmailLastSync = connectionStatus?.lastSyncAt ?? "";
-  const gmailLastError = (connectionStatus?.lastError ?? "").trim();
-  const geminiConfigured = Boolean(c.geminiAvailable) || repo.hasSecret("gemini_api_key");
+  // Gmail and Gemini are shared runtime integrations in the current server
+  // architecture. Display configuration/last-recorded health only; this page
+  // never calls either provider and never exposes stored credentials.
+  // THIS organization's connection only: one tenant's mailbox health is not
+  // another tenant's business, and this page is read by workspace staff.
+  const connection = repo.getMailConnection(organizationId);
+  const gmailPaused = (connection?.disabled ?? "") === "1";
+  const gmailStored = Boolean(connection?.client_id.trim() && connection.refresh_token.trim());
+  const gmailConfigured = !gmailPaused && gmailStored;
+  const gmailLastSync = connection?.last_sync_at ?? "";
+  const gmailLastError = (connection?.last_sync_error ?? "").trim();
+  const geminiConfigured = Boolean(c.geminiAvailable) || repo.hasSecret("gemini_api_key", 1);
   const geminiLastError = repo.getSetting("gemini_last_error", "").trim();
 
   const loginRows = snapshot.logins.map((row) => `<tr>
@@ -4389,7 +4414,6 @@ export function securityConsolePage(c: Ctx): string {
   </tr>`).join("");
 
   const metric = (value: number, label: string, detail: string) => `<div class="stat"><div class="n">${value}</div><div class="l">${esc(label)}</div><div class="context">${esc(detail)}</div></div>`;
-  const gmailPaused = connectionStatus?.disabled === true;
   const gmailStatus = gmailPaused ? "Disconnected" : gmailConfigured ? "Connected" : "Not configured";
   const geminiStatus = geminiConfigured ? "Configured" : "Not configured";
 
