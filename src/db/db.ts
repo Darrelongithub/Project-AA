@@ -121,18 +121,20 @@ CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(sha256);
 -- may legitimately receive the same mailbox message id (a shared message), and
 -- one tenant parking it must never hide it from the other.
 CREATE TABLE IF NOT EXISTS dead_letters (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  organization_id INTEGER NOT NULL DEFAULT 1,
-  message_id  TEXT NOT NULL,
-  subject     TEXT NOT NULL DEFAULT '',
-  from_addr   TEXT NOT NULL DEFAULT '',
-  error       TEXT NOT NULL DEFAULT '',
-  attempts    INTEGER NOT NULL DEFAULT 1,
-  dead        INTEGER NOT NULL DEFAULT 0,
-  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL,
+  demo            INTEGER NOT NULL DEFAULT 0,
+  message_id      TEXT NOT NULL,
+  subject         TEXT NOT NULL DEFAULT '',
+  from_addr       TEXT NOT NULL DEFAULT '',
+  error           TEXT NOT NULL DEFAULT '',
+  attempts        INTEGER NOT NULL DEFAULT 1,
+  dead            INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE (organization_id, message_id)
 );
+CREATE INDEX IF NOT EXISTS idx_dead_letters_workspace ON dead_letters(organization_id, demo, dead, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dead_letters_message ON dead_letters(message_id);
 
 CREATE TABLE IF NOT EXISTS gemini_cache (
@@ -236,14 +238,17 @@ CREATE TABLE IF NOT EXISTS password_reset_codes (
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  staff_id     INTEGER REFERENCES staff_users(id),
-  applicant_id INTEGER REFERENCES applicants(id),
-  kind         TEXT NOT NULL,
-  message      TEXT NOT NULL,
-  read         INTEGER NOT NULL DEFAULT 0,
-  at           TEXT NOT NULL DEFAULT (datetime('now'))
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+  demo            INTEGER NOT NULL DEFAULT 0,
+  staff_id        INTEGER REFERENCES staff_users(id),
+  applicant_id    INTEGER REFERENCES applicants(id),
+  kind            TEXT NOT NULL,
+  message         TEXT NOT NULL,
+  read            INTEGER NOT NULL DEFAULT 0,
+  at              TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_notifications_workspace ON notifications(organization_id, demo, id);
 
 CREATE TABLE IF NOT EXISTS templates (
   key        TEXT PRIMARY KEY,
@@ -277,7 +282,7 @@ CREATE TABLE IF NOT EXISTS organization_settings (
 CREATE TABLE IF NOT EXISTS oauth_transactions (
   state_hash TEXT PRIMARY KEY,
   browser_hash TEXT NOT NULL,
-  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
   staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
   -- The tenant the flow was STARTED for, and the server-side session that
   -- started it. A callback is accepted only for the same organization and the
@@ -534,6 +539,59 @@ CREATE TABLE IF NOT EXISTS attachment_set_files (
 );
 CREATE INDEX IF NOT EXISTS idx_attachment_set_files ON attachment_set_files(set_id, position);
 
+-- Durable originals for inbound files. Extracted text alone is not a substitute
+-- for the file a sender supplied. One record per organization/message/slot also
+-- makes retries idempotent and lets quota checks account for original bytes.
+CREATE TABLE IF NOT EXISTS inbound_attachments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  applicant_id INTEGER REFERENCES applicants(id) ON DELETE SET NULL,
+  message_id TEXT NOT NULL,
+  attachment_index INTEGER NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+  sha256 TEXT NOT NULL,
+  content BLOB NOT NULL,
+  received_at TEXT NOT NULL,
+  UNIQUE (organization_id, message_id, attachment_index)
+);
+CREATE INDEX IF NOT EXISTS idx_inbound_attachments_case ON inbound_attachments(organization_id, applicant_id, id);
+
+-- Connector identity/usage is tenant-scoped even while the live Gmail adapter
+-- is being migrated from its installation-wide settings to the Agent 1 API.
+CREATE TABLE IF NOT EXISTS organization_mailbox_connections (
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mailbox_address TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  connected_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (organization_id, mailbox_address)
+);
+
+CREATE TABLE IF NOT EXISTS onboarding_progress (
+  organization_id INTEGER PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  templates_reviewed_at TEXT,
+  templates_reviewed_hash TEXT,
+  web_form_enabled INTEGER NOT NULL DEFAULT 0,
+  sample_case_id INTEGER REFERENCES applicants(id) ON DELETE SET NULL,
+  sample_expected_queue TEXT,
+  sample_verified_queue TEXT,
+  ready_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- One row per actual provider request. This measures volume by tenant and
+-- purpose; allowances are provisional and do not claim a cost/capacity figure.
+CREATE TABLE IF NOT EXISTS ai_usage_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  purpose TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  input_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_org_time ON ai_usage_events(organization_id, created_at);
+
 CREATE TABLE IF NOT EXISTS staff_permissions (
   staff_id INTEGER NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
   permission TEXT NOT NULL,
@@ -709,13 +767,17 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["staff_users", "is_platform_admin", "INTEGER NOT NULL DEFAULT 0"],
   ["staff_users", "google_email", "TEXT"],
   ["staff_users", "google_sub", "TEXT"],
+  ["onboarding_progress", "templates_reviewed_hash", "TEXT"],
+  ["notifications", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE CASCADE"],
+  ["notifications", "demo", "INTEGER NOT NULL DEFAULT 0"],
+  ["dead_letters", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE SET NULL"],
+  ["dead_letters", "demo", "INTEGER NOT NULL DEFAULT 0"],
   // Customer-owned configuration is per organization; the shared `secrets`
   // table becomes installation-scoped (organization 1) so a platform-wide
   // secret can never be shadowed by a customer row and vice versa.
-  ["organization_settings", "updated_at", "TEXT NOT NULL DEFAULT (datetime('now'))"],
+  ["organization_settings", "updated_at", "TEXT NOT NULL DEFAULT ''"],
   ["oauth_transactions", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE CASCADE"],
-  ["oauth_transactions", "session_hash", "TEXT"],
-  ["dead_letters", "organization_id", "INTEGER NOT NULL DEFAULT 1"]];
+  ["oauth_transactions", "session_hash", "TEXT"]];
 
 /**
  * SCHEMA carries tables and indexes in one string, and an index may reference
@@ -1037,10 +1099,51 @@ function migrate(db: Database.Database): void {
   const suspendedViews = suspendViews(db);
   db.exec(SCHEMA_TABLES);
   for (const [table, name, definition] of ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
+  // SQLite requires constant defaults when adding a column to an existing
+  // table. Fill legacy organization settings with a timestamp after adding the
+  // column, while fresh tables use their normal datetime('now') default.
+  db.exec("UPDATE organization_settings SET updated_at=datetime('now') WHERE updated_at=''");
+  // Widen the legacy CHECK without losing existing, session-bound transactions.
+  const oauthSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='oauth_transactions'").get() as { sql: string }).sql;
+  if (!oauthSql.includes("'google_signup'")) {
+    db.exec(`CREATE TABLE oauth_transactions_v3 (
+      state_hash TEXT PRIMARY KEY, browser_hash TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
+      staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
+      organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+      session_hash TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    INSERT INTO oauth_transactions_v3 SELECT state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, expires_at, created_at FROM oauth_transactions;
+    DROP TABLE oauth_transactions;
+    ALTER TABLE oauth_transactions_v3 RENAME TO oauth_transactions;`);
+  }
   db.exec(SCHEMA_INDEXES);
   db.exec("UPDATE emails SET organization_id = (SELECT COALESCE(organization_id,1) FROM applicants WHERE id = emails.applicant_id) WHERE applicant_id IS NOT NULL");
+  // Older releases keyed the vision cache globally by file hash. Those entries
+  // are un-attributable to a tenant and may contain extracted personal data, so
+  // discard them rather than migrating them into any tenant's cache namespace.
+  db.prepare("DELETE FROM gemini_cache WHERE sha256 NOT LIKE 'org:%'").run();
   dropObsolete(db);
   tenantConstraints(db);
+  // Attribute legacy dead letters only when an existing email row proves the
+  // tenant. Unlinked fetch failures remain unassigned instead of being guessed
+  // into the primary workspace.
+  db.exec(`UPDATE dead_letters SET
+    organization_id = (SELECT COALESCE(e.organization_id,1) FROM emails e WHERE e.message_id=dead_letters.message_id ORDER BY e.id DESC LIMIT 1),
+    demo = COALESCE((SELECT COALESCE(a.demo,0) FROM emails e LEFT JOIN applicants a ON a.id=e.applicant_id
+      WHERE e.message_id=dead_letters.message_id ORDER BY e.id DESC LIMIT 1), 0)
+    WHERE organization_id IS NULL AND EXISTS (SELECT 1 FROM emails e WHERE e.message_id=dead_letters.message_id)`);
+  // Legacy notifications had no tenant key. Attribute rows from their linked
+  // case/staff records; leave fully unlinked notices unattributed so tenant
+  // workspaces never expose them by guessing that they belong to organization 1.
+  db.exec(`UPDATE notifications SET
+    organization_id = COALESCE((SELECT COALESCE(a.organization_id,1) FROM applicants a WHERE a.id=notifications.applicant_id), organization_id),
+    demo = COALESCE((SELECT COALESCE(a.demo,0) FROM applicants a WHERE a.id=notifications.applicant_id), demo)
+    WHERE applicant_id IS NOT NULL`);
+  db.exec(`UPDATE notifications SET
+    organization_id = COALESCE((SELECT COALESCE(s.organization_id,1) FROM staff_users s WHERE s.id=notifications.staff_id), organization_id),
+    demo = COALESCE((SELECT COALESCE(s.demo,0) FROM staff_users s WHERE s.id=notifications.staff_id), demo)
+    WHERE applicant_id IS NULL AND staff_id IS NOT NULL`);
   const marker = db.prepare("SELECT 1 FROM settings WHERE key = 'generic_storage_v2'").get();
   if (!marker) {
     if (columns(db, "applicants").has("legacy_outcome")) {
@@ -1084,7 +1187,7 @@ function migrate(db: Database.Database): void {
   // so operations can track trials/locks without waiting for a tenant visit.
   db.exec("INSERT OR IGNORE INTO billing_subscriptions (organization_id, status) SELECT id, 'card_required' FROM organizations");
   resumeViews(db, suspendedViews);
-  db.pragma("user_version = 2");
+  db.pragma("user_version = 3");
 }
 export function openDb(file: string): Database.Database {
   if (file !== ":memory:") fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
@@ -1113,7 +1216,7 @@ export function openDb(file: string): Database.Database {
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = OFF");
     db.pragma("busy_timeout = 5000");
-    if (Number(db.pragma("user_version", { simple: true })) > 2) throw new Error("Database was created by a newer version of the application");
+    if (Number(db.pragma("user_version", { simple: true })) > 3) throw new Error("Database was created by a newer version of the application");
     const existingViolations = new Set((db.pragma("foreign_key_check") as unknown[]).map((row) => JSON.stringify(row)));
     db.transaction(() => {
       migrate(db);

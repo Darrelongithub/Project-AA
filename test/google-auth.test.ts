@@ -102,6 +102,37 @@ async function beginLink(session: { token: string; csrf: string }) {
   });
 }
 
+describe("Google customer signup", () => {
+  it("creates a separate customer workspace once and rejects callback replay", async () => {
+    const initial = repo.listOrganizations().length;
+    stubGoogleFetch({ sub: "new-customer-sub", email: "customer@example.test" });
+    const begin = async () => {
+      const response = await httpFetch(`${base}/auth/google/signup`, { redirect: "manual" });
+      return { browser: browserToken(response), state: new URL(response.headers.get("location")!).searchParams.get("state")! };
+    };
+    const flow = await begin();
+    const callbackUrl = `${base}/auth/google/callback?state=${flow.state}&code=mock-code`;
+    const callback = await httpFetch(callbackUrl, { headers: { cookie: cookie("", flow.browser) }, redirect: "manual" });
+    expect(callback.headers.get("location")).toBe("/");
+    expect(callback.headers.get("set-cookie")).toContain("sid=");
+    const customer = repo.getStaffByGoogleSub("new-customer-sub")!;
+    expect(customer.role).toBe("admin");
+    expect(repo.isPlatformAdmin(customer.id)).toBe(false);
+    expect(repo.getSession(repo.createSession(customer.id).token)?.staff.can_switch_org).toBe(false);
+    expect(repo.listOrganizations()).toHaveLength(initial + 1);
+    expect(repo.db.prepare("SELECT status FROM billing_subscriptions WHERE organization_id = ?").get(customer.organization_id)).toEqual({ status: "card_required" });
+    const replay = await httpFetch(callbackUrl, { headers: { cookie: cookie("", flow.browser) }, redirect: "manual" });
+    expect(decodeURIComponent(replay.headers.get("location")!)).toContain("could not be verified");
+    const second = await begin();
+    const returning = await httpFetch(`${base}/auth/google/callback?state=${second.state}&code=mock-code`, { headers: { cookie: cookie("", second.browser) }, redirect: "manual" });
+    expect(returning.headers.get("location")).toBe("/");
+    expect(repo.listOrganizations()).toHaveLength(initial + 1);
+    const customerSession = repo.createSession(customer.id);
+    const forbidden = await httpFetch(`${base}/platform`, { redirect: "manual", headers: { cookie: cookie(customerSession.token) } });
+    expect(forbidden.status).toBe(403);
+  });
+});
+
 describe("Google identity OAuth security and behavior", () => {
   it("expires state, binds it to the initiating browser, and atomically permits only one consume", () => {
     const state = "e".repeat(64);
@@ -226,8 +257,8 @@ describe("Google identity OAuth security and behavior", () => {
   });
 
   it("stores Gmail refresh credentials only through the admin-bound Gmail authorization callback", async () => {
-    // The OAuth client belongs to the organization whose mailbox it authorizes.
-    repo.saveMailConnection(1, { clientId: "gmail-client-id", clientSecret: "gmail-client-secret" });
+    // The OAuth client and mailbox belong to the organization that authorizes them.
+    repo.saveMailConnection(1, { address: "mailbox@example.test", clientId: "gmail-client-id", clientSecret: "gmail-client-secret" });
     const start = await httpFetch(`${base}/settings/gmail/connect`, {
       headers: { cookie: cookie(admin.token) }, redirect: "manual",
     });

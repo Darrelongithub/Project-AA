@@ -1,6 +1,7 @@
 /** Organization-scoped persistence for subscriptions and provider payment events. */
 import type { Database } from "better-sqlite3";
 import { billingAccess } from "../billing/policy";
+import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN } from "../billing/plans";
 import type { BillingPaymentStatus, BillingSubscription, BillingSubscriptionStatus } from "../billing/types";
 
 interface BillingRow extends Omit<BillingSubscription, "cancel_at_period_end" | "current_period_verified" | "card_auth_reusable"> {
@@ -132,7 +133,7 @@ export class BillingRepository {
     const email = input.billingEmail.trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("A valid billing email is required");
     if (!input.provider || !input.reference || !input.consentVersion || !input.consentedAt) throw new Error("Incomplete checkout consent details");
-    const amount = input.purpose === "card_setup" ? 300 : 750_000;
+    const amount = input.purpose === "card_setup" ? 300 : SUBSCRIPTION_PLAN.monthlyPriceMinor;
     const result = this.db.transaction(() => {
       const subscription = this.get(input.organizationId);
       if (!subscription) throw new Error("Billing record not found");
@@ -167,7 +168,7 @@ export class BillingRepository {
       this.db.prepare(`UPDATE billing_subscriptions SET billing_email = ?, consent_version = ?, consented_at = ?, updated_at = datetime('now')
         WHERE organization_id = ?`).run(email, input.consentVersion.slice(0, 80), consentedAt, input.organizationId);
       this.audit(input.organizationId, `staff`, `checkout_started_${input.purpose}`, subscription.status, subscription.status, input.reference,
-        input.purpose === "card_setup" ? "KES 3 card verification; refund requested after successful reusable-card verification." : "KES 7,500 recovery payment started.");
+        input.purpose === "card_setup" ? "KES 3 card verification; refund requested after successful reusable-card verification." : `${PLAN_PRICE_LABEL} recovery payment started.`);
       return this.db.prepare("SELECT * FROM billing_checkout_attempts WHERE provider = ? AND provider_reference = ?")
         .get(input.provider, input.reference) as BillingCheckoutAttempt;
     })();
@@ -424,10 +425,11 @@ export class BillingRepository {
       this.db.prepare(`INSERT INTO billing_payments (organization_id, provider, provider_reference, idempotency_key,
           charge_customer_ref, charge_email, charge_authorization_ciphertext, kind,
           amount_minor, currency, status, period_start, period_end, next_attempt_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 750000, 'KES', 'pending', ?, ?, ?)`)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
         .run(input.organizationId, sub.provider, input.reference, idempotencyKey,
           sub.provider_customer_ref, sub.billing_email, sub.provider_authorization_ciphertext,
-          kind, periodStart, periodEnd, new Date(dueAt).toISOString());
+          kind, SUBSCRIPTION_PLAN.monthlyPriceMinor, SUBSCRIPTION_PLAN.currency,
+          periodStart, periodEnd, new Date(dueAt).toISOString());
       this.db.prepare(`UPDATE billing_subscriptions SET status = 'payment_pending', updated_at = datetime('now') WHERE organization_id = ?`)
         .run(input.organizationId);
       return { claimed: true, reference: input.reference, kind, periodStart, periodEnd, provider: sub.provider };
@@ -526,7 +528,7 @@ export class BillingRepository {
   applyVerifiedPayment(input: VerifiedPaymentInput): boolean {
     if (!Number.isSafeInteger(input.organizationId) || input.organizationId < 1) throw new Error("Invalid organization ID");
     if (!input.provider.trim() || !input.providerReference.trim() || !input.idempotencyKey.trim() || !input.eventId.trim()) throw new Error("Missing provider payment identifiers");
-    if (input.amountMinor !== 750_000 || input.currency !== "KES") throw new Error("Payment amount or currency does not match the KES 7,500 plan");
+    if (input.amountMinor !== SUBSCRIPTION_PLAN.monthlyPriceMinor || input.currency !== SUBSCRIPTION_PLAN.currency) throw new Error(`Payment amount or currency does not match the ${PLAN_PRICE_LABEL} plan`);
     const start = Date.parse(input.periodStart);
     const end = Date.parse(input.periodEnd);
     const paid = Date.parse(input.paidAt);

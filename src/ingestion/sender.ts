@@ -22,7 +22,7 @@ export class GmailSender implements EmailSender {
       /** Environment-supplied OAuth client secret, when one client serves all tenants. */
       envSecret?: string;
       /** Injectable for the sandbox client used by tests. */
-      clientFor?: (credentials: ConnectionCredentials) => Pick<GmailClient, "sendReply">;
+      clientFor?: (credentials: ConnectionCredentials) => { sendReply: (...args: Parameters<GmailClient["sendReply"]>) => Promise<unknown> };
     }
   ) {}
 

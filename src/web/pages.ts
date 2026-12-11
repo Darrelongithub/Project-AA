@@ -15,9 +15,11 @@ import { TEMPLATE_PARTIAL_DOCS, inspectTemplate, renderTemplate } from "../draft
 import { organizationName, organizationTheme, orgSetting } from "../branding";
 import { WEBHOOK_PATH_PREFIX } from "./webhook";
 import { PROCESS_TEMPLATES } from "../db/seed";
+import { listInboundAttachments } from "../intake/attachments";
+import type { OnboardingChecklist } from "../onboarding/progress";
 import {
-  avatar, categoryBadge, crest, esc, flagLabel, flowLine, fmtDate, gauge, gaugeRow,
-  heroClock, icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
+  avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge, gaugeRow,
+  icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
 } from "./views";
 
 interface Ctx {
@@ -46,7 +48,10 @@ function deliveryNotice(c: Ctx): string | undefined {
   // predicate was inverted, so a healthy Gmail connection showed a scary
   // warning while an offline installation stayed silent.
   if (c.mailDelivers === true) return undefined;
-  return `<b>Mail is not connected.</b> Automated replies are held as queued drafts and <b>not sent</b> — connect Gmail under <a href="/settings#connections">Settings &rarr; Connections</a>.`;
+  const guidance = c.user.role === "admin"
+    ? `connect Gmail under <a href="/settings#connections">Settings &rarr; Connections</a>`
+    : "ask your workspace administrator to connect Gmail under Settings → Connections";
+  return `<b>Mail is not connected.</b> Automated replies are held as queued drafts and <b>not sent</b> — ${guidance}.`;
 }
 
 function head(c: Ctx, title: string, active: string, content: string): string {
@@ -92,14 +97,14 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
   <p class="sub center">${esc(institution)} · Case operations, considered clearly</p>
   ${okMsg ? `<div class="flash ok" style="position:static;margin-bottom:14px">${esc(okMsg)}</div>` : ""}
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
-  ${googleEnabled ? `<a class="btn" href="/auth/google" style="width:100%;background:#fff;color:#1f1f1f;border:1px solid #dadce0;box-shadow:none;display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.2l6.7-6.7C35.8 2.4 30.3 0 24 0 14.6 0 6.3 5.4 2.1 13.3l7.8 6.1C12 13.5 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4H24v8.5h12.4c-.5 2.6-2.1 4.8-4.4 6.2l7.8 6.1c4.5-4.2 7.1-10.4 7.1-17.9z"/><path fill="#FBBC05" d="M9.9 28.2c-.4-1.2-.6-2.5-.6-3.7s.2-2.5.6-3.7l-7.8-6.1C.7 17.8 0 20.8 0 24s.7 6.2 2.1 9.3l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.6l-7.8-6.1c-2.1 1.4-4.8 2.3-7.7 2.3-5.8 0-10.8-3.9-12.5-9.2l-7.8 6.1C6.3 42.6 14.6 48 24 48z"/></svg> Continue with Google</a><div style="display:flex;align-items:center;gap:12px;margin:10px 0 14px"><div style="flex:1;height:1px;background:var(--line)"></div><span class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-size:11px">or with your username</span><div style="flex:1;height:1px;background:var(--line)"></div></div>` : ""}
+  ${googleEnabled ? `<p class="small">New here? <a href="/signup">Create a workspace with Google</a></p><a class="btn" href="/auth/google" style="width:100%;background:#fff;color:#1f1f1f;border:1px solid #dadce0;box-shadow:none;display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.2l6.7-6.7C35.8 2.4 30.3 0 24 0 14.6 0 6.3 5.4 2.1 13.3l7.8 6.1C12 13.5 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4H24v8.5h12.4c-.5 2.6-2.1 4.8-4.4 6.2l7.8 6.1c4.5-4.2 7.1-10.4 7.1-17.9z"/><path fill="#FBBC05" d="M9.9 28.2c-.4-1.2-.6-2.5-.6-3.7s.2-2.5.6-3.7l-7.8-6.1C.7 17.8 0 20.8 0 24s.7 6.2 2.1 9.3l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.6l-7.8-6.1c-2.1 1.4-4.8 2.3-7.7 2.3-5.8 0-10.8-3.9-12.5-9.2l-7.8 6.1C6.3 42.6 14.6 48 24 48z"/></svg> Continue with Google</a><div style="display:flex;align-items:center;gap:12px;margin:10px 0 14px"><div style="flex:1;height:1px;background:var(--line)"></div><span class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-size:11px">or with your username</span><div style="flex:1;height:1px;background:var(--line)"></div></div>` : ""}
   <form method="post" action="/login">
     ${loginCsrf ? `<input type="hidden" name="_lcsrf" value="${esc(loginCsrf)}">` : ""}
-    <label>Username</label>
-    <input type="text" name="username" autofocus autocomplete="username" placeholder="your.username">
-    <label>Password</label>
-    <input type="password" name="password" autocomplete="current-password" placeholder="••••••••">
-    <p style="margin-top:18px"><button class="btn" style="width:100%">Enter the workspace to the console</button></p>
+    <label for="login-username">Username</label>
+    <input id="login-username" type="text" name="username" autofocus autocomplete="username" placeholder="your.username" required>
+    <label for="login-password">Password</label>
+    <input id="login-password" type="password" name="password" autocomplete="current-password" placeholder="••••••••" required>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Enter the workspace</button></p>
   </form>
   <p class="small center" style="margin-top:14px"><a href="/reset-password">Forgot your password? Request a new access code from your administrator.</a></p>
   <p class="small muted center">${googleEnabled ? `Or type your Gmail — if it\'s linked, Google will sign you right in.` : `Access is entrusted by your administrator.`}</p>
@@ -123,15 +128,15 @@ export function resetPasswordPage(error?: string, theme?: Theme, institution = "
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
   <form method="post" action="/reset-password">
     ${loginCsrf ? `<input type="hidden" name="_lcsrf" value="${esc(loginCsrf)}">` : ""}
-    <label>Username</label>
-    <input type="text" name="username" autofocus autocomplete="username" placeholder="your.username">
-    <label>Access code</label>
-    <input type="text" name="code" autocomplete="one-time-code" placeholder="e.g. 7KMQ3NP9XW" class="mono" style="text-transform:uppercase">
-    <label>New password</label>
-    <input type="password" name="password" autocomplete="new-password" placeholder="at least 8 characters">
-    <label>Confirm password</label>
-    <input type="password" name="confirm" autocomplete="new-password" placeholder="repeat it">
-    <p style="margin-top:18px"><button class="btn" style="width:100%">Set new password</button></p>
+    <label for="reset-username">Username</label>
+    <input id="reset-username" type="text" name="username" autofocus autocomplete="username" placeholder="your.username" required>
+    <label for="reset-code">Access code</label>
+    <input id="reset-code" type="text" name="code" autocomplete="one-time-code" placeholder="e.g. 7KMQ3NP9XW" class="mono" style="text-transform:uppercase" required>
+    <label for="reset-password">New password</label>
+    <input id="reset-password" type="password" name="password" autocomplete="new-password" placeholder="at least 8 characters" minlength="8" required>
+    <label for="reset-confirm">Confirm password</label>
+    <input id="reset-confirm" type="password" name="confirm" autocomplete="new-password" placeholder="repeat it" minlength="8" required>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Set new password</button></p>
   </form>
   <p class="small muted center"><a href="/login">← Return to the sign in page</a></p>
 </div>`,
@@ -154,17 +159,17 @@ export function setupPage(token: string, error?: string, theme?: Theme, institut
   <p class="sub center">This workspace is ready to be established. Create the administrator account. This page will not appear again.</p>
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
   <form method="post" action="/setup">
-    <label for="organization-name">Organization name</label><input id="organization-name" name="organization_name" required maxlength="120" autocomplete="organization" placeholder="Your organization name">
+    <label for="setup-organization">Organization name</label><input id="setup-organization" name="organization_name" required maxlength="120" autocomplete="organization" placeholder="Your organization name">
     <input type="hidden" name="_setup" value="${token}">
-    <label>Your name</label>
-    <input type="text" name="display_name" autofocus autocomplete="name" placeholder="e.g. Darrel">
-    <label>Username</label>
-    <input type="text" name="username" autocomplete="username" placeholder="your.username">
-    <label>Password (at least 8 characters)</label>
-    <input type="password" name="password" autocomplete="new-password" placeholder="••••••••">
-    <label>Confirm password</label>
-    <input type="password" name="confirm" autocomplete="new-password" placeholder="••••••••">
-    <p style="margin-top:18px"><button class="btn" style="width:100%">Establish administrator access</button></p>
+    <label for="setup-name">Your name</label>
+    <input id="setup-name" type="text" name="display_name" autofocus autocomplete="name" placeholder="e.g. Darrel" required>
+    <label for="setup-username">Username</label>
+    <input id="setup-username" type="text" name="username" autocomplete="username" placeholder="your.username" required>
+    <label for="setup-password">Password (at least 8 characters)</label>
+    <input id="setup-password" type="password" name="password" autocomplete="new-password" placeholder="••••••••" minlength="8" required>
+    <label for="setup-confirm">Confirm password</label>
+    <input id="setup-confirm" type="password" name="confirm" autocomplete="new-password" placeholder="••••••••" minlength="8" required>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Establish administrator access</button></p>
   </form>
 </div>`,
   });
@@ -204,6 +209,65 @@ function processTemplatePicker(c: Ctx, opts: { blurb?: boolean; firstPrimary?: b
   }).join("\n    ");
 }
 
+/** Labels aligned to weeklyHandled(): today minus six days through today. */
+function weeklyDayLabels(length: number): Array<{ short: string; full: string }> {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const shortDay = new Intl.DateTimeFormat("en-KE", { weekday: "short" });
+  const fullDay = new Intl.DateTimeFormat("en-KE", { weekday: "long", day: "numeric", month: "short" });
+  return Array.from({ length }, (_, index) => {
+    const date = new Date(today);
+    date.setDate(today.getDate() - (length - index - 1));
+    return { short: shortDay.format(date), full: fullDay.format(date) };
+  });
+}
+
+/** Shared dashboard heading: only backend-derived counts and send mode are shown. */
+function dashboardHeader(
+  c: Ctx,
+  state: { globalMode: "auto" | "draft"; drafts: number; humanReview: number; activeCases: number; handledLastSevenDays: number }
+): string {
+  const first = firstName(c.user.display_name);
+  const modeLabel = state.globalMode === "draft"
+    ? "Draft mode · automated replies are held"
+    : "Automatic mode · only allowlisted categories may send";
+  const deliverable = c.mailDelivers === true;
+  const primaryHref = state.drafts > 0 ? "/queue" : "/applicants";
+  const primaryLabel = state.drafts > 0 ? `Review ${state.drafts} saved drafts` : "Open the case queue";
+  return `<header class="overview-header">
+    <div class="overview-title">
+      <p class="eyebrow">Workspace overview</p>
+      <h1>${first ? `Good ${greeting().replace(/^Good /, "")}, ${esc(first)}` : "Workspace overview"}</h1>
+      <p class="lede">${state.drafts} saved response draft${state.drafts === 1 ? " is" : "s are"} waiting for review. ${state.humanReview} case${state.humanReview === 1 ? " needs" : "s need"} human attention.</p>
+    </div>
+    <div class="overview-controls">
+      <span class="badge ${state.globalMode === "draft" ? "b-purple" : "b-blue"}" title="Effective global automation mode">${esc(modeLabel)}</span>
+      <span class="badge ${deliverable ? "b-green" : "b-orange"}" title="Sender capability for this workspace">Outbound delivery ${deliverable ? "available" : "unavailable"}</span>
+      <a class="btn" href="${primaryHref}">${primaryLabel}</a>
+      ${!deliverable && c.user.role === "admin" ? `<a class="btn ghost" href="/settings#connections">Review Connections</a>` : ""}
+    </div>
+    <dl class="overview-stats" aria-label="Workspace counts">
+      <div><dt>Active cases</dt><dd>${state.activeCases}</dd></div>
+      <div><dt>Handled · last 7 days</dt><dd>${state.handledLastSevenDays}</dd></div>
+      <div><dt>Drafts awaiting review</dt><dd>${state.drafts}</dd></div>
+    </dl>
+  </header>`;
+}
+
+function automationSummary(globalMode: "auto" | "draft", mailDelivers: boolean | undefined, canManageWorkspace: boolean): string {
+  const mode = globalMode === "draft"
+    ? "Draft mode is active. Every automated reply is held for human review; category settings do not override this global hold."
+    : "Automatic mode is active. Only allowlisted categories may send, and the configured eligibility checks still apply.";
+  const delivery = mailDelivers === true
+    ? "This workspace's sender currently declares delivery capability."
+    : "Outbound delivery is unavailable for this workspace. Replies remain held; nothing is reported as sent.";
+  return `<section class="automation-summary" aria-labelledby="automation-summary-title">
+    <div><span class="eyebrow">Outbound state</span><h2 id="automation-summary-title">Sending and automation</h2></div>
+    <p>${mode}</p><p>${delivery}</p>
+    ${canManageWorkspace ? `<a class="btn ghost" href="/settings#automation">Review automation settings</a>` : ""}
+  </section>`;
+}
+
 function adminDashboard(c: Ctx): string {
   const { repo } = c;
   const realm = c.user.demo;
@@ -234,7 +298,7 @@ function adminDashboard(c: Ctx): string {
   const target = envInt(repo.getOrganizationSetting(orgId, "unanswered_target_hours", "4"), 4);
   const today = repo.todayStats(realm, scope);
   const accuracy = repo.accuracyStats(realm, scope);
-  const categories = repo.categoryCounts(scope);
+  const categories = repo.categoryCounts(scope, realm);
   const activeCount = Number(s.applications) - Number(s.completed);
 
   const teamRows = team
@@ -262,7 +326,7 @@ function adminDashboard(c: Ctx): string {
     .join("");
 
   const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
-  const setupCard = !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
+  const setupCard = c.user.role === "admin" && !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
 
   // shared lower sections (used by both dashboards)
   const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
@@ -272,8 +336,6 @@ function adminDashboard(c: Ctx): string {
   const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
   const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
 
-  const oldestText = queued.oldestHours === null ? "—" : queued.oldestHours < 24 ? `${queued.oldestHours} h` : `${Math.floor(queued.oldestHours/24)} d`;
-  const heroGaugeHtml = `<div class="hero-gc" id="hero-g"><div class="gh"><span>Unsent drafts</span><span class="tag"><i class="dotk" style="background:${queued.total>0? "#29A2C6":"#e9ecf0"}"></i>${queued.total>0? "Needs review":"All clear"}</span></div>${gauge({n: queued.total || stage.pending, label: "Unsent drafts", href: "/queue", tone: "blue", caption: queued.total? "awaiting approval" : "in review"})}<div class="gfoot"><div><b>${oldestText}</b><span>Oldest waiting</span></div><div><b>${queued.greenReady}</b><span>Ready, Green</span></div><div><b>${queued.needsEdit}</b><span>Need an edit</span></div></div></div>`;
 
   // attention / today / queue etc for officer parity
   const attention = [
@@ -290,11 +352,12 @@ function adminDashboard(c: Ctx): string {
     }).join("");
   const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
 
-  const weeklyBars = weekly.map((n)=>{
-    const max = Math.max(...weekly,1);
-    const h = Math.round(n/max*100);
-    // distribute triage colors inside stacked bar
-    return `<div style="height:${Math.max(h,6)}%"><span>${n}</span><i style="flex:2;background:var(--orange)"></i><i style="flex:2;background:var(--yellow)"></i><i style="flex:4;background:var(--green)"></i></div>`;
+  const weeklyLabels = weeklyDayLabels(weekly.length);
+  const weeklyBarDescription = weekly.map((n, index) => `${weeklyLabels[index].full}: ${n}`).join("; ");
+  const weeklyBars = weekly.map((n) => {
+    const max = Math.max(...weekly, 1);
+    const height = Math.round(n / max * 100);
+    return `<div style="height:${Math.max(height, 6)}%"><span>${n}</span><i style="flex:1;background:var(--plum-mid)"></i></div>`;
   }).join("");
 
   return head(
@@ -302,30 +365,19 @@ function adminDashboard(c: Ctx): string {
     `Overview — ${c.institution}`,
     "dashboard",
     `
-<div class="band"><div class="wrap" style="padding:0 32px"><section class="hero-v3">
-    <div>
-      <span class="pill"><i></i>${globalMode==="draft"?"Draft-only mode":"Auto mode"} · ${esc(c.institution)}</span>
-      <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""} —<br>Your inbox, sorted. <span>Nothing sent without you.</span></h1>
-      <p class="lede">${queued.total} replies are drafted and waiting for your approval. ${triage.red + triage.orange} cases need a person to look at them.</p>
-      <div class="cta"><a class="btn yel" href="/queue">Review ${queued.total} drafts</a><a class="btn ghost-light" href="/cases">Open the queue</a></div>
-      <div class="facts"><div><b>${weeklyTotal}</b><span>cases handled this week</span></div><div><b>${activeCount}</b><span>active cases</span></div><div><b>0</b><span>sent without approval</span></div></div>
-      <p class="small" style="color:rgba(255,255,255,.7);margin-top:10px">all times East Africa · ${heroClock()} <span class="mast-live" style="margin-left:8px"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--yellow);margin-right:6px"></i>SYSTEM IN OPERATION</span></p>
-    </div>
-    ${heroGaugeHtml}
-  </section></div></div>
-<main class="wrap" style="padding-top:24px">
+${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+<div class="dashboard-content">
 ${setupCard}
 
-<section class="sec" style="padding-top:20px">
-    <div class="sh"><div><h2>At a glance</h2><p>Live counts from your mailbox.</p></div><a class="btn small ghost" href="/config">Customise</a></div>
-    <div class="row3">${[
-      { n: stage.finished, label: "Finished", tone: "green" as const, href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
-      { n: stage.unfinished, label: "In progress", tone: "orange" as const, href: "/cases?stage=unfinished", caption: "gathering documents" },
-      { n: stage.pending, label: "Awaiting review", tone: "blue" as const, href: "/cases?stage=pending", caption: "waiting on staff" },
-      { n: stage.enquiries, label: "Enquiries today", tone: "blue" as const, href: "/cases?stage=enquiries", caption: "across the team" },
-    ].map(g=> `<div class="gc ${g.tone==="green"?"t-g":g.tone==="orange"?"t-o":g.tone==="blue"?"":"t-y"}"><div class="gh"><span>${esc(g.label)}</span><span class="tag"><i class="dotk" style="background:${g.tone==="green"?"#73B66B":g.tone==="orange"?"#FF6D31":"#29A2C6"}"></i>${g.n>0?"Needs review":"All clear"}</span></div>${gauge(g)}<p class="cap">${esc(g.caption||"")}</p></div>`).join("")}
-    </div>
-  </section>
+<section class="card overview-counts" aria-labelledby="overview-counts-title">
+  <div class="section-heading"><div><h2 id="overview-counts-title">Case activity</h2><p>Current counts from saved workspace records.</p></div>${c.user.role === "admin" ? `<a class="btn small ghost" href="/config">Review configuration</a>` : ""}</div>
+  <div class="overview-count-grid">${[
+    { n: stage.finished, label: "Completed", detail: completion === null ? "No case records yet" : `${completion}% of recorded cases`, href: "/cases?stage=completed" },
+    { n: stage.unfinished, label: "In progress", detail: "Active cases", href: "/cases?stage=unfinished" },
+    { n: stage.pending, label: "Awaiting review", detail: "Waiting for staff review", href: "/cases?stage=pending" },
+    { n: stage.enquiries, label: "Enquiries today", detail: "Recorded today", href: "/cases?stage=enquiries" },
+  ].map((g) => `<a class="overview-count" href="${g.href}"><span>${esc(g.label)}</span><strong>${g.n}</strong><small>${esc(g.detail)}</small></a>`).join("")}</div>
+</section>
 
 <section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
     { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
@@ -350,13 +402,13 @@ ${triageTile(triage)}
 <section class="cols-v3">
     <div class="card-v3 tbl-v3">
       <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
-      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>All clear</p></div>`}
+      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>No cases currently require human review.</p></div>`}
     </div>
     <div style="display:grid;gap:20px;align-content:start">
-      <div class="card-v3"><div class="ch"><h3>Handled this week</h3></div>
-        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>+ vs last week</span></div>
-        <div class="bars" role="img" aria-label="Cases handled per day">${weeklyBars}<div style="height:0"></div></div>
-        <div class="days"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></div>
+      <div class="card-v3"><div class="ch"><h3>Cases handled · last 7 days</h3></div>
+        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>Recorded cases</span></div>
+        <div class="bars" role="img" aria-label="Cases handled per day for the last seven days: ${esc(weeklyBarDescription)}">${weeklyBars}</div>
+        <div class="days">${weeklyLabels.map((day) => `<span title="${esc(day.full)}">${esc(day.short)}</span>`).join("")}</div></div></div>
       <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
         <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
         <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
@@ -430,10 +482,9 @@ ${triageTile(triage)}
   </div>
 </section>
 
-<div class="safe"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.500-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
-    <p><b>Auto-send is off.</b> Releasing a category to send automatically is a separate decision, made per category, and only Green cases ever qualify.</p><a class="btn small" href="/settings#automation">Review automation</a></div>
+${automationSummary(globalMode, c.mailDelivers, c.user.role === "admin")}
 
-</main>
+</div>
 `
   );
 }
@@ -486,7 +537,7 @@ function officerDashboard(c: Ctx): string {
   const target = envInt(repo.getOrganizationSetting(orgId, "unanswered_target_hours", "4"), 4);
   const today = repo.todayStats(realm, scope);
   const accuracy = repo.accuracyStats(realm, scope);
-  const categories = repo.categoryCounts(scope);
+  const categories = repo.categoryCounts(scope, realm);
   const activeCount = Number(s.applications) - Number(s.completed);
 
 
@@ -496,7 +547,7 @@ function officerDashboard(c: Ctx): string {
     .join("");
 
   const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
-  const setupCard = !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
+  const setupCard = c.user.role === "admin" && !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
 
   // shared lower sections (used by both dashboards)
   const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
@@ -506,8 +557,6 @@ function officerDashboard(c: Ctx): string {
   const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
   const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
 
-  const oldestText = queued.oldestHours === null ? "—" : queued.oldestHours < 24 ? `${queued.oldestHours} h` : `${Math.floor(queued.oldestHours/24)} d`;
-  const heroGaugeHtml = `<div class="hero-gc" id="hero-g"><div class="gh"><span>Unsent drafts</span><span class="tag"><i class="dotk" style="background:${queued.total>0? "#29A2C6":"#e9ecf0"}"></i>${queued.total>0? "Needs review":"All clear"}</span></div>${gauge({n: queued.total || stage.pending, label: "Unsent drafts", href: "/queue", tone: "blue", caption: queued.total? "awaiting approval" : "in review"})}<div class="gfoot"><div><b>${oldestText}</b><span>Oldest waiting</span></div><div><b>${queued.greenReady}</b><span>Ready, Green</span></div><div><b>${queued.needsEdit}</b><span>Need an edit</span></div></div></div>`;
 
   // attention / today / queue etc for officer parity
   const attention = [
@@ -524,11 +573,12 @@ function officerDashboard(c: Ctx): string {
     }).join("");
   const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
 
-  const weeklyBars = weekly.map((n)=>{
-    const max = Math.max(...weekly,1);
-    const h = Math.round(n/max*100);
-    // distribute triage colors inside stacked bar
-    return `<div style="height:${Math.max(h,6)}%"><span>${n}</span><i style="flex:2;background:var(--orange)"></i><i style="flex:2;background:var(--yellow)"></i><i style="flex:4;background:var(--green)"></i></div>`;
+  const weeklyLabels = weeklyDayLabels(weekly.length);
+  const weeklyBarDescription = weekly.map((n, index) => `${weeklyLabels[index].full}: ${n}`).join("; ");
+  const weeklyBars = weekly.map((n) => {
+    const max = Math.max(...weekly, 1);
+    const height = Math.round(n / max * 100);
+    return `<div style="height:${Math.max(height, 6)}%"><span>${n}</span><i style="flex:1;background:var(--plum-mid)"></i></div>`;
   }).join("");
 
   return head(
@@ -536,30 +586,19 @@ function officerDashboard(c: Ctx): string {
     `Overview — ${c.institution}`,
     "dashboard",
     `
-<div class="band"><div class="wrap" style="padding:0 32px"><section class="hero-v3">
-    <div>
-      <span class="pill"><i></i>${globalMode==="draft"?"Draft-only mode":"Auto mode"} · ${esc(c.institution)}</span>
-      <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""} —<br>Your inbox, sorted. <span>Nothing sent without you.</span></h1>
-      <p class="lede">${queued.total} replies are drafted and waiting for your approval. ${triage.red + triage.orange} cases need a person to look at them.</p>
-      <div class="cta"><a class="btn yel" href="/queue">Review ${queued.total} drafts</a><a class="btn ghost-light" href="/cases">Open the queue</a></div>
-      <div class="facts"><div><b>${weeklyTotal}</b><span>cases handled this week</span></div><div><b>${activeCount}</b><span>active cases</span></div><div><b>0</b><span>sent without approval</span></div></div>
-      <p class="small" style="color:rgba(255,255,255,.7);margin-top:10px">all times East Africa · ${heroClock()} <span class="mast-live" style="margin-left:8px"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--yellow);margin-right:6px"></i>SYSTEM IN OPERATION</span></p>
-    </div>
-    ${heroGaugeHtml}
-  </section></div></div>
-<main class="wrap" style="padding-top:24px">
+${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+<div class="dashboard-content">
 ${setupCard}
 
-<section class="sec" style="padding-top:20px">
-    <div class="sh"><div><h2>At a glance</h2><p>Live counts from your mailbox.</p></div><a class="btn small ghost" href="/config">Customise</a></div>
-    <div class="row3">${[
-      { n: stage.finished, label: "Finished", tone: "green" as const, href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
-      { n: stage.unfinished, label: "In progress", tone: "orange" as const, href: "/cases?stage=unfinished", caption: "gathering documents" },
-      { n: stage.pending, label: "Awaiting review", tone: "blue" as const, href: "/cases?stage=pending", caption: "waiting on staff" },
-      { n: stage.enquiries, label: "Enquiries today", tone: "blue" as const, href: "/cases?stage=enquiries", caption: "across the team" },
-    ].map(g=> `<div class="gc ${g.tone==="green"?"t-g":g.tone==="orange"?"t-o":g.tone==="blue"?"":"t-y"}"><div class="gh"><span>${esc(g.label)}</span><span class="tag"><i class="dotk" style="background:${g.tone==="green"?"#73B66B":g.tone==="orange"?"#FF6D31":"#29A2C6"}"></i>${g.n>0?"Needs review":"All clear"}</span></div>${gauge(g)}<p class="cap">${esc(g.caption||"")}</p></div>`).join("")}
-    </div>
-  </section>
+<section class="card overview-counts" aria-labelledby="overview-counts-title">
+  <div class="section-heading"><div><h2 id="overview-counts-title">Case activity</h2><p>Current counts from saved workspace records.</p></div>${c.user.role === "admin" ? `<a class="btn small ghost" href="/config">Review configuration</a>` : ""}</div>
+  <div class="overview-count-grid">${[
+    { n: stage.finished, label: "Completed", detail: completion === null ? "No case records yet" : `${completion}% of recorded cases`, href: "/cases?stage=completed" },
+    { n: stage.unfinished, label: "In progress", detail: "Active cases", href: "/cases?stage=unfinished" },
+    { n: stage.pending, label: "Awaiting review", detail: "Waiting for staff review", href: "/cases?stage=pending" },
+    { n: stage.enquiries, label: "Enquiries today", detail: "Recorded today", href: "/cases?stage=enquiries" },
+  ].map((g) => `<a class="overview-count" href="${g.href}"><span>${esc(g.label)}</span><strong>${g.n}</strong><small>${esc(g.detail)}</small></a>`).join("")}</div>
+</section>
 
 <section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
     { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
@@ -584,13 +623,13 @@ ${triageTile(triage)}
 <section class="cols-v3">
     <div class="card-v3 tbl-v3">
       <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
-      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>All clear</p></div>`}
+      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>No cases currently require human review.</p></div>`}
     </div>
     <div style="display:grid;gap:20px;align-content:start">
-      <div class="card-v3"><div class="ch"><h3>Handled this week</h3></div>
-        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>+ vs last week</span></div>
-        <div class="bars" role="img" aria-label="Cases handled per day">${weeklyBars}<div style="height:0"></div></div>
-        <div class="days"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></div>
+      <div class="card-v3"><div class="ch"><h3>Cases handled · last 7 days</h3></div>
+        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>Recorded cases</span></div>
+        <div class="bars" role="img" aria-label="Cases handled per day for the last seven days: ${esc(weeklyBarDescription)}">${weeklyBars}</div>
+        <div class="days">${weeklyLabels.map((day) => `<span title="${esc(day.full)}">${esc(day.short)}</span>`).join("")}</div></div></div>
       <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
         <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
         <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
@@ -643,10 +682,9 @@ ${triageTile(triage)}
   <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
 </section>
 
-<div class="safe"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.500-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
-    <p><b>Auto-send is off.</b> Releasing a category to send automatically is a separate decision, made per category, and only Green cases ever qualify.</p><a class="btn small" href="/settings#automation">Review automation</a></div>
+${automationSummary(globalMode, c.mailDelivers, c.user.role === "admin")}
 
-</main>
+</div>
 `
   );
 }
@@ -673,7 +711,7 @@ export function casesPage(c: Ctx, stage: string): string {
   const counts = repo.stageCounts(realm, scope);
   const start = new Date(); start.setHours(0, 0, 0, 0);
   // ONE query for today's enquiry applicants — never one per applicant.
-  const enquiryIds = repo.enquiryApplicantIdsToday(start.toISOString(), scope);
+  const enquiryIds = repo.enquiryApplicantIdsToday(start.toISOString(), scope, realm);
   const all = repo.allApplicants(realm, scope);
   const enquiriesToday = all.filter((a) => enquiryIds.has(a.id));
 
@@ -746,7 +784,7 @@ export function casesPage(c: Ctx, stage: string): string {
         <tr><th>Ref</th><th>Correspondent</th><th>Received for</th><th>Level</th><th>Received</th><th>Attended by</th><th></th></tr>
         ${tableRows}
       </table>`
-    : `<div class="empty">${flowLine(150, 26)}<p>There are no matters at this stage.</p><p class="small muted">New applications begin at <b>Received</b> and progress as the team attends to them.</p></div>`}
+    : `<div class="empty"><p>There are no matters at this stage.</p><p class="small muted">New applications begin at <b>Received</b> and progress as the team attends to them.</p></div>`}
 </section>`
   );
 }
@@ -1036,6 +1074,7 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
   const requirements = repo.effectiveRequirements(a);
   const activeDocs = repo.listDocuments(a.id, { activeOnly: true });
   const allDocs = repo.listDocuments(a.id, { activeOnly: false });
+  const originalAttachments = listInboundAttachments(repo.db, a.organization_id ?? c.user.organization_id ?? 1, a.id);
   const flags = repo.activeFlags(a.id);
   const emails = repo.emailsForApplicant(a.id);
   const notes = repo.notesForApplicant(a.id);
@@ -1276,6 +1315,10 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
       </table>
       <p class="small muted" style="margin:14px 0 0">Select a row to see its extracted fields, provenance and raw text.</p>
     </section>
+
+    ${originalAttachments.length ? `<section class="sec"><div class="sec-head"><h2>Original inbound files</h2><span class="small muted">Stored as received · included in usage</span></div>
+      <table><thead><tr><th>File</th><th>Size</th><th>Received</th><th></th></tr></thead><tbody>${originalAttachments.map((file) => `<tr><td>${esc(file.filename)}</td><td class="small">${file.byte_size >= 1_048_576 ? `${(file.byte_size / 1_048_576).toFixed(1)} MiB` : `${Math.max(1, Math.round(file.byte_size / 1024))} KiB`}</td><td class="small">${esc(fmtDate(file.received_at))}</td><td><a class="btn small ghost" href="/inbound-attachments/${file.id}">Download original</a></td></tr>`).join("")}</tbody></table>
+    </section>` : ""}
 
     <!-- Communication history -->
     <section class="sec">
@@ -1906,11 +1949,11 @@ ${categoriesCard(c)}
     </div>
     <div class="formrow">
       ${settingInput("followup_ladder_days", "Reminder sequence (days between reminders, e.g. 3,7,10)")}
-      ${settingInput("retention_days", "Keep completed cases for (days)")}
+      ${settingInput("retention_days", "Retention for completed cases and parked Mail (days)")}
     </div>
     <p><button class="btn">Save response targets</button></p>
     <p class="small muted" style="margin-bottom:0">Current ladder: <b>${esc(orgSettings["followup_ladder_days"] ?? "3,7,10")}</b> days — reminders stop as soon as the case is complete. A response rule can switch the ladder off for its own path.</p>
-    <p class="small muted" style="margin-bottom:0">Retention is how long a <b>completed</b> case is kept before it is archived and cleared by the retention sweep (<code>npm run retain</code>). Nothing is deleted the moment you lower it — the next sweep picks it up, and every removal is recorded.</p>
+    <p class="small muted" style="margin-bottom:0">This organization's retention period applies to completed cases (age measured from last update) and applicant-less Mail rows (age measured from message time). The retention sweep (<code>npm run retain</code>) encrypts each archive before removing its live row; lowering the period takes effect on the next sweep.</p>
   </form>
 </div>
 
@@ -2539,7 +2582,7 @@ function requirementsTab(c: Ctx, _target?: string, _system?: string): string {
     <div><label>Closes</label><input type="date" name="deadline"></div>
     <div style="flex:0"><label>&nbsp;</label><button class="btn small">Add window</button></div>
   </form>`;
-  return `<section class="card"><h2>Configured requirements</h2><p>Required documents and scalar AND / OR / NOT rules belong to each case type. Existing cases keep their frozen configuration until someone runs an explicit re-evaluation.</p>${types.length ? types.map((type) => '<h3>' + esc(type.name) + '</h3><p>' + esc(ruleTreeText(c.repo.caseTypeRules(type))) + '</p><p class="small">' + c.repo.listDocumentDefinitions(type.id).map((definition) => esc(definition.label) + (definition.required && definition.blocking ? ' (required)' : ' (optional)')).join(', ') + '</p>').join('') : '<p class="small muted">No case types configured.</p>'}<a class="btn ghost" href="/config?tab=case-types">Configure case types</a></section><section class="card" id="rules-ops"><h2>Rule operations</h2><form method="post" action="/config/reevaluate-open">${csrf}<button class="btn ghost">Review all open cases</button></form></section><section class="card" id="categories-pointer"><h2>Message categories</h2><p class="small muted">Categories live in Settings: the labels an incoming message may be given | and the allowed list a Gemini key may choose from | are managed <a href="/settings#categories">there</a>.</p></section><section class="card" id="intakes"><h2>Submission windows</h2><p class="small muted">A window named in an incoming message is attached to its case. A deadline here turns an arrival after that date into a <span class="mono">late_submission</span> flag | a person decides whether to accept it; nothing is rejected automatically. Windows are inferred from real mail or added below.</p>${windows}${addWindow}</section><section class="card" id="deadletters"><h2>Parked mail</h2>${c.repo.listDeadLetters().map((letter) => '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;border-top:1px solid var(--line2);padding:10px 0"><div style="flex:1;min-width:240px"><b>' + esc(letter.subject || letter.message_id) + '</b><br><span class="small muted">' + esc(letter.error.slice(0,220)) + '</span></div><div style="display:flex;gap:6px"><form method="post" action="/config/dead-letter/retry" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small">Retry</button></form><form method="post" action="/config/dead-letter/delete" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small ghost" onclick="return confirm(\'Drop this parked message for good? It will not be retried.\')">Drop</button></form></div></div>').join('') || '<p>Nothing parked.</p>'}<p class="small muted" style="margin:10px 0 0">Retry re-queues the message for the next sync. Drop discards it — for mail that can never be ingested, such as an attachment no reader can open.</p></section>`;
+  return `<section class="card"><h2>Configured requirements</h2><p>Required documents and scalar AND / OR / NOT rules belong to each case type. Existing cases keep their frozen configuration until someone runs an explicit re-evaluation.</p>${types.length ? types.map((type) => '<h3>' + esc(type.name) + '</h3><p>' + esc(ruleTreeText(c.repo.caseTypeRules(type))) + '</p><p class="small">' + c.repo.listDocumentDefinitions(type.id).map((definition) => esc(definition.label) + (definition.required && definition.blocking ? ' (required)' : ' (optional)')).join(', ') + '</p>').join('') : '<p class="small muted">No case types configured.</p>'}<a class="btn ghost" href="/config?tab=case-types">Configure case types</a></section><section class="card" id="rules-ops"><h2>Rule operations</h2><form method="post" action="/config/reevaluate-open">${csrf}<button class="btn ghost">Review all open cases</button></form></section><section class="card" id="categories-pointer"><h2>Message categories</h2><p class="small muted">Categories live in Settings: the labels an incoming message may be given | and the allowed list a Gemini key may choose from | are managed <a href="/settings#categories">there</a>.</p></section><section class="card" id="intakes"><h2>Submission windows</h2><p class="small muted">A window named in an incoming message is attached to its case. A deadline here turns an arrival after that date into a <span class="mono">late_submission</span> flag | a person decides whether to accept it; nothing is rejected automatically. Windows are inferred from real mail or added below.</p>${windows}${addWindow}</section><section class="card" id="deadletters"><h2>Parked mail</h2>${c.repo.listDeadLetters(true, c.user.organization_id ?? 1, c.user.demo ?? 0).map((letter) => '<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;border-top:1px solid var(--line2);padding:10px 0"><div style="flex:1;min-width:240px"><b>' + esc(letter.subject || letter.message_id) + '</b><br><span class="small muted">' + esc(letter.error.slice(0,220)) + '</span></div><div style="display:flex;gap:6px"><form method="post" action="/config/dead-letter/retry" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small">Retry</button></form><form method="post" action="/config/dead-letter/delete" style="margin:0">' + csrf + '<input type="hidden" name="id" value="' + letter.id + '"><button class="btn small ghost" onclick="return confirm(\'Drop this parked message for good? It will not be retried.\')">Drop</button></form></div></div>').join('') || '<p>Nothing parked.</p>'}<p class="small muted" style="margin:10px 0 0">Retry re-queues the message for the next sync. Drop discards it — for mail that can never be ingested, such as an attachment no reader can open.</p></section>`;
 }
 
 
@@ -4472,7 +4515,7 @@ export function sampleFactsFromRules(nodes: RuleNode[]): string {
   return [...out.entries()].map(([k, v]) => `${capFirst(k.replace(/_/g, " "))}: ${v}`).join("\n");
 }
 
-export function intakeTestPage(c: Ctx, opts: { caseTypeCode?: string; msg?: string }): string {
+export function intakeTestPage(c: Ctx, opts: { caseTypeCode?: string; msg?: string; expectedQueue?: string }): string {
   const orgId = c.user.organization_id ?? 1;
   const types = c.repo.listCaseTypes(orgId);
   const selected = types.find((t) => t.code === opts.caseTypeCode) ?? types[0];
@@ -4510,6 +4553,7 @@ ${esc(facts)}
 
 Thanks,
 Jordan</textarea></div></div>
+  <div class="formrow"><div><label>Intended destination queue</label><select name="expected_queue" required><option value="">Choose where this sample should land</option>${QUEUES.map((queue) => `<option value="${queue.key}"${opts.expectedQueue === queue.key ? " selected" : ""}>${esc(queue.label)}</option>`).join("")}</select><p class="small muted">The onboarding sample is complete only when the pipeline's computed queue matches this intended destination.</p></div></div>
   <h3 style="margin-top:14px">Attach documents</h3>
   <p class="small muted">Each ticked slot attaches a generated PDF labelled with that document. Untick one to see the matrix report it missing.</p>
   <table><tr><th></th><th>Document</th><th>Required</th><th>Blocking</th></tr>
@@ -4518,4 +4562,34 @@ Jordan</textarea></div></div>
   <div style="margin-top:14px"><button class="btn">Submit test message</button></div>
 </form>
 <div class="card"><h2>Rule tree</h2><pre class="mono small" style="white-space:pre-wrap">${esc(JSON.stringify(rules, null, 2))}</pre></div>`);
+}
+
+export function onboardingPage(c: Ctx, checklist: OnboardingChecklist, flash?: string): string {
+  const csrf = `<input type="hidden" name="_csrf" value="${esc(c.csrf)}">`;
+  const rows = checklist.steps.map((step, index) => {
+    const action = step.key === "review_templates" && checklist.hasTemplates && !checklist.templatesReviewed
+      ? `<form method="post" action="/onboarding/templates-reviewed">${csrf}<button class="btn small ghost" type="submit">Mark reviewed</button></form>`
+      : step.key === "intake_channel"
+        ? `<form method="post" action="/onboarding/web-form">${csrf}<input type="hidden" name="enabled" value="${checklist.webFormEnabled ? "0" : "1"}"><button class="btn small ghost" type="submit">${checklist.webFormEnabled ? "Turn off API intake" : "Use the web-form/API intake"}</button></form>`
+        : "";
+    return `<article class="card onboarding-step ${step.complete ? "is-complete" : ""}">
+      <div class="onboarding-number">${step.complete ? "✓" : index + 1}</div>
+      <div class="onboarding-copy"><div class="onboarding-title"><h2>${esc(step.title)}</h2><span class="badge ${step.complete ? "b-green" : "b-orange"}">${step.complete ? "Complete" : "Needs attention"}</span></div>
+        <p>${esc(step.complete ? "Saved or verified for this workspace." : step.missing)}</p>
+        <small class="muted">Completion: ${esc(step.completionSource)}${step.key === "review_templates" && checklist.templatesReviewed ? ` · ${esc(step.missing || "review saved")}` : ""}</small>
+      </div>
+      <div class="onboarding-actions"><a class="btn small ghost" href="${esc(step.href)}">${esc(step.action)}</a>${action}</div>
+    </article>`;
+  }).join("");
+  const state = checklist.complete
+    ? `<div class="onboarding-ready" role="status"><b>Workspace ready</b><span>All setup checks passed. The recorded sample reached its intended queue${checklist.sample ? `: ${esc(checklist.sample.actualQueue)}` : ""}.</span>${checklist.readyAt ? `<small>Ready since ${esc(fmtDate(checklist.readyAt))}</small>` : ""}</div>`
+    : `<div class="onboarding-not-ready" role="status"><b>Not ready yet</b><span>Complete all seven steps, including a sample that reaches the intended queue. No process-specific starter configuration is installed unless you choose one.</span></div>`;
+  const sample = checklist.sample ? `<p class="small muted">Last sample: <a href="/case/${checklist.sample.caseId}">${esc(checklist.sample.reference)}</a> · intended ${esc(checklist.sample.expectedQueue ?? "not set")} · currently ${esc(checklist.sample.actualQueue)}</p>` : "";
+  return head(c, "Getting started", "onboarding", `<div class="onboarding-page">
+    <div class="eyebrow">WORKSPACE SETUP</div><h1>Getting started</h1>
+    <p class="sub">A short, general-purpose checklist for your workspace. Choose your own case types, documents and reply language; industry-specific starter configurations are optional and must be selected by an administrator.</p>
+    ${flash ? `<div class="flash">${esc(flash)}</div>` : ""}${state}${sample}
+    <div class="onboarding-list">${rows}</div>
+    <p class="small muted">Readiness is recomputed from saved configuration and the live sample case. If its queue changes later, the workspace is no longer marked ready until the sample is verified again.</p>
+  </div><style>.onboarding-page{max-width:920px}.onboarding-page>.eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--muted)}.onboarding-list{display:grid;gap:12px}.onboarding-step{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:16px;align-items:start;padding:20px 22px;margin:0}.onboarding-number{width:32px;height:32px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;font-weight:800;color:var(--muted)}.is-complete .onboarding-number{background:var(--green-bg);border-color:var(--green-line);color:var(--green)}.onboarding-title{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.onboarding-title h2{font-size:16px;margin:0}.onboarding-copy p{margin:7px 0;color:var(--muted)}.onboarding-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}.onboarding-actions form{margin:0}.onboarding-ready,.onboarding-not-ready{display:grid;gap:4px;padding:16px 18px;border-radius:10px;margin:0 0 18px}.onboarding-ready{background:var(--green-bg);border:1px solid var(--green-line)}.onboarding-not-ready{background:var(--orange-bg);border:1px solid var(--orange-line)}.onboarding-ready small{color:var(--muted)}@media(max-width:720px){.onboarding-step{grid-template-columns:32px minmax(0,1fr)}.onboarding-actions{grid-column:2;justify-content:flex-start}}</style>`);
 }

@@ -338,6 +338,8 @@ export interface DocumentRecord {
 /** A mail that kept failing ingestion; parked after the retry budget. */
 export interface DeadLetter {
   id: number;
+  organization_id: number | null;
+  demo: number;
   message_id: string;
   subject: string;
   from_addr: string;
@@ -383,6 +385,8 @@ export interface Attachment {
 export type Channel = "email" | "portal" | "webhook" | "whatsapp" | "sms" | "other";
 
 export interface IncomingEmail {
+  /** Lower-case MIME headers supplied by a mailbox connector, when available. */
+  headers?: Record<string, string>;
   id: string;
   threadId: string;
   from: string;
@@ -462,6 +466,8 @@ export interface ExtractionResult {
 }
 
 export interface WatcherInput {
+  /** Tenant context for scoped provider usage measurement. */
+  organizationId?: number;
   applicantEmail: string;
   subject: string;
   docs: Array<{

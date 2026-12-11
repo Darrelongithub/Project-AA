@@ -28,12 +28,17 @@ import { evaluateStoredCase } from "../rules/evaluate";
 import type { RuleAction, RuleCondition, WorkflowRule } from "../rules/workflow";
 import { compareRuleOrder, describeRule, firstMatchingRule, rulesForCaseScope, ruleMatches } from "../rules/workflow";
 import { categorizeEmail, geminiCategoryLabeler } from "../categorize";
+import { queueOf, QUEUES, type QueueKey } from "../rules/queues";
+import { getInboundAttachment } from "../intake/attachments";
+import { PlanLimitExceededError, PLAN_LIMIT_LABELS } from "../billing/plans";
+import { getPlanUsage, enforcePlanLimits, assertPlanCapacity, assertMailboxConnectionCapacity, recordMailboxConnection, disconnectMailbox } from "../billing/usage";
 
 import {
   accountPage, applicantsPage, casePage, composePage, composeWindowPage, configPage, dashboardPage, loginPage, mailPage, mailThreadPage, resetPasswordPage, setupPage,
-  replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage,
+  replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage, onboardingPage,
 } from "./pages";
 import { registerPage } from "./register-page";
+import { buildOnboardingChecklist, chooseWebForm, markTemplatesReviewed, recordSampleQueue, templateReviewDigest } from "../onboarding/progress";
 import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_TEMPLATES, type ProcessTemplateId } from "../db/seed";
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
@@ -365,7 +370,8 @@ export function createApp(deps: WebDeps): Express {
   };
 
   app.use((req, res, next) => {
-    if (repo.staffCount() === 0 && req.path !== "/setup" && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
+    const publicSignup = ["/signup", "/auth/google/signup", "/auth/google/callback"].includes(req.path);
+    if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
       res.redirect("/setup");
       return;
     }
@@ -474,7 +480,7 @@ export function createApp(deps: WebDeps): Express {
   const startGoogleIdentityFlow = (
     req: Request,
     res: Response,
-    purpose: "google_login" | "google_link",
+    purpose: "google_login" | "google_link" | "google_signup",
   ): void => {
     if (!googleConfigured()) {
       res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
@@ -589,6 +595,12 @@ export function createApp(deps: WebDeps): Express {
 
   // Google identity login is deliberately separate from Gmail authorization.
   // Sign-in requests only OpenID profile scopes and never touches Gmail secrets.
+  app.get("/signup", (_req, res) => {
+    setNoStore(res);
+    if (!googleConfigured()) return res.status(503).send("Customer signup is unavailable until the operator configures Google sign-in.");
+    return res.redirect("/auth/google/signup");
+  });
+  app.get("/auth/google/signup", (req, res) => startGoogleIdentityFlow(req, res, "google_signup"));
   app.get("/auth/google", (req, res) => startGoogleIdentityFlow(req, res, "google_login"));
 
   app.get("/auth/google/callback", async (req, res) => {
@@ -599,7 +611,7 @@ export function createApp(deps: WebDeps): Express {
       browserToken,
       staffId: req.staff?.id ?? null,
     });
-    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link")) {
+    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link" && transaction.purpose !== "google_signup")) {
       return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be verified. Please start again."));
     }
     if (transaction.purpose === "google_link" && (!req.staff || transaction.staffId !== req.staff.id)) {
@@ -657,6 +669,14 @@ export function createApp(deps: WebDeps): Express {
         return res.redirect("/account?msg=" + encodeURIComponent("Google account linked successfully."));
       }
 
+      if (transaction.purpose === "google_signup") {
+        const session = repo.createGoogleSignup({
+          sub, email, displayName: identity.name ?? "",
+          passwordHash: hashPassword(crypto.randomBytes(32).toString("hex")),
+        });
+        res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
+        return res.redirect("/");
+      }
       const staff = repo.getStaffByGoogleSub(sub);
       if (!staff) return res.redirect("/login?msg=" + encodeURIComponent("No staff account is linked to this Google identity. Ask your administrator to link it."));
       if (staff.google_email?.toLowerCase() !== email) {
@@ -771,15 +791,46 @@ export function createApp(deps: WebDeps): Express {
     res.redirect("/applicants?msg=" + encodeURIComponent(`Switched to ${organizationName(repo, org.id)}.`));
   });
 
+  app.get("/onboarding", requireLogin, requireRole("admin"), (req, res) => {
+    const orgId = organizationId(req);
+    const checklist = buildOnboardingChecklist(repo, orgId, { gmailConfigured: Boolean(c(req).gmailConfigured) });
+    res.send(onboardingPage(c(req), checklist, req.query.msg ? String(req.query.msg) : undefined));
+  });
+  app.post("/onboarding/templates-reviewed", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const orgId = organizationId(req);
+    if (!repo.listTemplates(orgId).length) {
+      return res.redirect(303, "/onboarding?msg=" + encodeURIComponent("Create or save at least one reply template before marking the review complete."));
+    }
+    markTemplatesReviewed(repo.db, orgId, templateReviewDigest(repo, orgId));
+    repo.audit(null, req.staff!.username, "onboarding_templates_reviewed", `organization ${orgId}`);
+    buildOnboardingChecklist(repo, orgId, { gmailConfigured: Boolean(c(req).gmailConfigured) });
+    res.redirect(303, "/onboarding?msg=" + encodeURIComponent("Reply-template review saved."));
+  });
+  app.post("/onboarding/web-form", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const enabled = String(req.body.enabled ?? "") === "1";
+    chooseWebForm(repo.db, organizationId(req), enabled);
+    repo.audit(null, req.staff!.username, enabled ? "onboarding_web_form_enabled" : "onboarding_web_form_disabled", `organization ${organizationId(req)}`);
+    res.redirect(303, "/onboarding?msg=" + encodeURIComponent(enabled ? "API/web-form intake selected. Keep the endpoint credentials private." : "API/web-form selection removed."));
+  });
+
   // DEMO: test intake — a simulated inbound message for one of the ACTIVE
   // organization's CaseTypes, processed by the real pipeline.
   app.get("/intake/test", requireLogin, requireRole("admin"), (req, res) => {
-    res.send(intakeTestPage(c(req), { caseTypeCode: req.query.case_type ? String(req.query.case_type) : undefined, msg: req.query.msg ? String(req.query.msg) : undefined }));
+    res.send(intakeTestPage(c(req), {
+      caseTypeCode: req.query.case_type ? String(req.query.case_type) : undefined,
+      msg: req.query.msg ? String(req.query.msg) : undefined,
+      expectedQueue: req.query.expected_queue ? String(req.query.expected_queue) : undefined,
+    }));
   });
   app.post("/intake/test", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
     const orgId = organizationId(req);
     const ct = repo.getCaseType(String(req.body.case_type ?? ""), orgId);
     if (!ct) return res.redirect("/intake/test?msg=" + encodeURIComponent("Unknown CaseType for this organization."));
+    const intendedQueueValue = String(req.body.expected_queue ?? "");
+    if (!QUEUES.some((queue) => queue.key === intendedQueueValue)) {
+      return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&msg=` + encodeURIComponent("Choose the queue this sample is intended to reach."));
+    }
+    const intendedQueue = intendedQueueValue as QueueKey;
     const from = String(req.body.from ?? "").trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(from)) return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&msg=` + encodeURIComponent("A valid contact email is required."));
     const fromName = String(req.body.from_name ?? "").trim().slice(0, 80);
@@ -799,11 +850,24 @@ export function createApp(deps: WebDeps): Express {
         subject: String(req.body.subject ?? ct.name).slice(0, 200) || ct.name, body,
         receivedAt: new Date().toISOString(), attachments, organizationId: orgId, caseTypeCode: ct.code,
       }, ctx);
-      if (!result.applicantId) return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&msg=` + encodeURIComponent("The message was parked by the intake gate (no case opened). Mention the CaseType in the subject."));
-      repo.audit(result.applicantId, req.staff!.username, "test_intake_submitted", `${ct.code}: ${slots.length} document(s)`);
-      return res.redirect(backToCase(result.applicantId, `Test message processed for ${ct.name}.`));
+      if (!result.applicantId) return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&expected_queue=${encodeURIComponent(intendedQueue)}&msg=` + encodeURIComponent("The message was parked by the intake gate (no case opened). Mention the CaseType in the subject."));
+      const sampleCase = repo.getApplicant(result.applicantId);
+      if (!sampleCase || (sampleCase.organization_id ?? 1) !== orgId || !repo.applicantVisibleTo(req.staff!, sampleCase)) {
+        return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&msg=` + encodeURIComponent("The sample case could not be reloaded for queue verification."));
+      }
+      const actualQueue = queueOf(sampleCase, { hasDocuments: repo.listDocuments(sampleCase.id, { activeOnly: true }).length > 0 }).queue;
+      recordSampleQueue(repo.db, { organizationId: orgId, applicantId: sampleCase.id, expectedQueue: intendedQueue, actualQueue });
+      repo.audit(result.applicantId, req.staff!.username, "test_intake_submitted", `${ct.code}: ${slots.length} document(s); intended queue=${intendedQueue}; actual queue=${actualQueue}`);
+      if (actualQueue !== intendedQueue) {
+        return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&expected_queue=${encodeURIComponent(intendedQueue)}&msg=` + encodeURIComponent(`Sample did not reach its intended queue. Expected ${intendedQueue}; actual ${actualQueue}. Adjust the setup or expected destination and retry.`));
+      }
+      buildOnboardingChecklist(repo, orgId, { gmailConfigured: Boolean(c(req).gmailConfigured) });
+      return res.redirect(backToCase(result.applicantId, `Sample reached its intended queue: ${actualQueue}.`));
     } catch (e) {
-      return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&msg=` + encodeURIComponent(`Processing failed: ${(e as Error).message}`));
+      const message = e instanceof PlanLimitExceededError
+        ? `${PLAN_LIMIT_LABELS[e.limitKey]} allowance reached. No new case was accepted; retain and retry the submission after resolving usage.`
+        : `Processing failed: ${(e as Error).message}`;
+      return res.redirect(`/intake/test?case_type=${encodeURIComponent(ct.code)}&expected_queue=${encodeURIComponent(intendedQueue)}&msg=` + encodeURIComponent(message));
     }
   });
 
@@ -872,6 +936,20 @@ export function createApp(deps: WebDeps): Express {
     const a = repo.getApplicant(Number(req.params.id));
     if (!a || !sameRealm(req, a)) return res.status(404).send("Case not found.");
     res.send(casePage(c(req), a, req.query.msg ? String(req.query.msg) : undefined));
+  });
+
+  app.get("/inbound-attachments/:id", requireLogin, (req, res) => {
+    const attachmentId = Number(req.params.id);
+    if (!Number.isSafeInteger(attachmentId) || attachmentId < 1) return res.status(404).send("File not found.");
+    const file = getInboundAttachment(repo.db, organizationId(req), attachmentId);
+    if (!file?.applicant_id) return res.status(404).send("File not found.");
+    const applicant = repo.getApplicant(file.applicant_id);
+    if (!applicant || !sameRealm(req, applicant) || !repo.applicantVisibleTo(req.staff!, applicant)) return res.status(404).send("File not found.");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Type", file.mime || "application/octet-stream");
+    res.setHeader("Content-Length", String(file.content.byteLength));
+    res.setHeader("Content-Disposition", `attachment; filename="${file.filename.replace(/[\\r\\n"\\\\]/g, "_")}"`);
+    res.send(file.content);
   });
 
   /** Decision replay — the step-by-step chain behind any flag/verdict. */
@@ -1479,23 +1557,25 @@ export function createApp(deps: WebDeps): Express {
   app.post("/config/dead-letter/retry", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
     const back = (m: string) => `/config?tab=requirements&msg=${encodeURIComponent(m)}#deadletters`;
     const orgId = ownOrganizationId(req);
-    const d = repo.getDeadLetter(Number(req.body.id ?? 0), orgId);
+    const demo = req.staff!.demo ?? 0;
+    const d = repo.getDeadLetter(Number(req.body.id ?? 0), orgId, demo);
     if (!d) return res.redirect(back("That parked message no longer exists."));
-    repo.resetDeadLetter(d.id, orgId);
+    repo.resetDeadLetter(d.id, orgId, demo);
     // Dedupe is per CONNECTION: clearing this organization's claim must not
     // re-open the same message id for another organization.
     repo.unmarkProcessed(d.message_id, orgId);
-    repo.audit(null, req.staff!.username, "dead_letter_retry", `message ${d.message_id} ("${d.subject}") re-queued for ingestion`);
+    repo.audit(null, req.staff!.username, "dead_letter_retry", `organization ${orgId}: message ${d.message_id} ("${d.subject}") re-queued for ingestion`);
     res.redirect(back(`"${d.subject || d.message_id}" will be retried on the next sync.`));
   });
 
   app.post("/config/dead-letter/delete", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
     const back = (m: string) => `/config?tab=requirements&msg=${encodeURIComponent(m)}#deadletters`;
     const orgId = ownOrganizationId(req);
-    const d = repo.getDeadLetter(Number(req.body.id ?? 0), orgId);
+    const demo = req.staff!.demo ?? 0;
+    const d = repo.getDeadLetter(Number(req.body.id ?? 0), orgId, demo);
     if (!d) return res.redirect(back("That parked message no longer exists."));
-    repo.removeDeadLetter(d.id, orgId);
-    repo.audit(null, req.staff!.username, "dead_letter_dropped", `message ${d.message_id} ("${d.subject}") dropped by staff`);
+    repo.removeDeadLetter(d.id, orgId, demo);
+    repo.audit(null, req.staff!.username, "dead_letter_dropped", `organization ${orgId}: message ${d.message_id} ("${d.subject}") dropped by staff`);
     res.redirect(back(`"${d.subject || d.message_id}" was dropped.`));
   });
 
@@ -1641,12 +1721,12 @@ export function createApp(deps: WebDeps): Express {
 
   app.get("/notifications", requireLogin, (req, res) => {
     // Alerts now live on the Overview page; opening the old link still clears them.
-    repo.markNotificationsRead(req.staff!.id);
+    repo.markNotificationsRead(req.staff!.id, organizationId(req), req.staff!.demo ?? 0, repo.caseScopeFor(req.staff!));
     res.redirect("/#alerts");
   });
 
   app.post("/notifications/read-all", requireLogin, csrfCheck, (req, res) => {
-    repo.markNotificationsRead(req.staff!.id);
+    repo.markNotificationsRead(req.staff!.id, organizationId(req), req.staff!.demo ?? 0, repo.caseScopeFor(req.staff!));
     res.redirect("/#alerts");
   });
 
@@ -2531,6 +2611,17 @@ export function createApp(deps: WebDeps): Express {
   app.get("/settings/gmail/connect", requireLogin, requireRole("admin"), (req, res) => {
     const orgId = ownOrganizationId(req);
     const connection = repo.getMailConnection(orgId);
+    const mailboxAddress = connection?.address.trim() ?? "";
+    if (mailboxAddress) {
+      try {
+        assertMailboxConnectionCapacity(repo.db, orgId, mailboxAddress);
+      } catch (error) {
+        if (error instanceof PlanLimitExceededError) {
+          return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before connecting this one."));
+        }
+        return res.redirect(settingsBack("Set a valid mailbox address before connecting this organization."));
+      }
+    }
     const envCid = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
     // The OAuth client belongs to THIS organization unless the installation
     // supplies one client for everyone. Another tenant's client id is never
@@ -2588,6 +2679,11 @@ export function createApp(deps: WebDeps): Express {
       repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
       return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
     }
+    if (transaction.organizationId !== orgId) {
+      // A connect started in one institution can never land in another.
+      repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
+      return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
+    }
     if (req.query.error) {
       const err = String(req.query.error);
       const desc = req.query.error_description ? ` — ${String(req.query.error_description)}` : "";
@@ -2626,8 +2722,31 @@ export function createApp(deps: WebDeps): Express {
           `Google did not return a refresh token${json.error_description ? ` (${json.error_description})` : ""}. Press “Connect with Google” again and approve access.`
         ));
       }
-      // The grant is stored on THIS organization's connection and nowhere else.
-      const saved = repo.saveMailConnection(orgId, { refreshToken: json.refresh_token, disabled: "" });
+      // Meter the mailbox against this organization only, then store the OAuth
+      // grant on its own connection row. No other tenant's connection is read.
+      const mailboxAddress = connection?.address.trim() ?? "";
+      let newUsageAssignment = false;
+      if (mailboxAddress) {
+        try {
+          assertMailboxConnectionCapacity(repo.db, orgId, mailboxAddress);
+          const prior = repo.db.prepare(`SELECT active FROM organization_mailbox_connections
+            WHERE organization_id=? AND mailbox_address=?`).get(orgId, mailboxAddress.toLowerCase()) as { active: number } | undefined;
+          recordMailboxConnection(repo.db, orgId, mailboxAddress);
+          newUsageAssignment = prior?.active !== 1;
+        } catch (error) {
+          if (error instanceof PlanLimitExceededError) {
+            return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before completing this connection."));
+          }
+          throw error;
+        }
+      }
+      let saved: ReturnType<Repo["saveMailConnection"]>;
+      try {
+        saved = repo.saveMailConnection(orgId, { refreshToken: json.refresh_token, disabled: "" });
+      } catch (error) {
+        if (newUsageAssignment && mailboxAddress) disconnectMailbox(repo.db, orgId, mailboxAddress);
+        throw error;
+      }
       repo.audit(null, req.staff!.username, "gmail_connected", `organization ${orgId}: ${saved.address || "(address not set)"}`);
       res.redirect(settingsBack("Gmail connected for this organization — live sorting starts within a minute."));
     } catch (error) {
@@ -2642,6 +2761,15 @@ export function createApp(deps: WebDeps): Express {
   // success or a helpful plain-words error, never silence.
   app.post("/settings/gmail/test", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
     const orgId = ownOrganizationId(req);
+    const connection = repo.getMailConnection(orgId);
+    const mailboxAddress = connection?.address.trim() ?? "";
+    if (mailboxAddress) {
+      try { assertMailboxConnectionCapacity(repo.db, orgId, mailboxAddress); }
+      catch (error) {
+        if (error instanceof PlanLimitExceededError) return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before testing this connection."));
+        return res.redirect(settingsBack("Set a valid mailbox address before testing this connection."));
+      }
+    }
     if (!deps.organizationConnectionTest) {
       return res.redirect(settingsBack("Connection testing is unavailable — this server was started without live mail sync."));
     }
@@ -2650,9 +2778,16 @@ export function createApp(deps: WebDeps): Express {
       const message = result.error?.message ?? "unknown error";
       // The failure is recorded ON the connection, so the card keeps showing it
       // after a reload and the next poll does not silently look healthy.
-      repo.recordMailSync(orgId, repo.getMailConnection(orgId)?.generation ?? 1, { at: new Date().toISOString(), error: message.slice(0, 300) });
+      repo.recordMailSync(orgId, connection?.generation ?? 1, { at: new Date().toISOString(), error: message.slice(0, 300) });
       repo.audit(null, req.staff!.username, "gmail_test_failed", `organization ${orgId}: ${message.slice(0, 200)}`);
       return res.redirect(settingsBack(`Gmail test connection failed for this organization: ${message}`));
+    }
+    if (mailboxAddress) {
+      try { recordMailboxConnection(repo.db, orgId, mailboxAddress); }
+      catch (error) {
+        if (error instanceof PlanLimitExceededError) return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before testing this connection."));
+        return res.redirect(settingsBack("The mailbox connection could not be recorded. Check its address and try again."));
+      }
     }
     repo.recordMailSync(orgId, repo.getMailConnection(orgId)?.generation ?? 1, { at: new Date().toISOString(), clearError: true });
     repo.audit(null, req.staff!.username, "gmail_tested", `organization ${orgId}: test connection succeeded`);
@@ -2668,6 +2803,7 @@ export function createApp(deps: WebDeps): Express {
     // Disconnects THIS organization's connection only: its grant and client
     // secret are dropped, every other tenant's connection is untouched.
     const changed = repo.disconnectMailConnection(orgId);
+    disconnectMailbox(repo.db, orgId);
     repo.audit(null, req.staff!.username, "gmail_disconnected",
       changed ? `organization ${orgId}: mailbox disconnected` : `organization ${orgId}: no connection existed`);
     res.redirect(settingsBack("Gmail disconnected for this organization — live fetching stopped for this organization only."));
@@ -2679,6 +2815,15 @@ export function createApp(deps: WebDeps): Express {
     const orgId = ownOrganizationId(req);
     if (!deps.organizationSync) {
       return res.redirect(settingsBack("No live mailbox — this server was started without mailbox sync."));
+    }
+    const connection = repo.getMailConnection(orgId);
+    const mailboxAddress = connection?.address.trim() ?? "";
+    if (mailboxAddress) {
+      try { recordMailboxConnection(repo.db, orgId, mailboxAddress); }
+      catch (error) {
+        if (error instanceof PlanLimitExceededError) return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before syncing."));
+        return res.redirect(settingsBack("The configured mailbox could not be assigned. Check its address before syncing."));
+      }
     }
     const pass = await deps.organizationSync(orgId);
     if (!pass.ran) {
@@ -2702,6 +2847,17 @@ export function createApp(deps: WebDeps): Express {
     }
     if (!deps.organizationBackfill) {
       return res.redirect(`/settings?msg=${encodeURIComponent("Backfill is unavailable — the server was started without live mailbox sync.")}#connections`);
+    }
+    const connection = repo.getMailConnection(orgId);
+    const mailboxAddress = connection?.address.trim() ?? "";
+    if (mailboxAddress) {
+      try { recordMailboxConnection(repo.db, orgId, mailboxAddress); }
+      catch (error) {
+        const message = error instanceof PlanLimitExceededError
+          ? "Mailbox allowance reached. Disconnect another mailbox before backfilling."
+          : "The configured mailbox could not be assigned. Check its address before backfilling.";
+        return res.redirect(`/settings?msg=${encodeURIComponent(message)}#connections`);
+      }
     }
     const pass = await deps.organizationBackfill(orgId, days);
     if (!pass.ran) {
@@ -3223,7 +3379,20 @@ export function createApp(deps: WebDeps): Express {
     if (password !== confirmation) return res.redirect(staffMsg(`Passwords for “${username}” do not match.`));
     if (repo.getStaffByUsername(username)) return res.redirect(staffMsg(`Username “${username}” is already taken.`));
     const orgId = organizationId(req);
-    repo.createStaff(username, displayName, hashPassword(password), role, false, orgId);
+    const passwordHash = hashPassword(password);
+    try {
+      repo.db.transaction(() => {
+        if (enforcePlanLimits()) assertPlanCapacity(repo.db, orgId, "staff");
+        repo.createStaff(username, displayName, passwordHash, role, false, orgId);
+      }).immediate();
+    } catch (error) {
+      if (error instanceof PlanLimitExceededError) {
+        repo.audit(null, req.staff!.username, "plan_limit_reached", `organization ${orgId}: active staff allowance reached`);
+        const limit = getPlanUsage(repo.db, orgId).limits.staff;
+        return res.redirect(staffMsg(`The plan includes ${limit} active staff accounts. Deactivate an account or review Billing before inviting another.`));
+      }
+      throw error;
+    }
     repo.audit(null, req.staff!.username, "staff_created", `${username} (${role}) in organization ${orgId}`);
     res.redirect(staffMsg(`Staff account “${username}” created (${role}).`));
   });
@@ -3249,10 +3418,23 @@ export function createApp(deps: WebDeps): Express {
     if (s.active === 1 && s.role === "admin" && repo.activeAdminCount(organizationId(req)) <= 1) {
       return res.redirect(staffMsg("This is the only active administrator — create or promote another administrator first."));
     }
-    repo.setStaffActive(s.id, s.active !== 1);
-    if (s.active === 1) repo.purgeStaffSessions(s.id);
-    repo.audit(null, req.staff!.username, "staff_toggled", `${s.username} → ${s.active !== 1 ? "active" : "disabled"}`);
-    res.redirect(staffMsg(`${s.display_name} is now ${s.active !== 1 ? "active" : "disabled"}.`));
+    const activating = s.active !== 1;
+    try {
+      repo.db.transaction(() => {
+        if (activating && enforcePlanLimits()) assertPlanCapacity(repo.db, organizationId(req), "staff");
+        repo.setStaffActive(s.id, activating);
+        if (!activating) repo.purgeStaffSessions(s.id);
+      }).immediate();
+    } catch (error) {
+      if (error instanceof PlanLimitExceededError) {
+        repo.audit(null, req.staff!.username, "plan_limit_reached", `organization ${organizationId(req)}: active staff allowance reached`);
+        const limit = getPlanUsage(repo.db, organizationId(req)).limits.staff;
+        return res.redirect(staffMsg(`The plan includes ${limit} active staff accounts. Deactivate an account or review Billing before reactivating another.`));
+      }
+      throw error;
+    }
+    repo.audit(null, req.staff!.username, "staff_toggled", `${s.username} → ${activating ? "active" : "disabled"}`);
+    res.redirect(staffMsg(`${s.display_name} is now ${activating ? "active" : "disabled"}.`));
   });
 
   // Ownership transfer / role change. Without this an institution can never
@@ -3409,9 +3591,10 @@ export function createApp(deps: WebDeps): Express {
   });
 
   app.get("/export/audit.csv", requireLogin, requireRole("admin"), (req, res) => {
-    // Scope the audit log to the caller's realm: system rows (no applicant)
-    // are institution-level and always included; applicant rows must belong
-    // to an applicant visible to this realm.
+    // Case-linked rows must belong to the caller's visible realm. Unlinked
+    // service-level rows are excluded; staff rows are included only when the
+    // actor is pinned to this tenant. Primary-workspace admins can switch
+    // tenants, but audit_log does not record the active workspace at write time.
     const demo = req.staff!.demo ?? 0;
     const scope = repo.caseScopeFor(req.staff!);
     const callerOrgId = organizationId(req);
@@ -3420,12 +3603,199 @@ export function createApp(deps: WebDeps): Express {
       .recentAudit(10000)
       .filter((r) => {
         if (r.applicant_id !== null) return visible.has(r.applicant_id);
-        const match = /^organization (\d+):/.exec(r.detail ?? "");
-        return !match || Number(match[1]) === callerOrgId;
+        const actor = repo.getStaffByUsername(r.actor);
+        const actorOrganizationId = actor?.organization_id ?? 1;
+        // Primary-workspace admins can switch tenants, but audit_log does not
+        // record the active workspace at write time. Do not infer ownership of
+        // their unlinked actions from their home organization alone.
+        const actorMaySwitchOrganization = actor?.role === "admin" && actorOrganizationId === 1;
+        return Boolean(actor && !actorMaySwitchOrganization && actorOrganizationId === callerOrgId && (actor.demo ?? 0) === demo);
       });
     csv(res, "audit.csv", ["at", "actor", "event", "detail", "applicant_id"], rows.map((r) => [r.at, r.actor, r.event, r.detail, r.applicant_id]));
   });
 
+  // Full organization-scoped JSON export remains available to administrators
+  // when product access is expired. Provider credentials, sessions, password
+  // hashes, webhook keys and encrypted card authorizations are excluded.
+  app.get("/export/workspace.json", requireLogin, requireRole("admin"), async (req, res) => {
+    const orgId = organizationId(req);
+    const organization = repo.db.prepare(`SELECT id, name, logo, ref_prefix, theme, from_name, reply_to, locale, timezone, inbound_address, created_at
+      FROM organizations WHERE id=?`).get(orgId);
+    if (!organization) return res.status(404).send("Workspace not found.");
+    const rows = (sql: string, ...params: unknown[]) => repo.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const realmDemo = req.staff!.demo ?? 0;
+    const realmApplicantQuery = `SELECT id FROM applicants WHERE COALESCE(organization_id,1)=? AND COALESCE(demo,0)=?`;
+    const realmStaffQuery = `SELECT id FROM staff_users WHERE COALESCE(organization_id,1)=? AND COALESCE(demo,0)=?`;
+    const applicantRows = rows(`SELECT * FROM applicants WHERE COALESCE(organization_id,1)=? AND COALESCE(demo,0)=? ORDER BY id`, orgId, realmDemo);
+    const scopedAttachmentWhere = `organization_id=? AND (applicant_id IN (${realmApplicantQuery})${realmDemo === 0 ? " OR applicant_id IS NULL" : ""})`;
+    const scopedAttachmentParams = [orgId, orgId, realmDemo];
+    const emailRows = rows(`SELECT * FROM emails WHERE organization_id=? AND (applicant_id IN (${realmApplicantQuery})${realmDemo === 0 ? " OR applicant_id IS NULL" : ""}) ORDER BY id`, orgId, orgId, realmDemo);
+    const staffRows = rows(`SELECT id,username,display_name,role,active,demo,organization_id,case_type_scope_mode
+      FROM staff_users WHERE COALESCE(organization_id,1)=? AND COALESCE(demo,0)=? ORDER BY id`, orgId, realmDemo);
+    const caseScopedRows = (table: string) => rows(
+      `SELECT t.* FROM ${table} t WHERE t.applicant_id IN (${realmApplicantQuery}) ORDER BY t.rowid`, orgId, realmDemo
+    );
+    const staffScopedRows = (table: string) => rows(
+      `SELECT t.* FROM ${table} t WHERE t.staff_id IN (${realmStaffQuery}) ORDER BY t.rowid`, orgId, realmDemo
+    );
+    const notificationRows = rows(`SELECT * FROM notifications WHERE organization_id=? AND demo=? AND (
+        (applicant_id IN (${realmApplicantQuery}) AND (staff_id IS NULL OR staff_id IN (${realmStaffQuery})))
+        OR (applicant_id IS NULL AND staff_id IN (${realmStaffQuery}))
+        OR (applicant_id IS NULL AND staff_id IS NULL)
+      ) ORDER BY id`, orgId, realmDemo, orgId, realmDemo, orgId, realmDemo, orgId, realmDemo);
+    const caseTypes = rows(`SELECT * FROM case_types WHERE organization_id=? ORDER BY id`, orgId);
+    const caseTypeRows = (table: string) => rows(
+      `SELECT t.* FROM ${table} t WHERE t.case_type_id IN (SELECT id FROM case_types WHERE organization_id=?) ORDER BY t.rowid`, orgId
+    );
+    const attachmentSets = rows(`SELECT * FROM attachment_sets WHERE organization_id=? ORDER BY position,id`, orgId).map((set) => ({
+      ...set,
+      files: rows(`SELECT id, filename, mime, provenance, position, content FROM attachment_set_files WHERE set_id=? ORDER BY position,id`, Number(set.id)).map((file) => {
+        const content = Buffer.isBuffer(file.content) ? file.content : Buffer.from(file.content as Uint8Array);
+        const { content: _content, ...metadata } = file;
+        return { ...metadata, content_base64: content.toString("base64") };
+      }),
+    }));
+    const organizationPackSlots = rows(`SELECT key, filename, mime, updated_at, content FROM organization_pack_slots WHERE organization_id=? ORDER BY key`, orgId).map((file) => {
+      const content = Buffer.isBuffer(file.content) ? file.content : Buffer.from(file.content as Uint8Array);
+      const { content: _content, ...metadata } = file;
+      return { ...metadata, content_base64: content.toString("base64") };
+    });
+    const billingSubscription = repo.db.prepare(`SELECT organization_id,status,provider,billing_email,card_brand,card_last4,card_verified_at,
+      trial_started_at,trial_ends_at,current_period_start,current_period_end,current_period_verified,cancel_at_period_end,cancelled_at,
+      consent_version,consented_at,last_payment_status,last_payment_reference,last_failure_code,entitlement_revoked_at,created_at,updated_at
+      FROM billing_subscriptions WHERE organization_id=?`).get(orgId);
+    const billingPayments = rows(`SELECT provider,provider_reference,idempotency_key,kind,amount_minor,currency,status,period_start,period_end,
+      paid_at,failure_code,refund_status,created_at,updated_at FROM billing_payments WHERE organization_id=? ORDER BY id`, orgId);
+    const billingCheckoutAttempts = rows(`SELECT provider,provider_reference,purpose,billing_email,consent_version,consented_at,status,
+      failure_code,expires_at,created_at,updated_at FROM billing_checkout_attempts WHERE organization_id=? ORDER BY id`, orgId);
+    const billingAuditEvents = rows(`SELECT actor,event,from_state,to_state,provider_reference,correlation_id,detail,at
+      FROM billing_audit_events WHERE organization_id=? ORDER BY id`, orgId);
+    const mailboxConnections = rows(`SELECT mailbox_address,active,connected_at FROM organization_mailbox_connections WHERE organization_id=? ORDER BY mailbox_address`, orgId);
+    const onboardingProgress = repo.db.prepare(`SELECT organization_id,templates_reviewed_at,templates_reviewed_hash,web_form_enabled,
+      sample_case_id,sample_expected_queue,sample_verified_queue,ready_at,updated_at FROM onboarding_progress WHERE organization_id=?`).get(orgId) ?? null;
+    const aiUsageEvents = rows(`SELECT purpose,model,input_bytes,created_at FROM ai_usage_events WHERE organization_id=? ORDER BY id`, orgId);
+    // Delivery metadata is validated caller-supplied tenant data, not an
+    // authentication secret. Preserve it for portability, but keep it inside
+    // this admin-only export: callers may have placed personal data in it.
+    const realmWebhookPredicate = `(applicant_id IN (${realmApplicantQuery})${realmDemo === 0 ? " OR applicant_id IS NULL" : ""})`;
+    const webhookClaims = rows(`SELECT external_id,applicant_id,ref_number,claimed_at FROM webhook_claims
+      WHERE organization_id=? AND ${realmWebhookPredicate} ORDER BY claimed_at`, orgId, orgId, realmDemo);
+    const webhookDeliveries = rows(`SELECT received_at,outcome,status_code,external_id,sender_email,case_type_code,ref_number,
+      applicant_id,detail,payload_bytes,metadata FROM webhook_deliveries WHERE organization_id=? AND ${realmWebhookPredicate} ORDER BY id`, orgId, orgId, realmDemo);
+    const processedEmailRows = realmDemo === 0
+      ? rows(`SELECT email_id,thread_id,processed_at FROM processed_emails WHERE organization_id=? ORDER BY processed_at`, orgId)
+      : [];
+    const planUsage = getPlanUsage(repo.db, orgId);
+    const payloadStart = {
+      format: "project-aa-workspace-export-v1",
+      exported_at: new Date().toISOString(),
+      notice: "Personal and operational data. Store securely. This export excludes credentials and authentication secrets.",
+      organization,
+      staff: staffRows,
+      staff_case_type_scopes: staffScopedRows("staff_case_type_scopes"),
+      staff_permissions: staffScopedRows("staff_permissions"),
+      case_types: caseTypes,
+      document_definitions: caseTypeRows("document_definitions"),
+      workflow_rules: rows(`SELECT * FROM workflow_rules WHERE organization_id=? ORDER BY position,id`, orgId),
+      categories: rows(`SELECT * FROM organization_categories WHERE organization_id=? ORDER BY key`, orgId),
+      document_axes: rows(`SELECT * FROM organization_document_axes WHERE organization_id=? ORDER BY axis_key`, orgId),
+      intakes: rows(`SELECT * FROM intakes WHERE organization_id=? ORDER BY name`, orgId),
+      inbound_aliases: rows(`SELECT id,case_type_id,address,active,created_at FROM case_type_aliases WHERE organization_id=? ORDER BY id`, orgId),
+      templates: rows(`SELECT * FROM organization_templates WHERE organization_id=? ORDER BY key`, orgId),
+      attachment_sets: attachmentSets,
+      organization_pack_slots: organizationPackSlots,
+      applicants: applicantRows,
+      documents: caseScopedRows("documents"),
+      applicant_threads: caseScopedRows("applicant_threads"),
+      emails: emailRows,
+      notifications: notificationRows,
+      processed_emails: processedEmailRows,
+      mailbox_connections: mailboxConnections,
+      onboarding_progress: onboardingProgress,
+      usage: planUsage,
+      ai_usage_events: aiUsageEvents,
+      webhook_claims: webhookClaims,
+      webhook_deliveries: webhookDeliveries,
+    };
+    const payloadEnd = {
+      status_history: caseScopedRows("status_history"),
+      notes: caseScopedRows("notes"),
+      tasks: caseScopedRows("tasks"),
+      flags: caseScopedRows("flags"),
+      decision_logs: caseScopedRows("decision_logs"),
+      evaluations: caseScopedRows("evaluations"),
+      outbox: caseScopedRows("outbox"),
+      audit: caseScopedRows("audit_log"),
+      billing: {
+        subscription: billingSubscription ?? null,
+        payments: billingPayments,
+        checkout_attempts: billingCheckoutAttempts,
+        audit_events: billingAuditEvents,
+      },
+    };
+    const attachmentCount = (repo.db.prepare(`SELECT COUNT(*) AS n FROM inbound_attachments WHERE ${scopedAttachmentWhere}`)
+      .get(...scopedAttachmentParams) as { n: number }).n;
+    repo.audit(null, req.staff!.username, "workspace_exported", `organization ${orgId}: ${applicantRows.length} case(s), ${attachmentCount} original attachment(s)`);
+    setNoStore(res);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="workspace-${orgId}-export.json"`);
+
+    // Stream the original blobs one at a time. A tenant at the provisional 1 GiB
+    // storage allowance must not need a second full-size in-memory JSON copy to
+    // recover its data.
+    const writeChunk = async (chunk: string): Promise<void> => {
+      if (res.destroyed) throw new Error("workspace export client disconnected");
+      if (res.write(chunk)) return;
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          res.off("drain", onDrain);
+          res.off("close", onClose);
+          res.off("error", onError);
+        };
+        const onDrain = () => { cleanup(); resolve(); };
+        const onClose = () => { cleanup(); reject(new Error("workspace export client disconnected")); };
+        const onError = (error: Error) => { cleanup(); reject(error); };
+        res.once("drain", onDrain);
+        res.once("close", onClose);
+        res.once("error", onError);
+        if (res.destroyed) onClose();
+      });
+    };
+    try {
+      await writeChunk("{");
+      let firstField = true;
+      const writeFields = async (fields: Record<string, unknown>): Promise<void> => {
+        for (const [key, value] of Object.entries(fields)) {
+          await writeChunk(`${firstField ? "" : ","}${JSON.stringify(key)}:${JSON.stringify(value)}`);
+          firstField = false;
+        }
+      };
+      await writeFields(payloadStart);
+      await writeChunk(`${firstField ? "" : ","}"original_attachments":[`);
+      firstField = false;
+      const originalFiles = repo.db.prepare(`SELECT id, applicant_id, message_id, attachment_index, filename, mime, byte_size, sha256, received_at, content
+        FROM inbound_attachments WHERE ${scopedAttachmentWhere} ORDER BY id`).iterate(...scopedAttachmentParams) as IterableIterator<Record<string, unknown>>;
+      let firstAttachment = true;
+      for (const file of originalFiles) {
+        const content = Buffer.isBuffer(file.content) ? file.content : Buffer.from(file.content as Uint8Array);
+        const { content: _content, ...metadata } = file;
+        await writeChunk(`${firstAttachment ? "" : ","}${JSON.stringify({ ...metadata, content_base64: content.toString("base64") })}`);
+        firstAttachment = false;
+      }
+      await writeChunk("]");
+      await writeFields(payloadEnd);
+      await writeChunk("}");
+      res.end();
+    } catch (error) {
+      if (res.destroyed) return;
+      if (res.headersSent) {
+        log(`workspace_export_stream_failed error=${error instanceof Error ? error.name : "Error"}`, "error");
+        res.destroy();
+        return;
+      }
+      throw error;
+    }
+  });
 
   // A readiness probe that only proves the event loop is alive is worse than
   // none: a locked, corrupted or read-only database still reports healthy and

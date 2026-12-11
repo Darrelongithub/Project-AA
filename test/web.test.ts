@@ -170,6 +170,9 @@ describe("web console", () => {
     expect(html).toContain("What needs my attention");
     expect(html).toContain("Staff Configuration");
     expect(html).toContain("Configuration");
+    expect(html).toContain('href="/settings#connections"');
+    expect(html).toContain('href="/settings#automation"');
+    expect(html).toContain('href="/config"');
   });
 
   it("officer lands on the casework dashboard", async () => {
@@ -181,6 +184,21 @@ describe("web console", () => {
     expect(html).toContain("Emails today");
     expect(html).toContain("Automation accuracy");
     expect(html).toContain("Where enquiries gather");
+    expect(html).toContain("Outbound delivery available");
+    expect(html).not.toContain("ask your workspace administrator");
+    expect(html).not.toContain('href="/settings#connections"');
+    expect(html).not.toContain('href="/settings#automation"');
+    expect(html).not.toContain('href="/config"');
+
+    const activeSender = ctx.adapters!.sender;
+    ctx.adapters!.sender = new MockSender(false);
+    try {
+      const offline = await (await fetch(`${base}/`, { headers: { cookie } })).text();
+      expect(offline).toContain("ask your workspace administrator");
+      expect(offline).not.toContain('href="/settings#connections"');
+    } finally {
+      ctx.adapters!.sender = activeSender;
+    }
   });
 
   it("search finds the case by reference number", async () => {
@@ -246,6 +264,17 @@ describe("web console", () => {
     expect(portal.status).toBe(404);
   });
 
+  it("defaults to light mode and honors an explicit dark preference", async () => {
+    const publicLogin = await (await fetch(`${base}/login`)).text();
+    expect(publicLogin).toContain('data-theme="light"');
+
+    const { cookie } = await login();
+    const lightHome = await (await fetch(`${base}/`, { headers: { cookie } })).text();
+    const darkHome = await (await fetch(`${base}/`, { headers: { cookie: `${cookie}; theme=dark` } })).text();
+    expect(lightHome).toContain('data-theme="light"');
+    expect(darkHome).toContain('data-theme="dark"');
+  });
+
   it("rejects an authenticated theme toggle without the session CSRF token", async () => {
     const { cookie } = await login();
     const response = await fetch(`${base}/theme`, {
@@ -258,15 +287,21 @@ describe("web console", () => {
     expect(response.headers.get("set-cookie")).toBeNull();
   });
 
-  it("v4 UI: splash, header shell, command palette and dark-mode toggle", async () => {
+  it("workspace shell: accessible overview, command palette and theme toggle", async () => {
     const { cookie: sessionCookie, csrf } = await login();
     const cookie = `${sessionCookie}; theme=light`;
     const home = await (await fetch(`${base}/`, { headers: { cookie } })).text();
-    expect(home).toContain('id="splash"');
+    expect(home).not.toContain('id="splash"');
+    expect(home).toContain('<a class="skip-link" href="#main-content">Skip to main content</a>');
+    expect(home).toContain('<main id="main-content"');
     expect(home).toContain('class="sitehead sidebar"');
+    expect(home).toContain('class="overview-header"');
+    expect(home).toContain('class="card overview-counts"');
+    expect(home).toContain('class="automation-summary"');
+    expect(home).toContain('aria-label="Switch to dark mode"');
     expect(home).toContain('id="palette"');
     expect(home).toContain("Example Service Cooperative");
-    expect(home).toContain("Your workspace"); // the default tagline
+    expect(home).toContain("CASE OPERATIONS WORKSPACE"); // shell descriptor
     expect(home).toContain('data-theme="light"');
     // The bundled type system is Manrope throughout: the redesign dropped the
     // second display face, so both the interface and the display stack resolve
@@ -872,7 +907,7 @@ describe("QA audit regressions", () => {
   });
 
   it("admin Overview carries an alerts panel that can clear unread alerts", async () => {
-    repo.notify("escalation", "Case RU-ALERT escalation for admins", null);
+    repo.notify("escalation", "Case RU-ALERT escalation for admins", null, null, 1, 0);
     const { cookie: sessionCookie, csrf } = await login();
     const cookie = `${sessionCookie}; theme=light`;
     const home = await (await fetch(`${base}/`, { headers: { cookie } })).text();

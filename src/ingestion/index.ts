@@ -15,6 +15,7 @@ import { processEmail, type PipelineOptions } from "../pipeline";
 import type { PipelineContext } from "../pipeline/adapters";
 import { log, logField } from "../util/log";
 import { EmailTooLargeError, type GmailClient } from "./gmailClient";
+import { PlanLimitExceededError } from "../billing/plans";
 
 export async function ingestNewEmails(
   gmail: GmailClient,
@@ -46,7 +47,10 @@ export async function ingestNewEmails(
     repo.notify(
       "review_needed",
       `Mail sync failed for organization #${organizationId} (${gmail.watchTarget()}): ${msg.slice(0, 200)} — an administrator must check this organization's connection`,
-      null
+      null,
+      null,
+      organizationId,
+      0,
     );
     throw e;
   }
@@ -67,13 +71,13 @@ export async function ingestNewEmails(
       const msg = (e as Error).message || String(e);
       if (e instanceof EmailTooLargeError) {
         repo.parkDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
-        repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null);
+        repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null, null, organizationId, 0);
         log(`ingestion: ${id} parked — ${logField(msg)}`, "error");
         continue;
       }
       const dl = repo.recordDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
       if (dl.dead) {
-        repo.notify("review_needed", `Message ${id} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`, null);
+        repo.notify("review_needed", `Message ${id} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`, null, null, organizationId, 0);
         log(`ingestion: ${id} dead-lettered after ${dl.attempts} attempts — ${logField(msg)}`, "error");
       } else {
         log(`ingestion: failed to fetch ${id} (attempt ${dl.attempts}): ${logField(msg)}`, "error");
@@ -120,6 +124,16 @@ export async function ingestNewEmails(
       // connection only.
       repo.clearDeadLetterByMessage(email.id, organizationId);
     } catch (e) {
+      // A usage cap is not an accepted case. Keep it visible in the operator
+      // dead-letter queue with an immediate alert; the original Gmail remains
+      // untouched for explicit retry after the allowance is available.
+      if (e instanceof PlanLimitExceededError) {
+        const detail = `${e.message} Original message remains in Gmail; no case was created.`;
+        repo.parkDeadLetter({ organizationId, message_id: email.id, subject: email.subject, from_addr: email.from, error: detail, demo: 0 });
+        repo.notify("review_needed", `Inbound message parked at ${e.limitKey} allowance — no case was created; keep it in the inbox and retry after resolving usage.`, null, null, organizationId, 0);
+        log(`ingestion: ${email.id} parked by ${e.limitKey} plan allowance`, "warn");
+        continue;
+      }
       // One poison email (constraint race, pathological PDF, DB hiccup) must
       // not kill the rest of the batch — and it must not vanish either.
       const msg = (e as Error).message || String(e);
@@ -129,12 +143,16 @@ export async function ingestNewEmails(
         subject: email.subject,
         from_addr: email.from,
         error: msg,
+        demo: 0,
       });
       if (dl.dead) {
         repo.notify(
           "review_needed",
           `Message "${email.subject}" from ${email.from} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`,
-          null
+          null,
+          null,
+          organizationId,
+          0,
         );
         log(`ingestion: "${logField(email.subject)}" dead-lettered after ${dl.attempts} attempts`, "error");
       } else {

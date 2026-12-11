@@ -71,6 +71,8 @@ export interface ConfiguredCategoryLabel {
 export interface CategoryClassificationInput {
   subject: string;
   body: string;
+  /** Tenant context for scoped provider usage measurement. */
+  organizationId?: number;
   hasAttachments?: boolean;
   /** Optional organization guidance for what Gemini should look for. */
   extraInstructions?: string;

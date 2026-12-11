@@ -69,7 +69,7 @@ describe("fresh file-based database boot", () => {
     const db = openDb(file);
     try {
       expect(db.name).toBe(file);
-      expect(db.pragma("user_version", { simple: true })).toBe(2);
+      expect(db.pragma("user_version", { simple: true })).toBe(3);
       expect(
         db.prepare("SELECT name, type FROM sqlite_master WHERE name IN (?, ?) ORDER BY name").all("applicants", "cases")
       ).toEqual([
@@ -116,6 +116,39 @@ describe("fresh file-based database boot", () => {
       expect(again.prepare("SELECT COUNT(*) AS n FROM cases").get()).toEqual({ n: 1 });
     } finally {
       again.close();
+    }
+  });
+
+  it("adds tenant/realm attribution to legacy notifications and dead letters without guessing unlinked ownership", () => {
+    const file = buildLegacyFile("notifications", (db) => {
+      db.exec(`CREATE TABLE notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, staff_id INTEGER, applicant_id INTEGER,
+        kind TEXT NOT NULL, message TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+        at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE dead_letters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT NOT NULL UNIQUE,
+        subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1,
+        dead INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO notifications (kind,message) VALUES ('legacy','unattributed legacy notice');
+      INSERT INTO dead_letters (message_id,subject,error) VALUES ('legacy-message','legacy subject','legacy failure');`);
+    });
+
+    const db = openDb(file);
+    try {
+      const notificationColumns = new Set((db.prepare("PRAGMA table_info(notifications)").all() as Array<{ name: string }>).map((column) => column.name));
+      const deadLetterColumns = new Set((db.prepare("PRAGMA table_info(dead_letters)").all() as Array<{ name: string }>).map((column) => column.name));
+      expect(notificationColumns.has("organization_id")).toBe(true);
+      expect(notificationColumns.has("demo")).toBe(true);
+      expect(deadLetterColumns.has("organization_id")).toBe(true);
+      expect(deadLetterColumns.has("demo")).toBe(true);
+      expect(db.prepare("SELECT organization_id,demo FROM notifications WHERE message='unattributed legacy notice'").get()).toEqual({ organization_id: null, demo: 0 });
+      expect(db.prepare("SELECT organization_id,demo FROM dead_letters WHERE message_id='legacy-message'").get()).toEqual({ organization_id: null, demo: 0 });
+    } finally {
+      db.close();
     }
   });
 

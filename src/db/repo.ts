@@ -38,14 +38,17 @@ import type { WorkflowRule } from "../rules/workflow";
 import { documentRequirementsForCaseType, documentRequirementsFromAxes, fillSlots } from "../documents/matrix";
 import { validateRuleTree } from "../rules/caseType";
 import type { VisionCacheStore } from "../extraction/gemini";
+import { recordAiUsageCall } from "../billing/usage";
 import { isValidCachedVision } from "../extraction/gemini";
 import type { VisionExtraction } from "../types";
 import { retentionDue } from "./retention";
+import { seedStarterTemplates } from "./seed";
+import { normalizeUsername } from "../util/username";
 import { decryptSecret, encryptSecret, isEncryptedSecret, secretsEncryptionAvailable } from "../util/secretbox";
 
 const nowIso = () => new Date().toISOString();
 
-export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect";
+export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect" | "google_signup";
 
 /**
  * Mailbox credentials are stored as versioned authenticated ciphertext. These
@@ -266,6 +269,18 @@ export interface RetentionArchiveRecord {
   retention_days: number;
   applicant: ApplicantRow;
   [section: string]: unknown;
+}
+
+export interface RetentionUnlinkedEmail extends EmailRecord {
+  id: number;
+  organization_id: number;
+}
+
+export interface RetentionEmailArchiveRecord {
+  archive_type: "unlinked_email";
+  archived_at: string;
+  retention_days: number;
+  email: RetentionUnlinkedEmail;
 }
 
 /** A tagged scope meaning "every case type, but only in this organization". */
@@ -1506,20 +1521,14 @@ export class Repo {
        ORDER BY al.id DESC LIMIT 40`
     ).all(organizationId, demo, organizationId, demo) as SecurityConsoleSnapshot["errors"];
 
-    // Dead letters do not carry a tenant column. Include only failures that
-    // already have a persisted email/case link; unknown-tenant fetch failures
-    // are intentionally not attributed to any organization.
     const deadLetterErrors = this.db.prepare(
-      `SELECT d.id, a.id AS applicant_id, d.updated_at AS at, 'ingestion' AS actor, 'Mail pipeline' AS display_name,
-              'ingestion_dead_letter' AS event, d.error AS detail, a.ref_number,
+      `SELECT d.id, NULL AS applicant_id, d.updated_at AS at, 'ingestion' AS actor, 'Mail pipeline' AS display_name,
+              'ingestion_dead_letter' AS event, d.error AS detail, NULL AS ref_number,
               d.attempts, 'dead-letter' AS source
        FROM dead_letters d
-       JOIN emails e ON e.message_id = d.message_id
-       JOIN applicants a ON a.id = e.applicant_id
-       WHERE COALESCE(a.organization_id, 1) = ? AND COALESCE(a.demo, 0) = ?
-         AND e.organization_id = ?
+       WHERE d.organization_id=? AND d.demo=?
        ORDER BY d.updated_at DESC, d.id DESC LIMIT 40`
-    ).all(organizationId, demo, organizationId) as SecurityConsoleSnapshot["errors"];
+    ).all(organizationId, demo) as SecurityConsoleSnapshot["errors"];
     const utcMillis = (value: string): number => Date.parse(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
     const errors = [...auditErrors, ...deadLetterErrors]
       .sort((a, b) => utcMillis(b.at) - utcMillis(a.at))
@@ -1549,8 +1558,11 @@ export class Repo {
 
     const webhookDeliveries = this.db.prepare(
       `SELECT id, received_at AS at, outcome, status_code, external_id, sender_email, case_type_code, ref_number, applicant_id, detail
-       FROM webhook_deliveries WHERE organization_id = ? ORDER BY id DESC LIMIT 20`
-    ).all(organizationId) as SecurityConsoleSnapshot["webhookDeliveries"];
+       FROM webhook_deliveries WHERE organization_id=? AND (
+         applicant_id IN (SELECT id FROM applicants WHERE COALESCE(organization_id,1)=? AND COALESCE(demo,0)=?)
+         OR (applicant_id IS NULL AND ?=0)
+       ) ORDER BY id DESC LIMIT 20`
+    ).all(organizationId, organizationId, demo, demo) as SecurityConsoleSnapshot["webhookDeliveries"];
 
     return { logins, activeSessions, pipelineRuns, errors, integritySignals, webhookDeliveries };
   }
@@ -2045,8 +2057,8 @@ export class Repo {
     const scope = this.scopePred("a", opts.caseTypes);
     if (scope.sql) { appConds.push(scope.sql.replace(/^ AND /, "")); params.push(...scope.params); }
     const appCondSql = appConds.length ? appConds.join(" AND ") : "1=1";
-    // DEMO: parked (caseless) mail arrives on Organization #1's mailbox —
-    // it is never shown inside another organization's workspace.
+    // Applicant-less mail has no demo marker: show it only in the live realm
+    // of the organization that owns the connection and the stored mail row.
     const organizationId = (opts.caseTypes as ScopeTag | null | undefined)?.organizationId;
     const parked = organizationId === undefined ? "1=1" : "e.organization_id = ?";
     if (organizationId !== undefined) params.push(organizationId);
@@ -2123,8 +2135,8 @@ export class Repo {
     const scope = this.scopePred("a", opts.caseTypes);
     if (scope.sql) { appConds.push(scope.sql.replace(/^ AND /, "")); params.push(...scope.params); }
     const appCondSql = appConds.length ? appConds.join(" AND ") : "1=1";
-    // DEMO: parked (caseless) mail arrives on Organization #1's mailbox —
-    // it is never shown inside another organization's workspace.
+    // Applicant-less mail has no demo marker: show it only in the live realm
+    // of the organization that owns the connection and the stored mail row.
     const organizationId = (opts.caseTypes as ScopeTag | null | undefined)?.organizationId;
     const parked = organizationId === undefined ? "1=1" : "e.organization_id = ?";
     if (organizationId !== undefined) params.push(organizationId);
@@ -3042,54 +3054,85 @@ export class Repo {
 
   // ── Notifications (feature 39) ───────────────────────────────────────────
 
-  notify(kind: string, message: string, applicantId: number | null, staffId: number | null = null): void {
-    this.db
-      .prepare("INSERT INTO notifications (staff_id, applicant_id, kind, message) VALUES (?,?,?,?)")
-      .run(staffId, applicantId, kind, message);
+  notify(
+    kind: string,
+    message: string,
+    applicantId: number | null,
+    staffId: number | null = null,
+    organizationId?: number,
+    demo?: number,
+  ): void {
+    const applicant = applicantId === null ? undefined : this.getApplicant(applicantId);
+    const staff = staffId === null ? undefined : this.getStaff(staffId);
+    const resolvedOrganizationId = applicant?.organization_id ?? staff?.organization_id ?? organizationId ?? null;
+    const resolvedDemo = applicant?.demo ?? staff?.demo ?? demo ?? 0;
+    this.db.prepare(`INSERT INTO notifications (organization_id,demo,staff_id,applicant_id,kind,message)
+      VALUES (?,?,?,?,?,?)`).run(resolvedOrganizationId, resolvedDemo, staffId, applicantId, kind, message);
   }
 
   /**
-   * Realm separation: a notification about a demo applicant is only ever
-   * shown to demo accounts, and vice versa (broadcasts without an applicant
-   * are visible to everyone).
+   * Notifications without a case are shown only when explicitly addressed to
+   * this staff account. Rows with neither case nor staff cannot be attributed
+   * safely to a tenant, so they stay out of tenant workspaces. Case notices are
+   * constrained by organization, realm, and the staff member's case scope.
    */
   notificationsFor(staffId: number, limit = 50, demo?: number, caseTypes?: string[] | null): Array<{ id: number; kind: string; message: string; read: number; at: string; applicant_id: number | null }> {
-    const realmSql = demo === undefined ? "" : " AND (n.applicant_id IS NULL OR a.demo = ?)";
-    // OR-8: scoped staff never see alerts about cases outside their caseTypes
-    // (broadcast alerts without an applicant stay visible to everyone).
+    if (isNoAccess(caseTypes)) return [];
+    const staff = this.getStaff(staffId);
+    if (!staff) return [];
+    const organizationId = (caseTypes as ScopeTag | null | undefined)?.organizationId ?? staff.organization_id ?? 1;
+    const realm = demo ?? staff.demo ?? 0;
     const scope = this.scopePred("a", caseTypes);
-    const scopeSql = scope.sql ? ` AND (n.applicant_id IS NULL OR 1=1${scope.sql})` : "";
-    const params: unknown[] = demo === undefined ? [staffId, limit] : [staffId, demo, limit];
-    return this.db
-      .prepare(
-        `SELECT n.id AS id, n.kind AS kind, n.message AS message, n.read AS read, n.at AS at, n.applicant_id AS applicant_id
-         FROM notifications n LEFT JOIN applicants a ON a.id = n.applicant_id
-         WHERE (n.staff_id IS NULL OR n.staff_id = ?)${realmSql}${scopeSql}
-         ORDER BY n.id DESC LIMIT ?`
-      )
-      .all(demo === undefined ? [params[0], ...scope.params, params[1]] : [params[0], params[1], ...scope.params, params[2]]) as never[];
+    const sql = `SELECT n.id AS id, n.kind AS kind, n.message AS message, n.read AS read, n.at AS at, n.applicant_id AS applicant_id
+      FROM notifications n LEFT JOIN applicants a ON a.id = n.applicant_id
+      WHERE (
+        (n.organization_id=? AND n.demo=? AND n.applicant_id IS NOT NULL
+          AND COALESCE(a.organization_id,1)=? AND COALESCE(a.demo,0)=?
+          AND (n.staff_id IS NULL OR n.staff_id=?)${scope.sql})
+        OR (n.organization_id=? AND n.demo=? AND n.applicant_id IS NULL AND n.staff_id=?)
+        OR (n.organization_id=? AND n.demo=? AND n.applicant_id IS NULL AND n.staff_id IS NULL)
+      ) ORDER BY n.id DESC LIMIT ?`;
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.trunc(limit))) : 50;
+    return this.db.prepare(sql).all(
+      organizationId, realm, organizationId, realm, staffId, ...scope.params,
+      organizationId, realm, staffId, organizationId, realm, safeLimit,
+    ) as never[];
   }
 
   unreadCount(staffId: number, demo?: number, caseTypes?: string[] | null): number {
     if (isNoAccess(caseTypes)) return 0;
-    const realmSql = demo === undefined ? "" : " AND (n.applicant_id IS NULL OR a.demo = ?)";
+    const staff = this.getStaff(staffId);
+    if (!staff) return 0;
+    const organizationId = (caseTypes as ScopeTag | null | undefined)?.organizationId ?? staff.organization_id ?? 1;
+    const realm = demo ?? staff.demo ?? 0;
     const scope = this.scopePred("a", caseTypes);
-    const scopeSql = scope.sql ? ` AND (n.applicant_id IS NULL OR 1=1${scope.sql})` : "";
-    const params: unknown[] = demo === undefined
-      ? [staffId, ...scope.params]
-      : [staffId, demo, ...scope.params];
-    return (
-      this.db
-        .prepare(
-          `SELECT COUNT(*) AS n FROM notifications n LEFT JOIN applicants a ON a.id = n.applicant_id
-           WHERE (n.staff_id IS NULL OR n.staff_id = ?) AND n.read = 0${realmSql}${scopeSql}`
-        )
-        .get(...params) as { n: number }
-    ).n;
+    return (this.db.prepare(`SELECT COUNT(*) AS n FROM notifications n LEFT JOIN applicants a ON a.id = n.applicant_id
+      WHERE n.read=0 AND (
+        (n.organization_id=? AND n.demo=? AND n.applicant_id IS NOT NULL
+          AND COALESCE(a.organization_id,1)=? AND COALESCE(a.demo,0)=?
+          AND (n.staff_id IS NULL OR n.staff_id=?)${scope.sql})
+        OR (n.organization_id=? AND n.demo=? AND n.applicant_id IS NULL AND n.staff_id=?)
+        OR (n.organization_id=? AND n.demo=? AND n.applicant_id IS NULL AND n.staff_id IS NULL)
+      )`).get(
+        organizationId, realm, organizationId, realm, staffId, ...scope.params,
+        organizationId, realm, staffId, organizationId, realm,
+      ) as { n: number }).n;
   }
 
-  markNotificationsRead(staffId: number): void {
-    this.db.prepare("UPDATE notifications SET read = 1 WHERE staff_id IS NULL OR staff_id = ?").run(staffId);
+  markNotificationsRead(staffId: number, activeOrganizationId?: number, activeDemo?: number, caseTypes?: string[] | null): void {
+    const staff = this.getStaff(staffId);
+    if (!staff) return;
+    const organizationId = activeOrganizationId ?? staff.organization_id ?? 1;
+    const realm = activeDemo ?? staff.demo ?? 0;
+    const scope = this.scopePred("a", caseTypes === undefined ? this.caseScopeFor(staff) : caseTypes);
+    this.db.prepare(`UPDATE notifications SET read=1 WHERE (
+      organization_id=? AND demo=? AND (staff_id IS NULL OR staff_id=?) AND applicant_id IN (
+        SELECT a.id FROM applicants a WHERE COALESCE(a.organization_id,1)=? AND COALESCE(a.demo,0)=?${scope.sql}
+      )
+    ) OR (organization_id=? AND demo=? AND applicant_id IS NULL AND staff_id=?)
+      OR (organization_id=? AND demo=? AND applicant_id IS NULL AND staff_id IS NULL)`)
+      .run(organizationId, realm, staffId, organizationId, realm, ...scope.params,
+        organizationId, realm, staffId, organizationId, realm);
   }
 
   // ── SLA / escalation (features 28, 29) ───────────────────────────────────
@@ -3313,15 +3356,17 @@ export class Repo {
    * so the Awaiting-review tile ignored nearly every enquiry it was built to
    * catch.
    */
-  enquiryApplicantIdsToday(startISO: string, caseTypes?: string[] | null): Set<number> {
+  enquiryApplicantIdsToday(startISO: string, caseTypes?: string[] | null, demo?: number): Set<number> {
     const scope = this.scopePred("a", caseTypes);
+    const realm = demo === undefined ? "" : " AND a.demo = ?";
+    const params = demo === undefined ? scope.params : [demo, ...scope.params];
     const rows = this.db
       .prepare(
         `SELECT DISTINCT e.applicant_id AS id FROM emails e JOIN applicants a ON a.id = e.applicant_id
          WHERE e.direction = 'in' AND e.at >= ?
-           AND e.category IN ('general_enquiry','fee_enquiry','follow_up','complaint','other')${scope.sql}`
+           AND e.category IN ('general_enquiry','fee_enquiry','follow_up','complaint','other')${realm}${scope.sql}`
       )
-      .all(startISO, ...scope.params) as Array<{ id: number }>;
+      .all(startISO, ...params) as Array<{ id: number }>;
     return new Set(rows.map((r) => r.id));
   }
 
@@ -3358,7 +3403,7 @@ export class Repo {
     const total = rows.reduce((n, r) => n + r.n, 0);
     const start = new Date();
     start.setHours(0, 0, 0, 0);
-    const enquiries = this.enquiryApplicantIdsToday(start.toISOString(), caseTypes).size;
+    const enquiries = this.enquiryApplicantIdsToday(start.toISOString(), caseTypes, demo).size;
     return {
       finished: g("completed"),
       unfinished: g("application_received") + g("documents_received") + g("documents_checked"),
@@ -3873,19 +3918,22 @@ export class Repo {
 
   // ── Unanswered email detection (feature 1) ───────────────────────────────
 
-  unansweredCases(caseTypes?: string[] | null): Array<{ applicant: ApplicantRow; lastInAt: string; hours: number }> {
+  unansweredCases(caseTypes?: string[] | null, demo?: number): Array<{ applicant: ApplicantRow; lastInAt: string; hours: number }> {
     // Any outgoing email (automated or human) counts as "answered" — that is
     // the specified behavior (a factual auto-reply IS a reply). Batched into
     // one query; previously this ran one query per applicant (N+1).
+    const scope = this.scopePred("a", caseTypes);
+    const realm = demo === undefined ? "" : " AND a.demo = ?";
+    const params = demo === undefined ? scope.params : [demo, ...scope.params];
     const rows = this.db
       .prepare(
         `SELECT a.id AS aid, MAX(e.at) AS last_in
          FROM applicants a
          JOIN emails e ON e.applicant_id = a.id AND e.direction = 'in'
-         WHERE a.lifecycle NOT IN ('completed')${this.scopePred("a", caseTypes).sql}
+         WHERE a.lifecycle NOT IN ('completed')${realm}${scope.sql}
          GROUP BY a.id`
       )
-      .all(...this.scopePred("a", caseTypes).params) as Array<{ aid: number; last_in: string }>;
+      .all(...params) as Array<{ aid: number; last_in: string }>;
     if (rows.length === 0) return [];
     const replies = this.db
       .prepare(
@@ -3910,15 +3958,17 @@ export class Repo {
 
   // ── Analytics (features 28–31) ───────────────────────────────────────────
 
-  categoryCounts(caseTypes?: string[] | null): Array<{ category: string; n: number }> {
+  categoryCounts(caseTypes?: string[] | null, demo?: number): Array<{ category: string; n: number }> {
     const scope = this.scopePred("a", caseTypes);
+    const realm = demo === undefined ? "" : " AND a.demo = ?";
+    const params = demo === undefined ? scope.params : [demo, ...scope.params];
     return this.db
       .prepare(
         `SELECT coalesce(e.category,'other') AS category, COUNT(*) AS n
          FROM emails e JOIN applicants a ON a.id = e.applicant_id
-         WHERE e.direction = 'in'${scope.sql} GROUP BY e.category ORDER BY n DESC`
+         WHERE e.direction = 'in'${realm}${scope.sql} GROUP BY e.category ORDER BY n DESC`
       )
-      .all(...scope.params) as never[];
+      .all(...params) as never[];
   }
 
   /** Round 10: the three current markings per case (applicants.triage),
@@ -3955,6 +4005,53 @@ export class Repo {
   // ── Data retention (feature 38) ──────────────────────────────────────────
 
   /**
+   * List aged Mail rows that have no case for ONE organization. `at` is the
+   * message's received/sent timestamp; `julianday` accepts SQLite and ISO
+   * values, while an invalid timestamp safely fails the predicate and is kept.
+   * Applicant-less mail has no demo marker and is treated as live mail, as it
+   * is in the Mail window; demo/live filtering therefore applies only to cases.
+   */
+  dueUnlinkedEmails(organizationId: number, cutoffIso: string): RetentionUnlinkedEmail[] {
+    const owner = this.requireOrganizationId(organizationId, "dueUnlinkedEmails");
+    return this.db.prepare(`SELECT * FROM emails
+      WHERE organization_id=? AND applicant_id IS NULL AND julianday(at) < julianday(?)
+      ORDER BY at, id`).all(owner, cutoffIso) as RetentionUnlinkedEmail[];
+  }
+
+  /**
+   * Persist an authenticated archive and remove one no-case Mail row under an
+   * IMMEDIATE transaction. Ownership, linkage and age are rechecked so a stale
+   * candidate cannot cross tenant boundaries; archive failure rolls back.
+   */
+  archiveAndDeleteDueUnlinkedEmail(
+    emailId: number,
+    organizationId: number,
+    cutoffIso: string,
+    retentionDays: number,
+    writeArchive: (record: RetentionEmailArchiveRecord) => void,
+  ): number | undefined {
+    const owner = this.requireOrganizationId(organizationId, "archiveAndDeleteDueUnlinkedEmail");
+    const tx = this.db.transaction(() => {
+      const email = this.db.prepare("SELECT * FROM emails WHERE id=? AND organization_id=? AND applicant_id IS NULL")
+        .get(emailId, owner) as RetentionUnlinkedEmail | undefined;
+      if (!email || !retentionDue(email.at, cutoffIso)) return undefined;
+
+      const record: RetentionEmailArchiveRecord = {
+        archive_type: "unlinked_email",
+        archived_at: nowIso(),
+        retention_days: retentionDays,
+        email,
+      };
+      writeArchive(record);
+      const removed = this.db.prepare("DELETE FROM emails WHERE id=? AND organization_id=? AND applicant_id IS NULL")
+        .run(emailId, owner);
+      if (removed.changes !== 1) throw new Error("no-case email changed during retention; no data was removed");
+      return email.id;
+    });
+    return tx.immediate();
+  }
+
+  /**
    * Build a complete archive snapshot and delete its live rows under one
    * IMMEDIATE transaction. The writer must persist/verify the snapshot before
    * returning; a thrown file/encryption error rolls the database transaction
@@ -3978,6 +4075,13 @@ export class Repo {
         applicant,
         documents: this.listDocuments(applicantId, { activeOnly: false }),
         emails: this.emailsForApplicant(applicantId),
+        inbound_attachments: (this.db.prepare(`SELECT id, message_id, attachment_index, filename, mime, byte_size, sha256, received_at, content
+          FROM inbound_attachments WHERE organization_id=? AND applicant_id=? ORDER BY id`)
+          .all(applicant.organization_id ?? 1, applicantId) as Array<Record<string, unknown>>).map((file) => {
+            const content = Buffer.isBuffer(file.content) ? file.content : Buffer.from(file.content as Uint8Array);
+            const { content: _content, ...metadata } = file;
+            return { ...metadata, content_base64: content.toString("base64") };
+          }),
         flags: this.activeFlags(applicantId),
         notes: this.notesForApplicant(applicantId),
         status_history: this.statusHistory(applicantId),
@@ -3994,7 +4098,16 @@ export class Repo {
   /** Fully remove an applicant's data (used after archiving). */
   deleteApplicantFull(applicantId: number): void {
     const tx = this.db.transaction(() => {
-      for (const t of ["documents", "flags", "emails", "notes", "tasks", "decision_logs", "status_history", "audit_log", "outbox", "applicant_threads", "notifications", "evaluations", "webhook_claims"]) {
+      const applicant = this.getApplicant(applicantId);
+      const organizationId = applicant?.organization_id ?? 1;
+      const attachmentHashes = this.db.prepare(`SELECT DISTINCT sha256 FROM inbound_attachments
+        WHERE organization_id=? AND applicant_id=?`).all(organizationId, applicantId) as Array<{ sha256: string }>;
+      for (const { sha256 } of attachmentHashes) {
+        // Vision results contain extracted text/fields. They are tenant-scoped,
+        // but retention must remove them with the original case as well.
+        this.db.prepare("DELETE FROM gemini_cache WHERE sha256=?").run(`org:${organizationId}:${sha256}`);
+      }
+      for (const t of ["documents", "inbound_attachments", "flags", "emails", "notes", "tasks", "decision_logs", "status_history", "audit_log", "outbox", "applicant_threads", "notifications", "evaluations", "webhook_claims"]) {
         this.db.prepare(`DELETE FROM ${t} WHERE applicant_id = ?`).run(applicantId);
       }
       // The delivery log is kept, but disowned: it is the record that a call
@@ -4168,8 +4281,11 @@ export class Repo {
   // for twice; a dead vision model can replay the last-known reading instead
   // of failing the document.
 
-  visionCacheGet(sha256: string): VisionExtraction | null {
-    const r = this.db.prepare("SELECT result_json FROM gemini_cache WHERE sha256 = ?").get(sha256) as
+  visionCacheGet(sha256: string, organizationId = 1): VisionExtraction | null {
+    // Prefix every tenant, including the legacy/default organization, so a
+    // pre-migration global cache row can never become a cross-tenant hit.
+    const cacheKey = `org:${organizationId}:${sha256}`;
+    const r = this.db.prepare("SELECT result_json FROM gemini_cache WHERE sha256 = ?").get(cacheKey) as
       | { result_json: string }
       | undefined;
     if (!r) return null;
@@ -4177,7 +4293,7 @@ export class Repo {
       const parsed = JSON.parse(r.result_json);
       // A corrupt/truncated cache row is a MISS, never trusted data.
       if (!isValidCachedVision(parsed)) {
-        this.db.prepare("DELETE FROM gemini_cache WHERE sha256 = ?").run(sha256);
+        this.db.prepare("DELETE FROM gemini_cache WHERE sha256 = ?").run(cacheKey);
         return null;
       }
       return parsed;
@@ -4186,13 +4302,14 @@ export class Repo {
     }
   }
 
-  visionCacheSet(sha256: string, result: VisionExtraction): void {
+  visionCacheSet(sha256: string, result: VisionExtraction, organizationId = 1): void {
+    const cacheKey = `org:${organizationId}:${sha256}`;
     this.db
       .prepare(
         `INSERT INTO gemini_cache (sha256, result_json) VALUES (?, ?)
          ON CONFLICT(sha256) DO UPDATE SET result_json = excluded.result_json`
       )
-      .run(sha256, JSON.stringify(result));
+      .run(cacheKey, JSON.stringify(result));
   }
 
   visionCallsToday(): number {
@@ -4213,13 +4330,19 @@ export class Repo {
       .run(key);
   }
 
-  /** Adapter factory: hands the extraction layer a DB-backed cache store. */
+  /** Adapter factory: tenant-scoped cache, global emergency daily budget, tenant AI meter. */
   visionCacheStore(): VisionCacheStore {
     return {
-      get: (sha) => this.visionCacheGet(sha),
-      set: (sha, r) => this.visionCacheSet(sha, r),
+      get: (sha, organizationId = 1) => this.visionCacheGet(sha, organizationId),
+      set: (sha, result, organizationId = 1) => this.visionCacheSet(sha, result, organizationId),
       callsToday: () => this.visionCallsToday(),
       noteCall: () => this.noteVisionCall(),
+      callsThisMonth: (organizationId) => {
+        const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+        return (this.db.prepare(`SELECT COUNT(*) AS n FROM ai_usage_events
+          WHERE organization_id=? AND datetime(created_at)>=datetime(?)`).get(organizationId, monthStart) as { n: number }).n;
+      },
+      recordUsageCall: (input) => recordAiUsageCall(this.db, input),
     };
   }
 
@@ -4234,52 +4357,46 @@ export class Repo {
   }
 
   // Dead letters are scoped to the CONNECTION that fetched the message: two
-  // organizations may hold the same message id (a shared mailbox, a forwarded
-  // copy), and one tenant parking it must never hide it from the other.
-
+  // organizations may hold the same message id (a shared message, a forwarded
+  // copy), and one tenant parking it must never hide it from another.
   recordDeadLetter(input: {
     organizationId: number;
     message_id: string;
     subject: string;
     from_addr: string;
     error: string;
+    demo?: number;
   }): { attempts: number; dead: boolean; id: number } {
     const owner = this.requireOrganizationId(input.organizationId, "recordDeadLetter");
-    const existing = this.db
-      .prepare("SELECT * FROM dead_letters WHERE organization_id = ? AND message_id = ?")
-      .get(owner, input.message_id) as (DeadLetter & { dead: number }) | undefined;
+    const demo = input.demo === 1 ? 1 : 0;
+    const existing = this.db.prepare("SELECT * FROM dead_letters WHERE organization_id = ? AND message_id = ?")
+      .get(owner, input.message_id) as DeadLetter | undefined;
     if (existing) {
       const attempts = existing.attempts + 1;
       const dead = attempts >= this.deadLetterMaxAttempts() ? 1 : existing.dead;
-      this.db
-        .prepare(
-          `UPDATE dead_letters SET attempts = ?, error = ?, dead = ?, updated_at = datetime('now') WHERE id = ?`
-        )
-        .run(attempts, input.error, dead, existing.id);
+      this.db.prepare(`UPDATE dead_letters SET attempts=?, error=?, dead=?, updated_at=datetime('now') WHERE id=? AND organization_id=?`)
+        .run(attempts, input.error, dead, existing.id, owner);
       return { attempts, dead: dead === 1, id: existing.id };
     }
     const attempts = 1;
     const dead = attempts >= this.deadLetterMaxAttempts() ? 1 : 0;
-    const res = this.db
-      .prepare(
-        `INSERT INTO dead_letters (organization_id, message_id, subject, from_addr, error, attempts, dead)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(owner, input.message_id, input.subject, input.from_addr, input.error, attempts, dead);
-    return { attempts, dead: dead === 1, id: Number(res.lastInsertRowid) };
+    const result = this.db.prepare(`INSERT INTO dead_letters
+      (organization_id,demo,message_id,subject,from_addr,error,attempts,dead) VALUES (?,?,?,?,?,?,?,?)`)
+      .run(owner, demo, input.message_id, input.subject, input.from_addr, input.error, attempts, dead);
+    return { attempts, dead: dead === 1, id: Number(result.lastInsertRowid) };
   }
 
-  listDeadLetters(onlyDead = true, organizationId?: number): DeadLetter[] {
-    const scoped = organizationId === undefined ? "" : " WHERE organization_id = ?";
+  listDeadLetters(onlyDead: boolean, organizationId: number, demo = 0): DeadLetter[] {
+    const owner = this.requireOrganizationId(organizationId, "listDeadLetters");
     const sql = onlyDead
-      ? `SELECT * FROM dead_letters${scoped}${scoped ? " AND" : " WHERE"} dead = 1 ORDER BY updated_at DESC`
-      : `SELECT * FROM dead_letters${scoped} ORDER BY updated_at DESC`;
-    return (organizationId === undefined ? this.db.prepare(sql).all() : this.db.prepare(sql).all(organizationId)) as DeadLetter[];
+      ? "SELECT * FROM dead_letters WHERE organization_id=? AND demo=? AND dead=1 ORDER BY updated_at DESC"
+      : "SELECT * FROM dead_letters WHERE organization_id=? AND demo=? ORDER BY updated_at DESC";
+    return this.db.prepare(sql).all(owner, demo) as DeadLetter[];
   }
 
   /**
    * Park a message permanently (known-unprocessable, e.g. oversized mail):
-   * no retry budget, straight to the human queue.
+   * no retry budget, straight to this connection's human queue.
    */
   parkDeadLetter(input: {
     organizationId: number;
@@ -4287,50 +4404,43 @@ export class Repo {
     subject: string;
     from_addr: string;
     error: string;
+    demo?: number;
   }): DeadLetter {
     const owner = this.requireOrganizationId(input.organizationId, "parkDeadLetter");
+    const demo = input.demo === 1 ? 1 : 0;
     const max = this.deadLetterMaxAttempts();
-    this.db
-      .prepare(
-        `INSERT INTO dead_letters (organization_id, message_id, subject, from_addr, error, attempts, dead)
-         VALUES (?, ?, ?, ?, ?, ?, 1)
-         ON CONFLICT(organization_id, message_id) DO UPDATE SET
-           error = excluded.error, attempts = excluded.attempts, dead = 1, updated_at = datetime('now')`
-      )
-      .run(owner, input.message_id, input.subject, input.from_addr, input.error, max);
-    return this.db
-      .prepare("SELECT * FROM dead_letters WHERE organization_id = ? AND message_id = ?")
+    this.db.prepare(`INSERT INTO dead_letters
+      (organization_id,demo,message_id,subject,from_addr,error,attempts,dead) VALUES (?,?,?,?,?,?,?,1)
+      ON CONFLICT(organization_id,message_id) DO UPDATE SET
+        subject=excluded.subject, from_addr=excluded.from_addr, error=excluded.error,
+        attempts=MAX(dead_letters.attempts,excluded.attempts), dead=1, updated_at=datetime('now')`)
+      .run(owner, demo, input.message_id, input.subject, input.from_addr, input.error, max);
+    return this.db.prepare("SELECT * FROM dead_letters WHERE organization_id=? AND message_id=?")
       .get(owner, input.message_id) as DeadLetter;
   }
 
-  /**
-   * Reset a parked letter so this organization's next poll retries it.
-   *
-   * `organizationId` is REQUIRED: a dead letter belongs to the connection that
-   * parked it, so one customer cannot retry — or drop — another customer's mail.
-   */
-  resetDeadLetter(id: number, organizationId: number): void {
-    this.db
-      .prepare(`UPDATE dead_letters SET dead = 0, attempts = 0, updated_at = datetime('now') WHERE id = ? AND organization_id = ?`)
-      .run(id, this.requireOrganizationId(organizationId, "resetDeadLetter"));
+  /** Retry, drop, and lookup are constrained to the acting organization and realm. */
+  resetDeadLetter(id: number, organizationId: number, demo = 0): void {
+    const owner = this.requireOrganizationId(organizationId, "resetDeadLetter");
+    this.db.prepare(`UPDATE dead_letters SET dead=0, attempts=0, updated_at=datetime('now')
+      WHERE id=? AND organization_id=? AND demo=?`).run(id, owner, demo);
   }
 
-  removeDeadLetter(id: number, organizationId: number): void {
-    this.db.prepare("DELETE FROM dead_letters WHERE id = ? AND organization_id = ?")
-      .run(id, this.requireOrganizationId(organizationId, "removeDeadLetter"));
+  removeDeadLetter(id: number, organizationId: number, demo = 0): void {
+    const owner = this.requireOrganizationId(organizationId, "removeDeadLetter");
+    this.db.prepare("DELETE FROM dead_letters WHERE id=? AND organization_id=? AND demo=?").run(id, owner, demo);
   }
 
-  getDeadLetter(id: number, organizationId: number): DeadLetter | undefined {
-    return this.db.prepare("SELECT * FROM dead_letters WHERE id = ? AND organization_id = ?")
-      .get(id, this.requireOrganizationId(organizationId, "getDeadLetter")) as DeadLetter | undefined;
+  getDeadLetter(id: number, organizationId: number, demo = 0): DeadLetter | undefined {
+    const owner = this.requireOrganizationId(organizationId, "getDeadLetter");
+    return this.db.prepare("SELECT * FROM dead_letters WHERE id=? AND organization_id=? AND demo=?")
+      .get(id, owner, demo) as DeadLetter | undefined;
   }
 
-  clearDeadLetterByMessage(messageId: string, organizationId?: number): void {
-    if (organizationId === undefined) {
-      this.db.prepare("DELETE FROM dead_letters WHERE message_id = ?").run(messageId);
-      return;
-    }
-    this.db.prepare("DELETE FROM dead_letters WHERE organization_id = ? AND message_id = ?").run(organizationId, messageId);
+  /** Clear retry metadata only for the connection that successfully processed it. */
+  clearDeadLetterByMessage(messageId: string, organizationId: number): void {
+    const owner = this.requireOrganizationId(organizationId, "clearDeadLetterByMessage");
+    this.db.prepare("DELETE FROM dead_letters WHERE organization_id=? AND message_id=?").run(owner, messageId);
   }
 
   // ── Case routing helpers (round 19) ──────────────────────────────────────
@@ -4362,11 +4472,11 @@ export class Repo {
     return rows.map((r) => r.id);
   }
 
-  isDeadLetter(messageId: string, organizationId?: number): boolean {
-    const r = (organizationId === undefined
-      ? this.db.prepare("SELECT dead FROM dead_letters WHERE message_id = ?").get(messageId)
-      : this.db.prepare("SELECT dead FROM dead_letters WHERE organization_id = ? AND message_id = ?").get(organizationId, messageId)) as { dead: number } | undefined;
-    return Boolean(r?.dead);
+  isDeadLetter(messageId: string, organizationId: number): boolean {
+    const owner = this.requireOrganizationId(organizationId, "isDeadLetter");
+    const row = this.db.prepare("SELECT dead FROM dead_letters WHERE organization_id=? AND message_id=?")
+      .get(owner, messageId) as { dead: number } | undefined;
+    return Boolean(row?.dead);
   }
 
   // ── Dashboard hero (v3) — real unsent-draft stats, no fake capacity ─────
@@ -4540,6 +4650,35 @@ export class Repo {
     return this.db.prepare(`SELECT id, username, display_name, password_hash, role, active, demo,
       organization_id, google_email, google_sub FROM staff_users WHERE google_sub = ? AND active = 1`)
       .get(sub) as (StaffUser & { password_hash: string; google_email: string | null; google_sub: string | null }) | undefined;
+  }
+
+  /** Create a customer workspace, first admin and session in one transaction.
+   * An inactive linked identity is not eligible to create a new account. */
+  createGoogleSignup(input: { sub: string; email: string; displayName: string; passwordHash: string }): { token: string; csrf: string; expiresAt: string } {
+    const sub = input.sub.trim();
+    const email = input.email.trim().toLowerCase();
+    if (!sub || !email) throw new Error("Verified Google identity is incomplete");
+    return this.db.transaction(() => {
+      const existing = this.db.prepare("SELECT id, active, organization_id FROM staff_users WHERE google_sub = ?").get(sub) as { id: number; active: number; organization_id: number | null } | undefined;
+      if (existing) {
+        if (existing.active !== 1 || !existing.organization_id || this.organizationSuspension(existing.organization_id).suspendedAt) throw new Error("Account unavailable");
+        return this.createSession(existing.id);
+      }
+      const base = (normalizeUsername(email.split("@")[0]).replace(/[^a-z0-9._-]/g, "").slice(0, 24) || "user").padEnd(2, "0");
+      let username = base;
+      for (let suffix = 2; this.getStaffByUsername(username); suffix++) username = `${base.slice(0, 20)}${suffix}`;
+      const displayName = (input.displayName.trim() || username).slice(0, 100);
+      const org = this.createOrganization({ name: `${displayName}'s workspace`.slice(0, 120) });
+      seedStarterTemplates(this, org.id);
+      this.createStaff(username, displayName, input.passwordHash, "admin", false, org.id);
+      const staff = this.getStaffByUsername(username)!;
+      // A preconfigured platform-owner tenant must never be claimed through
+      // public signup, even if its numeric id happens to be the next one.
+      if (this.isPlatformOwner(staff)) throw new Error("Workspace id reserved for platform owner");
+      this.linkGoogleAccount(staff.id, email, sub);
+      this.audit(null, username, "customer_signup", `Workspace ${org.id} created`);
+      return this.createSession(staff.id);
+    })();
   }
 
   linkGoogleAccount(staffId: number, email: string, sub: string): void {
