@@ -8,7 +8,7 @@
  */
 import * as crypto from "crypto";
 import { FAVICON_BASE64, LOGO_BASE64, LOGO_WHITE_BASE64 } from "./logo";
-import { FONT_MANROPE_WOFF2 } from "./fonts";
+import { FONT_GEIST_MONO_WOFF2, FONT_GEIST_WOFF2, FONT_MANROPE_WOFF2 } from "./fonts";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { Repo } from "../db/repo";
 import { BillingRepository } from "../db/billing";
@@ -34,9 +34,10 @@ import { PlanLimitExceededError, PLAN_LIMIT_LABELS } from "../billing/plans";
 import { getPlanUsage, enforcePlanLimits, assertPlanCapacity, assertMailboxConnectionCapacity, recordMailboxConnection, disconnectMailbox } from "../billing/usage";
 
 import {
-  accountPage, casesPage, applicantsPage, casePage, composePage, composeWindowPage, configPage, dashboardPage, loginPage, mailPage, mailThreadPage, resetPasswordPage, setupPage,
+  accountPage, applicantsPage, casePage, composePage, composeWindowPage, configPage, dashboardPage, loginPage, mailPage, mailThreadPage, resetPasswordPage, setupPage,
   replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage, onboardingPage,
 } from "./pages";
+import { registerPage } from "./register-page";
 import { buildOnboardingChecklist, chooseWebForm, markTemplatesReviewed, recordSampleQueue, templateReviewDigest } from "../onboarding/progress";
 import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_TEMPLATES, type ProcessTemplateId } from "../db/seed";
 import { processEmail } from "../pipeline";
@@ -267,6 +268,9 @@ export function createApp(deps: WebDeps): Express {
   // nobody can reach any more was dead weight.
   const fontRoutes: Array<[string, string]> = [
     ["/assets/fonts/manrope.woff2", FONT_MANROPE_WOFF2],
+    // Geist + Geist Mono carry the register redesign (OFL, self-hosted).
+    ["/assets/fonts/geist.woff2", FONT_GEIST_WOFF2],
+    ["/assets/fonts/geist-mono.woff2", FONT_GEIST_MONO_WOFF2],
   ];
   for (const [path, b64] of fontRoutes) {
     app.get(path, (_req, res) => {
@@ -1509,6 +1513,12 @@ export function createApp(deps: WebDeps): Express {
     const who = staffId ? repo.getStaff(staffId)?.display_name : "nobody";
     staffAction(req, id, "case_assigned", `assigned to ${who}`);
     if (staffId) repo.notify("assignment", `${updated.ref_number} assigned to you`, id, staffId);
+    // Assigning from the Register returns to the Register (same filters, same
+    // page) instead of yanking the operator into the case file.
+    if (String(req.body.from ?? "") === "register") {
+      const qs = typeof req.body.return_qs === "string" && req.body.return_qs.startsWith("?") ? req.body.return_qs : "";
+      return res.redirect(`/cases${qs}`);
+    }
     res.redirect(backToCase(id, `Assigned to ${who ?? "nobody"}.`));
   });
 
@@ -1569,7 +1579,24 @@ export function createApp(deps: WebDeps): Express {
     res.redirect(back(`"${d.subject || d.message_id}" was dropped.`));
   });
 
-  app.get("/cases", requireLogin, (req, res) => res.send(casesPage(c(req), String(req.query.stage ?? "all"))));
+  /**
+   * The Register. Renders the redesigned screen from live data; every filter is
+   * a query parameter so refresh, back and deep links all work.
+   */
+  app.get("/cases", requireLogin, (req, res) => {
+    const ctx = c(req);
+    res.send(registerPage({
+      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf,
+      mailDelivers: ctx.mailDelivers, gmailConfigured: ctx.gmailConfigured,
+    }, {
+      stage: req.query.stage ? String(req.query.stage) : undefined,
+      q: req.query.q ? String(req.query.q) : undefined,
+      assess: req.query.assess ? String(req.query.assess) : undefined,
+      owner: req.query.owner ? String(req.query.owner) : undefined,
+      caseType: req.query.caseType ? String(req.query.caseType) : undefined,
+      page: req.query.page ? Number(req.query.page) : 1,
+    }));
+  });
 
   app.post("/case/:id/outcome", requireLogin, requirePermission("record_outcome"), csrfCheck, (req, res) => {
     const id = Number(req.params.id);
