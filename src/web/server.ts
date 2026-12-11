@@ -2576,6 +2576,11 @@ export function createApp(deps: WebDeps): Express {
       repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
       return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
     }
+    if (transaction.organizationId !== orgId) {
+      // A connect started in one institution can never land in another.
+      repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
+      return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
+    }
     if (req.query.error) {
       const err = String(req.query.error);
       const desc = req.query.error_description ? ` — ${String(req.query.error_description)}` : "";

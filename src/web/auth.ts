@@ -67,7 +67,8 @@ export function clearSessionCookie(secure = false, partitioned = false): string 
 export function authMiddleware(repo: Repo) {
   return (req: Request, _res: Response, next: NextFunction) => {
     const cookies = parseCookies(req.headers.cookie);
-    req.theme = cookies["theme"] === "light" ? "light" : "dark";
+    // Light is the current visual default; a saved dark preference is explicit.
+    req.theme = cookies["theme"] === "dark" ? "dark" : "light";
     const sid = cookies["sid"];
     if (sid) {
       const session = repo.getSession(sid);

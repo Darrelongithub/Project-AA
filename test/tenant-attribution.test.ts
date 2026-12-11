@@ -228,6 +228,23 @@ describe("ingestion files mail under the tenant whose CONNECTOR fetched it", () 
     expect(result.skipReason).toBe("organization_suspended");
   });
 
+  it("the pipeline refuses an unattributable message instead of defaulting to organization 1", async () => {
+    secondTenant("freight@hillcrest.example");
+    const result = await processEmail(message({ id: "att-6", to: "nobody@example.org" }), ctx);
+    expect(result.skipped).toBe(true);
+    if (!result.skipped) throw new Error("expected a skip");
+    expect(result.skipReason).toBe("organization_unattributed");
+    expect(result.applicantId).toBeNull();
+  });
+
+  it("the pipeline refuses a suspended tenant", async () => {
+    repo.setOrganizationSuspended(1, "test suspension");
+    const result = await processEmail(message({ id: "att-7", to: "intake@example.org", organizationId: 1 }), ctx);
+    expect(result.skipped).toBe(true);
+    if (!result.skipped) throw new Error("expected a skip");
+    expect(result.skipReason).toBe("organization_suspended");
+  });
+
   it("a connector that declares the tenant still wins over the address", async () => {
     secondTenant("freight@hillcrest.example");
     const result = await processEmail(message({ id: "att-5", to: "freight@hillcrest.example", organizationId: 1, subject: "Service request", body: "Please advise on our service request.", caseTypeCode: "SERVICE_REQUEST" }), ctx);

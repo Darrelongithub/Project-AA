@@ -93,4 +93,46 @@ describe("today's enquiry set", () => {
     expect(scoped.size).toBe(0);
     expect(repo.enquiryApplicantIdsToday(startOfToday.toISOString(), null).size).toBe(ENQUIRY.length);
   });
+
+  it("keeps enquiry counts inside the selected demo or live realm", () => {
+    const isolated = new Repo(openDb(":memory:"));
+    configureTestOrganization(isolated);
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+
+    const addEnquiry = (demo: number, suffix: string) => {
+      const applicant = isolated.createCase({
+        emailAddress: `${suffix}@example.test`,
+        threadId: `t-${suffix}`,
+        organizationId: 1,
+        caseTypeCode: "SERVICE_REQUEST",
+      });
+      isolated.db.prepare("UPDATE applicants SET demo = ? WHERE id = ?").run(demo, applicant.id);
+      isolated.insertEmail({
+        applicant_id: applicant.id,
+        message_id: `m-${suffix}`,
+        thread_id: `t-${suffix}`,
+        direction: "in",
+        from_addr: `${suffix}@example.test`,
+        to_addr: "intake@example.test",
+        subject: "A question",
+        body: "Please advise.",
+        category: "general_enquiry",
+        auto: 0,
+        at: new Date().toISOString(),
+      });
+      return applicant.id;
+    };
+
+    const liveId = addEnquiry(0, "live");
+    const demoId = addEnquiry(1, "demo");
+    expect(isolated.enquiryApplicantIdsToday(start.toISOString(), null, 0)).toEqual(new Set([liveId]));
+    expect(isolated.enquiryApplicantIdsToday(start.toISOString(), null, 1)).toEqual(new Set([demoId]));
+    expect(isolated.stageCounts(0, null).enquiries).toBe(1);
+    expect(isolated.stageCounts(1, null).enquiries).toBe(1);
+    expect(isolated.unansweredCases(null, 0).map((row) => row.applicant.id)).toEqual([liveId]);
+    expect(isolated.unansweredCases(null, 1).map((row) => row.applicant.id)).toEqual([demoId]);
+    expect(isolated.categoryCounts(null, 0)).toEqual([{ category: "general_enquiry", n: 1 }]);
+    expect(isolated.categoryCounts(null, 1)).toEqual([{ category: "general_enquiry", n: 1 }]);
+  });
 });

@@ -3315,15 +3315,17 @@ export class Repo {
    * so the Awaiting-review tile ignored nearly every enquiry it was built to
    * catch.
    */
-  enquiryApplicantIdsToday(startISO: string, caseTypes?: string[] | null): Set<number> {
+  enquiryApplicantIdsToday(startISO: string, caseTypes?: string[] | null, demo?: number): Set<number> {
     const scope = this.scopePred("a", caseTypes);
+    const realm = demo === undefined ? "" : " AND a.demo = ?";
+    const params = demo === undefined ? scope.params : [demo, ...scope.params];
     const rows = this.db
       .prepare(
         `SELECT DISTINCT e.applicant_id AS id FROM emails e JOIN applicants a ON a.id = e.applicant_id
          WHERE e.direction = 'in' AND e.at >= ?
-           AND e.category IN ('general_enquiry','fee_enquiry','follow_up','complaint','other')${scope.sql}`
+           AND e.category IN ('general_enquiry','fee_enquiry','follow_up','complaint','other')${realm}${scope.sql}`
       )
-      .all(startISO, ...scope.params) as Array<{ id: number }>;
+      .all(startISO, ...params) as Array<{ id: number }>;
     return new Set(rows.map((r) => r.id));
   }
 
@@ -3360,7 +3362,7 @@ export class Repo {
     const total = rows.reduce((n, r) => n + r.n, 0);
     const start = new Date();
     start.setHours(0, 0, 0, 0);
-    const enquiries = this.enquiryApplicantIdsToday(start.toISOString(), caseTypes).size;
+    const enquiries = this.enquiryApplicantIdsToday(start.toISOString(), caseTypes, demo).size;
     return {
       finished: g("completed"),
       unfinished: g("application_received") + g("documents_received") + g("documents_checked"),
@@ -3875,19 +3877,22 @@ export class Repo {
 
   // ── Unanswered email detection (feature 1) ───────────────────────────────
 
-  unansweredCases(caseTypes?: string[] | null): Array<{ applicant: ApplicantRow; lastInAt: string; hours: number }> {
+  unansweredCases(caseTypes?: string[] | null, demo?: number): Array<{ applicant: ApplicantRow; lastInAt: string; hours: number }> {
     // Any outgoing email (automated or human) counts as "answered" — that is
     // the specified behavior (a factual auto-reply IS a reply). Batched into
     // one query; previously this ran one query per applicant (N+1).
+    const scope = this.scopePred("a", caseTypes);
+    const realm = demo === undefined ? "" : " AND a.demo = ?";
+    const params = demo === undefined ? scope.params : [demo, ...scope.params];
     const rows = this.db
       .prepare(
         `SELECT a.id AS aid, MAX(e.at) AS last_in
          FROM applicants a
          JOIN emails e ON e.applicant_id = a.id AND e.direction = 'in'
-         WHERE a.lifecycle NOT IN ('completed')${this.scopePred("a", caseTypes).sql}
+         WHERE a.lifecycle NOT IN ('completed')${realm}${scope.sql}
          GROUP BY a.id`
       )
-      .all(...this.scopePred("a", caseTypes).params) as Array<{ aid: number; last_in: string }>;
+      .all(...params) as Array<{ aid: number; last_in: string }>;
     if (rows.length === 0) return [];
     const replies = this.db
       .prepare(
@@ -3912,15 +3917,17 @@ export class Repo {
 
   // ── Analytics (features 28–31) ───────────────────────────────────────────
 
-  categoryCounts(caseTypes?: string[] | null): Array<{ category: string; n: number }> {
+  categoryCounts(caseTypes?: string[] | null, demo?: number): Array<{ category: string; n: number }> {
     const scope = this.scopePred("a", caseTypes);
+    const realm = demo === undefined ? "" : " AND a.demo = ?";
+    const params = demo === undefined ? scope.params : [demo, ...scope.params];
     return this.db
       .prepare(
         `SELECT coalesce(e.category,'other') AS category, COUNT(*) AS n
          FROM emails e JOIN applicants a ON a.id = e.applicant_id
-         WHERE e.direction = 'in'${scope.sql} GROUP BY e.category ORDER BY n DESC`
+         WHERE e.direction = 'in'${realm}${scope.sql} GROUP BY e.category ORDER BY n DESC`
       )
-      .all(...scope.params) as never[];
+      .all(...params) as never[];
   }
 
   /** Round 10: the three current markings per case (applicants.triage),
