@@ -20,9 +20,14 @@ export async function ingestNewEmails(
   gmail: GmailClient,
   ctx: PipelineContext,
   lookbackDays: number,
-  opts?: PipelineOptions
+  opts?: PipelineOptions,
+  connector?: { organizationId?: number }
 ): Promise<ProcessResult[]> {
   const { repo } = ctx;
+  // The authenticated connector determines organization ownership BEFORE
+  // pipeline entry: mail from this mailbox belongs to this organization,
+  // and aliases select a case type within that owner only.
+  const connectorOrgId = connector?.organizationId;
   let ids: string[];
   try {
     ids = await gmail.listRecentMessageIds(lookbackDays);
@@ -31,6 +36,7 @@ export async function ingestNewEmails(
     // and try again on the next poll.
     const msg = (e as Error).message || String(e);
     log(`ingestion: mailbox listing failed — ${logField(msg)}`, "error");
+    if (connectorOrgId !== undefined) throw e;
     repo.notify(
       "review_needed",
       `Gmail sync failed (${gmail.watchTarget()}): ${msg.slice(0, 200)} — check the Gmail connection settings`,
@@ -42,8 +48,11 @@ export async function ingestNewEmails(
   const results: ProcessResult[] = [];
 
   for (const id of ids) {
-    if (repo.isProcessed(id)) continue;
-    if (repo.isDeadLetter(id)) continue; // parked → a human owns it now
+    // Mailbox-scoped deduplication: the same provider id in two mailboxes
+    // is two messages; within one mailbox it is processed once.
+    if (connectorOrgId !== undefined ? repo.isProcessedForOrg(connectorOrgId, id) : repo.isProcessed(id)) continue;
+    const deadLetterId = connectorOrgId === undefined ? id : `${connectorOrgId}:${id}`;
+    if (repo.isDeadLetter(deadLetterId)) continue; // parked → a human owns it now
 
     let email;
     try {
@@ -51,12 +60,12 @@ export async function ingestNewEmails(
     } catch (e) {
       const msg = (e as Error).message || String(e);
       if (e instanceof EmailTooLargeError) {
-        repo.parkDeadLetter({ message_id: id, subject: "", from_addr: "", error: msg });
+        repo.parkDeadLetter({ message_id: deadLetterId, subject: "", from_addr: "", error: msg });
         repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null);
         log(`ingestion: ${id} parked — ${logField(msg)}`, "error");
         continue;
       }
-      const dl = repo.recordDeadLetter({ message_id: id, subject: "", from_addr: "", error: msg });
+      const dl = repo.recordDeadLetter({ message_id: deadLetterId, subject: "", from_addr: "", error: msg });
       if (dl.dead) {
         repo.notify("review_needed", `Message ${id} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`, null);
         log(`ingestion: ${id} dead-lettered after ${dl.attempts} attempts — ${logField(msg)}`, "error");
@@ -66,6 +75,11 @@ export async function ingestNewEmails(
       continue;
     }
 
+    // Connector-owned mail already knows its organization (set below);
+    // legacy shared-mailbox mail is attributed by delivered-to address.
+    if (connectorOrgId !== undefined) {
+      email.organizationId = connectorOrgId;
+    }
     // WHICH tenant owns this message? One mailbox may serve several
     // organizations, so attribution comes from the address it was delivered
     // to. Unmatched mail falls back (the only tenant, else the head office)
@@ -87,13 +101,13 @@ export async function ingestNewEmails(
     try {
       results.push(await processEmail(email, ctx, opts));
       // Successful processing clears any earlier failure record.
-      repo.clearDeadLetterByMessage(email.id);
+      repo.clearDeadLetterByMessage(deadLetterId);
     } catch (e) {
       // One poison email (constraint race, pathological PDF, DB hiccup) must
       // not kill the rest of the batch — and it must not vanish either.
       const msg = (e as Error).message || String(e);
       const dl = repo.recordDeadLetter({
-        message_id: email.id,
+        message_id: deadLetterId,
         subject: email.subject,
         from_addr: email.from,
         error: msg,

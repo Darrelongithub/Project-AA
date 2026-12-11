@@ -52,9 +52,11 @@ import { emailBanner, organizationName, organizationSender, organizationTheme, o
 import type { PackFile } from "../pack";
 
 class MailDeliveryUnavailableError extends Error {
-  constructor() {
-    super("Mail is not connected.");
+  heldReason?: string;
+  constructor(message = "Mail is not connected.", heldReason?: string) {
+    super(message);
     this.name = "MailDeliveryUnavailableError";
+    this.heldReason = heldReason;
   }
 }
 
@@ -70,6 +72,15 @@ export interface WebDeps {
   gmailAddress?: string;
   /** Test the active Gmail client, including env-only deployments. */
   gmailTest?: () => Promise<Error | null>;
+  /** Per-organization sender resolution (production: connection registry).
+   *  Absent in tests: ctx.adapters.sender serves every organization. */
+  senderForOrg?: (organizationId: number) => import("../pipeline/adapters").EmailSender | null;
+  /** Sync one organization's connection (production: durable sync jobs). */
+  syncForOrg?: (organizationId: number, days?: number) => Promise<Error | null>;
+  /** Test one organization's connection (profile + scopes). */
+  testForOrg?: (organizationId: number) => Promise<Error | null>;
+  /** Invalidate cached per-org clients after connect/disconnect. */
+  invalidateConnection?: (organizationId: number) => void;
 }
 
 export function createApp(deps: WebDeps): Express {
@@ -81,13 +92,15 @@ export function createApp(deps: WebDeps): Express {
   const instName = (req?: Request): string => organizationName(repo, organizationId(req));
   // PPR P1-5: every outgoing send carries the organization's sender identity
   // (From display name / Reply-To) — one wrapper so no send path can forget it.
-  const sendOrgMail = (
-    a: { email_address: string; thread_id: string; organization_id?: number | null },
+  // Manual approvals use the SAME shared delivery dispatcher as automatic
+  // replies: persisted intent, atomic claim, gates rechecked, per-org sender.
+  const sendOrgMail = async (
+    a: { email_address: string; thread_id: string; organization_id?: number | null; id?: number },
     subject: string,
     body: string,
-    extras: { banner?: { mime: string; base64: string } | null; attachments?: Array<{ filename: string; mimeType: string; content: Buffer }> }
+    extras: { banner?: { mime: string; base64: string } | null; attachments?: Array<{ filename: string; mimeType: string; content: Buffer }> },
+    decisionKey?: string,
   ): Promise<void> => {
-    if (ctx.adapters.sender.delivers !== true) throw new MailDeliveryUnavailableError();
     const orgId = a.organization_id ?? 1;
     const sig = organizationSignature(repo, orgId);
     const inst = organizationName(repo, orgId);
@@ -101,12 +114,31 @@ export function createApp(deps: WebDeps): Express {
     // only in HTML (signatureHtml) and keep plain body clean for the text part via extras.
     const useHtmlBanner = extras.banner != null && extras.banner !== undefined;
     const bodyWithSig = signatureText && !alreadySigned && !useHtmlBanner ? body + signatureText : body;
-    return ctx.adapters.sender.send(a.email_address, subject, bodyWithSig, a.thread_id, {
-      ...organizationSender(repo, orgId),
-      ...extras,
-      ...(signatureHtml && !alreadySigned ? { signatureHtml } : {}),
-      ...(signatureText && !alreadySigned ? { signatureText } : {}),
+    const { deliverEmail } = await import("../delivery/dispatcher");
+    const senderForOrg = deps.senderForOrg ?? (() => ctx.adapters.sender);
+    const delivery = await deliverEmail({
+      repo,
+      senderForOrg,
+      organizationId: orgId,
+      applicantId: a.id ?? null,
+      to: a.email_address,
+      subject,
+      body: bodyWithSig,
+      threadId: a.thread_id,
+      extras: {
+        ...organizationSender(repo, orgId),
+        ...extras,
+        ...(signatureHtml && !alreadySigned ? { signatureHtml } : {}),
+        ...(signatureText && !alreadySigned ? { signatureText } : {}),
+      },
+      decisionKey: decisionKey ?? `manual:${crypto.randomBytes(32).toString("hex")}`,
+      origin: "manual",
     });
+    if (delivery.status === "accepted") return;
+    if (delivery.status === "held") {
+      throw new MailDeliveryUnavailableError(delivery.error ?? "Mail is not connected.", delivery.heldReason ?? undefined);
+    }
+    throw new Error(delivery.error ?? `Send ${delivery.status}.`);
   };
   const authName = (): string => repo.getOrganization(1)?.name?.trim() || organizationName(repo, 1);
 
@@ -149,18 +181,22 @@ export function createApp(deps: WebDeps): Express {
       logo: repo.getOrganization(organizationId(req))!.logo,
       tagline: organizationId(req) === 1 ? repo.getSetting("splash_tagline", "") : "",
     } : undefined,
-    // Reflect the same settings-backed connection that the sync loop uses.
-    // Previously this only exposed env credentials, so a Gmail account saved
-    // in Settings appeared disconnected everywhere in the console.
-    gmailConfigured: repo.getSetting("gmail_disabled", "") !== "1" && (
-      Boolean(gmailConfigured) ||
-      Boolean(repo.getSetting("gmail_address", "").trim() && repo.getSetting("gmail_client_id", "").trim() && repo.hasSecret("gmail_client_secret") && repo.hasSecret("gmail_refresh_token"))
-    ),
-    gmailAddress: repo.getSetting("gmail_address", "").trim() || deps.gmailAddress,
-    // Honesty about delivery: MockSender records, GmailSender sends. Anything
-    // that cannot state it delivers raises the banner, exactly like the send
-    // paths that refuse to record a delivery.
-    mailDelivers: ctx.adapters?.sender?.delivers === true,
+    // Reflect the ACTING organization's connection: its own
+    // organization-owned connection first, then the legacy global one.
+    gmailConfigured: (() => {
+      const orgId = organizationId(req);
+      const connection = repo.getConnection(orgId);
+      if (connection && (connection.status === "connected" || connection.status === "syncing")) return true;
+      return repo.getSetting("legacy_gmail_migration_v1", "") === `owner:${orgId}` && repo.getSetting("gmail_disabled", "") !== "1" && (
+        Boolean(gmailConfigured) ||
+        Boolean(repo.getSetting("gmail_address", "").trim() && repo.getSetting("gmail_client_id", "").trim() && repo.hasSecret("gmail_client_secret") && repo.hasSecret("gmail_refresh_token"))
+      );
+    })(),
+    gmailAddress: repo.getConnection(organizationId(req))?.mailbox_address ||
+      (repo.getSetting("legacy_gmail_migration_v1", "") === `owner:${organizationId(req)}` ? repo.getSetting("gmail_address", "").trim() || deps.gmailAddress : undefined),
+    // The warning follows the acting organization's sender, never another
+    // organization's or the installation-global sender.
+    mailDelivers: (deps.senderForOrg ?? ctx.senderForOrg)?.(organizationId(req))?.delivers === true,
     // Is a stored Gemini credential reachable for this installation?
     geminiAvailable: geminiCredentials() !== null,
     googleEmail: repo.getGoogleEmailForStaff(req.staff!.id),
@@ -312,7 +348,10 @@ export function createApp(deps: WebDeps): Express {
   };
 
   app.use((req, res, next) => {
-    if (repo.staffCount() === 0 && req.path !== "/setup" && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
+    // Customer signup is also reachable on a fresh install (it creates the
+    // same org + admin transactionally); first-run /setup remains available.
+    const signupPaths = ["/signup", "/auth/google/signup", "/auth/google/callback", "/auth/google"];
+    if (repo.staffCount() === 0 && req.path !== "/setup" && !signupPaths.includes(req.path) && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
       res.redirect("/setup");
       return;
     }
@@ -414,7 +453,7 @@ export function createApp(deps: WebDeps): Express {
   const startGoogleIdentityFlow = (
     req: Request,
     res: Response,
-    purpose: "google_login" | "google_link",
+    purpose: "google_login" | "google_link" | "google_signup",
   ): void => {
     if (!googleConfigured()) {
       res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
@@ -517,6 +556,12 @@ export function createApp(deps: WebDeps): Express {
 
   // Google identity login is deliberately separate from Gmail authorization.
   // Sign-in requests only OpenID profile scopes and never touches Gmail secrets.
+  app.get("/signup", (_req, res) => {
+    setNoStore(res);
+    if (!googleConfigured()) return res.status(503).send("Customer signup is unavailable until the platform operator configures Google sign-in.");
+    return res.redirect("/auth/google/signup");
+  });
+  app.get("/auth/google/signup", (req, res) => startGoogleIdentityFlow(req, res, "google_signup"));
   app.get("/auth/google", (req, res) => startGoogleIdentityFlow(req, res, "google_login"));
 
   app.get("/auth/google/callback", async (req, res) => {
@@ -527,7 +572,7 @@ export function createApp(deps: WebDeps): Express {
       browserToken,
       staffId: req.staff?.id ?? null,
     });
-    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link")) {
+    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link" && transaction.purpose !== "google_signup")) {
       return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be verified. Please start again."));
     }
     if (transaction.purpose === "google_link" && (!req.staff || transaction.staffId !== req.staff.id)) {
@@ -585,6 +630,24 @@ export function createApp(deps: WebDeps): Express {
         return res.redirect("/account?msg=" + encodeURIComponent("Google account linked successfully."));
       }
 
+      if (transaction.purpose === "google_signup") {
+        // Google subjects are stable within Google's issuer; email is only
+        // display data and is never used to join or link an existing tenant.
+        const displayName = (identity.name?.trim() || email.split("@")[0] || "Customer").slice(0, 100);
+        const workspaceName = `${displayName}'s workspace`.slice(0, 120);
+        const result = repo.createSignupWorkspace({
+          organizationName: workspaceName,
+          username: repo.uniqueUsernameFromEmail(email),
+          displayName,
+          // Random, unknown password keeps the legacy scrypt system intact;
+          // a Google signup never introduces a known fallback password.
+          passwordHash: hashPassword(crypto.randomBytes(32).toString("hex")),
+          googleSub: sub,
+          googleEmail: email,
+        });
+        res.setHeader("Set-Cookie", sessionCookie(result.session.token, 8 * 3600, secureCookies, partitionedCookies));
+        return res.redirect("/");
+      }
       const staff = repo.getStaffByGoogleSub(sub);
       if (!staff) return res.redirect("/login?msg=" + encodeURIComponent("No staff account is linked to this Google identity. Ask your administrator to link it."));
       if (staff.google_email?.toLowerCase() !== email) {
@@ -879,7 +942,7 @@ export function createApp(deps: WebDeps): Express {
       await sendOrgMail(a, subject, body, {
         banner: draftTpl && draftTpl.include_banner === 0 ? null : emailBanner(repo, organizationId(req)),
         attachments: pack ? pack.files : [],
-      });
+      }, `manual-draft:${a.organization_id}:${draft.id}`);
       repo.insertEmail({
         applicant_id: id, message_id: `handoff-${draft.id}-${Date.now()}`, thread_id: a.thread_id,
         direction: "out", from_addr: "", to_addr: a.email_address, subject, body,
@@ -2181,6 +2244,14 @@ export function createApp(deps: WebDeps): Express {
     res.setHeader("Content-Type", slot.mime ?? "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename="${slot.filename.replace(/[\r\n"\\]/g, "_")}"`);
     res.send(slot.content);
+  });
+
+  // The legacy Gmail endpoints mutate installation-wide credentials. A
+  // customer administrator must not be able to change another tenant's
+  // mailbox while the organization-owned connector is being completed.
+  app.use("/settings/gmail", requireLogin, (req, res, next) => {
+    if (!repo.isPlatformOperator(req.staff!.id)) return res.status(403).send("Only a platform operator can change the legacy shared Gmail connection.");
+    next();
   });
 
   app.post("/settings/gmail/credentials", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {

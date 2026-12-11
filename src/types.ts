@@ -142,6 +142,9 @@ export interface StaffUser {
   /** DEMO: installation-owner admins (home = Organization #1) may switch the
    *  active organization from the sidebar; tenant admins never see it. */
   can_switch_org?: boolean;
+  /** Explicit platform-operator flag. The ONLY source of installation
+   *  privileges — never derived from organization id. New signups: 0. */
+  platform_operator?: number;
 }
 
 export interface RequirementSetEntry {
@@ -380,6 +383,71 @@ export interface IncomingEmail {
   /** Tenant and configured CaseType selected by the mailbox connector/portal. */
   organizationId?: number;
   caseTypeCode?: string;
+  /** Lower-cased provider headers (auto-submitted, list-unsubscribe, …).
+   *  Used for bounce/list loop protection; never for routing decisions. */
+  headers?: Record<string, string>;
+}
+
+// ── Organization-owned Gmail connections + delivery ledger ────────────────
+
+export type ConnectionStatus =
+  | "not_connected" | "connecting" | "connected" | "syncing"
+  | "needs_reconnect" | "missing_permissions" | "error";
+
+export type DeliveryStatus =
+  | "held" | "queued" | "sending" | "accepted" | "failed" | "uncertain" | "canceled";
+
+export type HeldReason =
+  | "draft_mode" | "category_not_allowed" | "evidence_review"
+  | "permission_required" | "billing_restricted" | "organization_suspended"
+  | "mailbox_disconnected" | "automation_paused" | "send_budget_exceeded"
+  | "loop_protection" | "uncertain_review" | "simulated";
+
+export type AttemptOutcome =
+  | "accepted" | "accepted_simulated" | "quota" | "insufficient_scope"
+  | "revoked_token" | "transient" | "ambiguous" | "rejected" | "held";
+
+export interface GmailConnection {
+  id: number;
+  organization_id: number;
+  provider: string;
+  provider_subject: string | null;
+  mailbox_address: string;
+  scopes: string[];
+  status: ConnectionStatus;
+  refresh_token_ciphertext: string | null;
+  key_id: string | null;
+  access_token_expires_at: string | null;
+  last_successful_sync_at: string | null;
+  last_sync_checkpoint: string | null;
+  last_error: string;
+  error_code: string;
+  connected_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeliveryIntent {
+  id: number;
+  organization_id: number;
+  applicant_id: number | null;
+  decision_key: string;
+  origin: "auto" | "manual";
+  to_address: string;
+  subject: string;
+  body: string;
+  thread_id: string;
+  message_id_header: string;
+  status: DeliveryStatus;
+  held_reason: HeldReason | null;
+  provider_message_id: string | null;
+  provider_thread_id: string | null;
+  simulated: number;
+  attempts: number;
+  lease_expires_at: string | null;
+  claimed_by: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface EmailRecord {

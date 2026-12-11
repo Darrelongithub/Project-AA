@@ -54,6 +54,8 @@ import { intakeHotwordsFor } from "../config";
 import type { PipelineContext } from "./adapters";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
+import { deliverEmail, autoDecisionKey, isLoopProtectedMail } from "../delivery/dispatcher";
+import type { HeldReason } from "../types";
 
 export interface PipelineOptions {
   autoMissingDocsEmails: boolean;
@@ -71,7 +73,11 @@ export async function processEmail(
 
   // Atomic claim FIRST: a concurrent run of the same email loses here and
   // skips, so one message can never be processed (and replied to) twice.
-  if (!repo.claimProcessed(email.id, email.threadId)) {
+  // Connector-owned mail claims mailbox-scoped (org + provider id).
+  const claimed = email.organizationId !== undefined
+    ? repo.claimProcessedForOrg(email.organizationId, email.id, email.threadId)
+    : repo.claimProcessed(email.id, email.threadId);
+  if (!claimed) {
     log(`pipeline: skipping ${email.id} (already processed or claimed)`);
     return {
       skipped: true,
@@ -89,8 +95,9 @@ export async function processEmail(
   try {
     return await processEmailInner(email, ctx, opts);
   } catch (e) {
-    // Release the claim: the ingest dead-letter machinery owns retries.
-    repo.unmarkProcessed(email.id);
+    // Release only this mailbox's claim; another tenant may have the same id.
+    if (email.organizationId !== undefined) repo.unmarkProcessedForOrg(email.organizationId, email.id);
+    else repo.unmarkProcessed(email.id);
     throw e;
   }
 }
@@ -1050,27 +1057,24 @@ async function processEmailInner(
         repo.audit(applicant.id, "system", "pack_incomplete", pack.issues.join("; "));
         repo.notify("review_needed", `${applicantNow.ref_number}: outgoing pack is incomplete — ${pack.issues[0]}`, applicant.id);
       }
-      if (adapters.sender.delivers !== true) {
-        // An offline/mock sender is not a successful send. Keep the prepared
-        // reply in the human queue, and do not write an outbound email, an
-        // automatic-send outbox row, or an auto_sent decision record.
-        repo.addOutbox({
-          applicant_id: applicant.id,
-          to_address: applicantNow.email_address,
-          subject: draft.subject,
-          body: draft.body,
-          mode: "queued",
-          template_key: draft.templateKey ?? "",
-          needs_approval: draftNeedsApproval ? 1 : 0,
-        });
-        repo.audit(applicant.id, "system", "email_not_delivered",
-          `no mail connection is configured, so "${draft.subject}" was NOT delivered to ${applicantNow.email_address}; reply kept as a draft`);
-        autoSendUnavailable = true;
-        queueForHuman = true;
-        lifecycleAfter = "awaiting_review";
-        log(`pipeline: reply held as a draft; mail is NOT connected for ${applicantNow.ref_number}`, "warn");
-      } else {
-        await adapters.sender.send(applicantNow.email_address, draft.subject, draft.body, email.threadId, extras);
+      // Shared delivery dispatcher: persisted intent, atomic claim,
+      // pre-dispatch gates, per-organization sender, classified outcomes.
+      const senderForOrg = ctx.senderForOrg ?? (() => adapters.sender);
+      const delivery = await deliverEmail({
+        repo,
+        senderForOrg,
+        organizationId,
+        applicantId: applicant.id,
+        to: applicantNow.email_address,
+        subject: draft.subject,
+        body: draft.body,
+        threadId: email.threadId,
+        extras,
+        decisionKey: autoDecisionKey(applicant.id, email.id, templateKey ?? autoKind ?? "auto"),
+        origin: "auto",
+        loopProtected: isLoopProtectedMail(email),
+      });
+      if (delivery.status === "accepted") {
         repo.insertEmail({
           applicant_id: applicant.id,
           message_id: `${email.id}:auto-reply`,
@@ -1093,9 +1097,34 @@ async function processEmailInner(
           mode: "auto",
           template_key: draft.templateKey ?? "",
         });
-        repo.audit(applicant.id, "system", "email_sent_auto", `${autoKind ?? templateKey}: "${draft.subject}"`);
+        repo.audit(applicant.id, "system", "email_sent_auto", `${autoKind ?? templateKey}: "${draft.subject}"${delivery.simulated ? " (simulated by test double)" : delivery.providerMessageId ? ` (provider ${delivery.providerMessageId})` : ""}`);
         log(`pipeline: auto-sent [${autoKind ?? templateKey}] to ${logField(applicantNow.email_address, 254)}`);
         autoSent = true;
+      } else {
+        // Held / failed / uncertain: the reply becomes a queued draft and
+        // a human handles it. The held reason is explicit (never a guess).
+        repo.addOutbox({
+          applicant_id: applicant.id,
+          to_address: applicantNow.email_address,
+          subject: draft.subject,
+          body: draft.body,
+          mode: "queued",
+          template_key: draft.templateKey ?? "",
+          needs_approval: draftNeedsApproval ? 1 : 0,
+        });
+        if (delivery.status === "held" && delivery.heldReason === "mailbox_disconnected") {
+          repo.audit(applicant.id, "system", "email_not_delivered",
+            `no mail connection is configured, so "${draft.subject}" was NOT delivered to ${applicantNow.email_address}; reply kept as a draft`);
+          autoSendUnavailable = true;
+          lifecycleAfter = "awaiting_review";
+          log(`pipeline: reply held as a draft; mail is NOT connected for ${applicantNow.ref_number}`, "warn");
+        } else {
+          repo.audit(applicant.id, "system", "send_failed", `auto-send [${autoKind ?? templateKey}] ${delivery.status}${delivery.heldReason ? ` (${delivery.heldReason})` : ""}: ${(delivery.error ?? "").slice(0, 200)}`);
+          repo.notify("review_needed", `${applicantNow.ref_number}: automated send ${delivery.status === "uncertain" ? "outcome uncertain — review required" : "failed"} — reply needs manual attention`, applicant.id);
+          log(`pipeline: auto-send ${delivery.status} for ${applicantNow.ref_number} → queued for human`, "warn");
+        }
+        queueForHuman = true;
+        if (delivery.status !== "held") autoKind = null;
       }
     } catch (e) {
       repo.audit(applicant.id, "system", "send_failed", `auto-send [${autoKind ?? templateKey}] failed: ${(e as Error).message}`);
@@ -1122,6 +1151,17 @@ async function processEmailInner(
       mode: "queued",
       template_key: draft.templateKey ?? "",
       needs_approval: draftNeedsApproval ? 1 : 0,
+    });
+    // Persist the explicit held reason so staff never have to guess which
+    // switch blocked sending.
+    const heldReason: HeldReason = heldForApproval
+      ? (repo.globalAutomationMode() === "draft" ? "draft_mode" : "category_not_allowed")
+      : "evidence_review";
+    repo.createDeliveryIntent({
+      organizationId, applicantId: applicant.id,
+      decisionKey: autoDecisionKey(applicant.id, email.id, templateKey ?? autoKind ?? "queued"),
+      origin: "auto", toAddress: applicantNow.email_address, subject: draft.subject, body: draft.body,
+      threadId: email.threadId, status: "held", heldReason,
     });
   }
 

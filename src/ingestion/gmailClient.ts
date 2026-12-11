@@ -22,6 +22,52 @@ import { bodyAlreadySigned } from "../branding";
 /** Whole-message cap; above this the mail is parked, never downloaded. */
 export const MAX_EMAIL_BYTES = envInt(process.env.GMAIL_MAX_EMAIL_BYTES, 40 * 1024 * 1024);
 
+/** Result of a provider-accepted send. Accepted/submitted — never a claim
+ *  that the recipient's mailbox has the message. */
+export interface SendResult {
+  providerMessageId: string | null;
+  providerThreadId: string | null;
+}
+
+/** Classified Gmail API failure. `ambiguous` means the request may have
+ *  reached the provider (timeout / no response): the outcome is uncertain
+ *  and must never be blindly resent. `retryable` means the provider
+ *  definitely rejected the request before acceptance. */
+export interface GmailErrorClassification {
+  outcome: "quota" | "insufficient_scope" | "revoked_token" | "transient" | "ambiguous" | "rejected";
+  code: string;
+  retryable: boolean;
+  ambiguous: boolean;
+  message: string;
+}
+
+export function classifyGmailError(e: unknown): GmailErrorClassification {
+  const err = e as { code?: number | string; status?: number; errors?: Array<{ reason?: string; message?: string; domain?: string }>; message?: string; name?: string };
+  const status = Number(err?.code ?? err?.status ?? 0) || 0;
+  const reason = String(err?.errors?.[0]?.reason ?? "").toLowerCase();
+  const message = String(err?.message ?? e ?? "unknown error");
+  const lower = message.toLowerCase();
+  const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError" || /timeout|timed out|socket hang up|econnreset|network|fetch failed/i.test(lower) || status === 0;
+  if (/invalid_grant|invalid_client|unauthorized_client/.test(lower) || status === 401) {
+    return { outcome: "revoked_token", code: "revoked_token", retryable: false, ambiguous: false, message };
+  }
+  if (/insufficientpermissions|insufficient permissions|insufficient_scopes|forbidden/.test(reason) || (/forbidden|insufficient/i.test(lower) && status === 403)) {
+    return { outcome: "insufficient_scope", code: "insufficient_scope", retryable: false, ambiguous: false, message };
+  }
+  if (status === 429 || /ratelimitexceeded|userratelimitexceeded|quota|rate limit/i.test(reason + " " + lower)) {
+    return { outcome: "quota", code: "quota", retryable: true, ambiguous: false, message };
+  }
+  if (status >= 500 && status < 600) {
+    // A server error after submission is not proof that Gmail did not accept
+    // the message. Prefer review to sending a duplicate.
+    return { outcome: "ambiguous", code: "provider_server_error", retryable: false, ambiguous: true, message };
+  }
+  if (isTimeout) {
+    return { outcome: "ambiguous", code: "ambiguous_outcome", retryable: false, ambiguous: true, message };
+  }
+  return { outcome: "rejected", code: "rejected", retryable: false, ambiguous: false, message };
+}
+
 /** A message too big to process — park it permanently, tell a human. */
 export class EmailTooLargeError extends Error {
   sizeEstimate: number;
@@ -126,6 +172,16 @@ export class GmailClient {
   /** Which mailbox region we read from — shown on the Configuration page. */
   watchTarget(): string {
     return this.label ? `label:${this.label}` : "all mail (excluding sent, spam and trash)";
+  }
+
+  /** Verified mailbox profile: the address the provider actually granted
+   *  access to (may differ from the login email) plus total message count. */
+  async getProfile(): Promise<{ emailAddress: string; messagesTotal: number }> {
+    const res = await this.gmail.users.getProfile({ userId: "me" });
+    return {
+      emailAddress: String(res.data.emailAddress ?? "").trim().toLowerCase(),
+      messagesTotal: Number(res.data.messagesTotal ?? 0),
+    };
   }
 
   async listRecentMessageIds(
@@ -282,6 +338,8 @@ export class GmailClient {
       to: [headers["delivered-to"], headers["to"], headers["cc"]].filter(Boolean).join(", "),
       subject: headers["subject"] || "(no subject)",
       body,
+      // Lower-cased headers for bounce/list loop protection.
+      headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v])),
       // Some messages (drafts, imported mail) carry no internalDate — a NaN
       // date used to throw toISOString() and silently drop the message.
       receivedAt: msg.internalDate
@@ -296,10 +354,14 @@ export class GmailClient {
     subject: string,
     body: string,
     threadId: string,
-    extras?: { attachments?: Array<{ filename: string; mimeType: string; content: Buffer }>; banner?: { mime: string; base64: string } | null; fromName?: string | null; fromAddress?: string | null; replyTo?: string | null; signatureHtml?: string; signatureText?: string }
-  ): Promise<void> {
+    extras?: { attachments?: Array<{ filename: string; mimeType: string; content: Buffer }>; banner?: { mime: string; base64: string } | null; fromName?: string | null; fromAddress?: string | null; replyTo?: string | null; signatureHtml?: string; signatureText?: string; messageId?: string | null }
+  ): Promise<SendResult> {
     const { to: cleanTo, subject: cleanSubject } = sanitizeHeaders(to, subject);
     const headers = [`To: ${cleanTo}`, `Subject: ${cleanSubject}`, "MIME-Version: 1.0"];
+    // Stable Message-ID per delivery intent: aids investigation and
+    // reconciliation. It is NOT a provider idempotency guarantee.
+    const messageId = (extras?.messageId ?? "").trim().replace(/[<>\r\n]/g, "");
+    if (messageId) headers.push(`Message-ID: <${messageId}>`);
     // PPR P1-5: organization sender identity actually shapes the MIME. The
     // display name and reply-to are sanitized like any other header value.
     const headerSafe = (v: string) => v.replace(/[\r\n]+/g, " ").replace(/[<>]/g, "").trim();
@@ -393,11 +455,18 @@ export class GmailClient {
       .replace(/\+/g, "-")
       .replace(/\//g, "_")
       .replace(/=+$/, "");
-    try {
-      await this.gmail.users.messages.send({
+    const doSend = async (withThread: boolean): Promise<SendResult> => {
+      const res = await this.gmail.users.messages.send({
         userId: "me",
-        requestBody: { raw: encoded, threadId },
+        requestBody: withThread ? { raw: encoded, threadId } : { raw: encoded },
       });
+      return {
+        providerMessageId: res.data?.id ?? null,
+        providerThreadId: res.data?.threadId ?? threadId ?? null,
+      };
+    };
+    try {
+      return await doSend(true);
     } catch (e) {
       const apiError = e as { errors?: Array<{ reason?: string; message?: string }>; message?: string };
       // Gmail reports a bad thread as reason "notFound" (no space) with a
@@ -409,8 +478,7 @@ export class GmailClient {
       // Gmail) must not kill the send. Retry as a fresh message — the contact
       // still gets the reply, just as a new thread.
       if (/thread|not ?found|invalid/i.test(reason)) {
-        await this.gmail.users.messages.send({ userId: "me", requestBody: { raw: encoded } });
-        return;
+        return await doSend(false);
       }
       throw e;
     }

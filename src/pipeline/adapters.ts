@@ -25,10 +25,22 @@ export interface SendExtras {
   fromName?: string | null;
   fromAddress?: string | null;
   replyTo?: string | null;
+  /** Owning organization: per-organization senders route on this. */
+  organizationId?: number;
+  /** Stable Message-ID for this delivery intent (investigation aid only). */
+  messageId?: string | null;
+}
+
+/** Provider outcome of a send. `simulated` marks test doubles: never
+ *  recorded as genuine provider acceptance. */
+export interface SendOutcome {
+  providerMessageId?: string | null;
+  providerThreadId?: string | null;
+  simulated?: boolean;
 }
 
 export interface EmailSender {
-  send(to: string, subject: string, body: string, threadId: string, extras?: SendExtras): Promise<void>;
+  send(to: string, subject: string, body: string, threadId: string, extras?: SendExtras): Promise<SendOutcome | void>;
   /**
    * Does this sender put mail on the wire? Required, and read as
    * "not delivering" unless it is exactly `true`: a sender that cannot say for
@@ -45,7 +57,7 @@ export class MockSender implements EmailSender {
   readonly delivers: boolean;
   constructor(delivers = false) { this.delivers = delivers; }
   sent: Array<{ to: string; subject: string; body: string; threadId: string; attachments: string[]; banner: boolean; fromName: string | null; replyTo: string | null }> = [];
-  async send(to: string, subject: string, body: string, threadId: string, extras?: SendExtras): Promise<void> {
+  async send(to: string, subject: string, body: string, threadId: string, extras?: SendExtras): Promise<SendOutcome> {
     this.sent.push({
       to, subject, body, threadId,
       attachments: (extras?.attachments ?? []).map((a) => a.filename),
@@ -53,6 +65,9 @@ export class MockSender implements EmailSender {
       fromName: extras?.fromName ?? null,
       replyTo: extras?.replyTo ?? null,
     });
+    // A test double is visibly simulated: callers must never record this
+    // as genuine provider acceptance.
+    return { providerMessageId: null, providerThreadId: null, simulated: true };
   }
 }
 
@@ -120,4 +135,7 @@ export interface PipelineContext {
   adapters: Adapters;
   /** path for the JSONL mirror of decision logs; undefined disables it */
   jsonlPath?: string;
+  /** Per-organization sender resolution (production: connection registry).
+   *  Absent in tests: the shared adapters.sender is used for every org. */
+  senderForOrg?: (organizationId: number) => EmailSender | null;
 }

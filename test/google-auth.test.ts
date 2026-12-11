@@ -102,6 +102,36 @@ async function beginLink(session: { token: string; csrf: string }) {
   });
 }
 
+describe("Google customer signup", () => {
+  it("creates a separate customer workspace once and rejects callback replay", async () => {
+    const initial = repo.listOrganizations().length;
+    stubGoogleFetch({ sub: "new-customer-sub", email: "customer@example.test" });
+    const begin = async () => {
+      const response = await httpFetch(`${base}/auth/google/signup`, { redirect: "manual" });
+      return { browser: browserToken(response), state: new URL(response.headers.get("location")!).searchParams.get("state")! };
+    };
+    const flow = await begin();
+    const callbackUrl = `${base}/auth/google/callback?state=${flow.state}&code=mock-code`;
+    const callback = await httpFetch(callbackUrl, { headers: { cookie: cookie("", flow.browser) }, redirect: "manual" });
+    expect(callback.headers.get("location")).toBe("/");
+    expect(callback.headers.get("set-cookie")).toContain("sid=");
+    const customer = repo.getStaffByGoogleSub("new-customer-sub")!;
+    expect(customer.role).toBe("admin");
+    expect(repo.isPlatformOperator(customer.id)).toBe(false);
+    expect(repo.listOrganizations()).toHaveLength(initial + 1);
+    expect(repo.db.prepare("SELECT status FROM billing_subscriptions WHERE organization_id = ?").get(customer.organization_id)).toEqual({ status: "card_required" });
+    const replay = await httpFetch(callbackUrl, { headers: { cookie: cookie("", flow.browser) }, redirect: "manual" });
+    expect(decodeURIComponent(replay.headers.get("location")!)).toContain("could not be verified");
+    const second = await begin();
+    const returning = await httpFetch(`${base}/auth/google/callback?state=${second.state}&code=mock-code`, { headers: { cookie: cookie("", second.browser) }, redirect: "manual" });
+    expect(returning.headers.get("location")).toBe("/");
+    expect(repo.listOrganizations()).toHaveLength(initial + 1);
+    const customerSession = repo.createSession(customer.id);
+    const forbidden = await httpFetch(`${base}/settings/gmail/disconnect`, { method: "POST", redirect: "manual", headers: { cookie: cookie(customerSession.token), "content-type": "application/x-www-form-urlencoded" }, body: `_csrf=${customerSession.csrf}` });
+    expect(forbidden.status).toBe(403);
+  });
+});
+
 describe("Google identity OAuth security and behavior", () => {
   it("expires state, binds it to the initiating browser, and atomically permits only one consume", () => {
     const state = "e".repeat(64);

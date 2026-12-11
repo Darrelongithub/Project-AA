@@ -25,6 +25,7 @@ import { log } from "../util/log";
 import { organizationName, organizationSender, emailBanner } from "../branding";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
+import { deliverEmail } from "../delivery/dispatcher";
 
 const nowIso = () => new Date().toISOString();
 
@@ -114,15 +115,19 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
         if (rungAction === "send" && !gateOn && globalAuto && a.triage === "Green") {
           // Explicit rule action + un-gated case type + the global switch
           // released + a Green case: only then may the reminder go out.
-          if (ctx.adapters.sender.delivers !== true) {
+          if (!(ctx.senderForOrg ? ctx.senderForOrg(organizationId) : ctx.adapters.sender)?.delivers) {
             repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "queued", template_key: "missing_documents" });
             repo.audit(a.id, "system", "email_not_delivered", `no mail connection is configured, so "${subject}" was NOT delivered to ${a.email_address}; reminder kept as a draft`);
             repo.notify("review_needed", `${a.ref_number}: reminder could not be delivered — mail is not connected`, a.id);
             log(`followups: ${a.ref_number} rung ${rung} held; mail is not connected`, "warn");
           } else {
-            const extras: SendExtras = { banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
+            const extras: SendExtras = { banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId), organizationId };
             try {
-              await ctx.adapters.sender.send(a.email_address, subject, rendered.body, "", extras);
+              const delivery = await deliverEmail({ repo, organizationId, applicantId: a.id,
+                senderForOrg: ctx.senderForOrg ?? (() => ctx.adapters.sender), to: a.email_address,
+                subject, body: rendered.body, threadId: "", extras, origin: "auto",
+                decisionKey: `followup:${organizationId}:${a.id}:${rung}` });
+              if (delivery.status !== "accepted") throw new Error(delivery.error ?? `Follow-up ${delivery.status}.`);
               repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });
               repo.audit(a.id, "system", "followup_sent", `rung ${rung}/${ladder.length - 1} reminder sent (${subject})`);
               log(`followups: ${a.ref_number} rung ${rung} reminder sent`);

@@ -15,12 +15,13 @@ import { seedDemoClearingOrganization } from "../db/demoClearing";
 import { buildAdapters, MockSender, type EmailSender, type PipelineContext, type SendExtras } from "../pipeline/adapters";
 import { GmailClient } from "../ingestion/gmailClient";
 import { GmailSender } from "../ingestion/sender";
-import { ingestNewEmails } from "../ingestion";
 import { missingGmailCredentials, resolveLookbackDays } from "../ingestion/sync";
 import { createApp, runEscalationSweep } from "../web/server";
 import { onceAtATime } from "../util/once";
 import { log, logField } from "../util/log";
 import { runBillingSweep } from "../billing/service";
+import { ConnectionRegistry, legacyOwnerFromMarker } from "../delivery/registry";
+import { syncAllConnections, syncConnection } from "../delivery/sync";
 
 /** Forwards to a swappable inner sender so Gmail can connect without a restart. */
 class DelegatingSender implements EmailSender {
@@ -84,6 +85,13 @@ async function main(): Promise<void> {
 
   const adapters = buildAdapters(cfg, sender, repo);
   const ctx: PipelineContext = { repo, adapters, jsonlPath: cfg.logToFile ? "./logs/decisions.jsonl" : undefined };
+  const registry = (): ConnectionRegistry => {
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || repo.getSetting("gmail_client_id", "").trim();
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || repo.getSecret("gmail_client_secret").trim();
+    return new ConnectionRegistry(repo, clientId && clientSecret ? { clientId, clientSecret } : null,
+      gmail, legacyOwnerFromMarker(repo), null);
+  };
+  ctx.senderForOrg = (orgId) => registry().senderForOrg(orgId);
   // One ingest pass, usable by BOTH the 60s poll and Configuration → "Sync now".
   const runSyncOnce = async (backfillDays?: number): Promise<Error | null> => {
     try {
@@ -113,19 +121,17 @@ async function main(): Promise<void> {
         sender.inner = new MockSender();
         log("serve: Gmail paused by Settings — live fetching stopped");
       }
-      if (!gmail) {
-        const missing = missingGmailCredentials(repo);
-        return new Error(
-          missing.length
-            ? `Gmail is not connected — missing: ${missing.join(", ")} (Settings → Connections)`
-            : "Gmail is not connected (Settings → Connections)."
-        );
-      }
       const opts = { autoMissingDocsEmails: cfg.autoMissingDocsEmails, autoStatusAnswers: cfg.autoStatusAnswers };
-      // The window is re-read every pass: Settings changes apply without a
-      // restart, and a backfill pass covers a deeper one-shot window.
+      // Never guess an owner for a legacy shared mailbox. Only a verified
+      // explicit owner or an organization connection is eligible to sync.
       const lookback = backfillDays ?? resolveLookbackDays(repo, cfg.ingestLookbackDays);
-      await ingestNewEmails(gmail, ctx, lookback, opts);
+      const outcomes = await syncAllConnections(repo, registry(), ctx, lookback, opts);
+      if (!outcomes.length) {
+        const missing = missingGmailCredentials(repo);
+        return new Error(missing.length ? `Gmail is not connected — missing: ${missing.join(", ")}` : "No mailbox has an explicit workspace owner.");
+      }
+      const failed = outcomes.find((outcome) => outcome.outcome === "failed");
+      if (failed) return new Error(failed.error ?? "Mailbox sync failed.");
       repo.setSetting("gmail_last_sync_at", new Date().toISOString());
       repo.setSetting("gmail_last_error", "");
       return null;
@@ -161,6 +167,21 @@ async function main(): Promise<void> {
     gmailConfigured: cfg.mode === "live" && Boolean(cfg.gmail),
     gmailAddress: cfg.gmail?.address,
     gmailTest: testGmail,
+    senderForOrg: ctx.senderForOrg,
+    syncForOrg: async (orgId, days) => {
+      const outcome = await syncConnection(repo, registry(), ctx, orgId,
+        days ?? resolveLookbackDays(repo, cfg.ingestLookbackDays),
+        { autoMissingDocsEmails: cfg.autoMissingDocsEmails, autoStatusAnswers: cfg.autoStatusAnswers });
+      return outcome.outcome === "succeeded" ? null : new Error(outcome.error ?? "Sync failed.");
+    },
+    testForOrg: async (orgId) => {
+      try {
+        const client = registry().clientForOrg(orgId);
+        if (!client) return new Error("Mailbox is not connected.");
+        await client.getProfile();
+        return null;
+      } catch (error) { return error instanceof Error ? error : new Error("Mailbox test failed."); }
+    },
   });
 
   const port = cfg.port;

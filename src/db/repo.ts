@@ -41,13 +41,16 @@ import type { VisionCacheStore } from "../extraction/gemini";
 import { isValidCachedVision } from "../extraction/gemini";
 import type { VisionExtraction } from "../types";
 import { retentionDue } from "./retention";
+import { seedStarterTemplates } from "./seed";
+import { normalizeUsername } from "../util/username";
 
 const nowIso = () => new Date().toISOString();
 
-export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect";
+export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect" | "google_signup" | "gmail_connect_org";
 export interface OAuthTransaction {
   purpose: OAuthPurpose;
   staffId: number | null;
+  organizationId?: number | null;
 }
 
 /**
@@ -1761,11 +1764,27 @@ export class Repo {
    * acting administrator's own organization.
    */
   createStaff(username: string, displayName: string, passwordHash: string, role: string, demo = false, organizationId = 1): void {
+    // Bootstrap: the FIRST admin of the primary organization is flagged as
+    // the installation's platform operator (explicit flag, checked at
+    // session time — never organization id). Every later account, and
+    // every customer signup, defaults to platform_operator=0.
+    const isBootstrapOperator = role === "admin" && organizationId === 1
+      && !this.db.prepare("SELECT 1 FROM staff_users WHERE platform_operator = 1").get();
     this.db
       .prepare(
-        "INSERT INTO staff_users (username, display_name, password_hash, role, demo, organization_id) VALUES (?,?,?,?,?,?)"
+        "INSERT INTO staff_users (username, display_name, password_hash, role, demo, organization_id, platform_operator) VALUES (?,?,?,?,?,?,?)"
       )
-      .run(username, displayName, passwordHash, role, demo ? 1 : 0, organizationId);
+      .run(username, displayName, passwordHash, role, demo ? 1 : 0, organizationId, isBootstrapOperator ? 1 : 0);
+  }
+
+  /** Explicitly grant/revoke platform-operator capability (operator-only). */
+  setPlatformOperator(staffId: number, on: boolean): void {
+    this.db.prepare("UPDATE staff_users SET platform_operator = ? WHERE id = ?").run(on ? 1 : 0, staffId);
+  }
+
+  isPlatformOperator(staffId: number): boolean {
+    const row = this.db.prepare("SELECT platform_operator FROM staff_users WHERE id = ?").get(staffId) as { platform_operator: number } | undefined;
+    return row?.platform_operator === 1;
   }
 
   createStaffAndReturn(
@@ -1883,7 +1902,8 @@ export class Repo {
       .prepare(
         `SELECT s.csrf AS csrf, s.expires_at AS expires_at, u.id AS id, u.username AS username,
                 u.display_name AS display_name, u.role AS role, u.active AS active, u.demo AS demo,
-                u.organization_id AS organization_id, u.active_organization_id AS active_organization_id
+                u.organization_id AS organization_id, u.active_organization_id AS active_organization_id,
+                u.platform_operator AS platform_operator
          FROM sessions s JOIN staff_users u ON u.id = s.staff_id
          WHERE s.token = ?`
       )
@@ -1894,9 +1914,11 @@ export class Repo {
       csrf: row.csrf,
       staff: (() => {
         const home = row.organization_id ?? null;
-        const canSwitch = row.role === "admin" && (home === null || home === 1);
+        // Platform capability comes ONLY from the explicit flag — never
+        // from organization id. A customer admin is never an operator.
+        const canSwitch = row.role === "admin" && row.platform_operator === 1;
         const active = canSwitch && row.active_organization_id && this.getOrganization(row.active_organization_id) ? row.active_organization_id : home;
-        return { id: row.id, username: row.username, display_name: row.display_name, role: row.role, active: row.active, demo: row.demo, organization_id: active, can_switch_org: canSwitch };
+        return { id: row.id, username: row.username, display_name: row.display_name, role: row.role, active: row.active, demo: row.demo, organization_id: active, can_switch_org: canSwitch, platform_operator: row.platform_operator ?? 0 };
       })(),
     };
   }
@@ -2435,6 +2457,10 @@ export class Repo {
   /** Dead-letter retry: let the next poll see the message again. */
   unmarkProcessed(emailId: string): void {
     this.db.prepare("DELETE FROM processed_emails WHERE email_id = ?").run(emailId);
+  }
+
+  unmarkProcessedForOrg(organizationId: number, emailId: string): void {
+    this.db.prepare("DELETE FROM processed_emails WHERE organization_id = ? AND email_id = ?").run(organizationId, emailId);
   }
 
   // ── Outbox / human queue ─────────────────────────────────────────────────
@@ -3617,6 +3643,7 @@ export class Repo {
     browserToken: string;
     purpose: OAuthPurpose;
     staffId: number | null;
+    organizationId?: number | null;
     expiresAt: string;
   }): void {
     if (!/^[a-f0-9]{64}$/i.test(input.state) || !/^[a-f0-9]{64}$/i.test(input.browserToken)) {
@@ -3626,9 +3653,9 @@ export class Repo {
     const browserHash = crypto.createHash("sha256").update(input.browserToken).digest("hex");
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM oauth_transactions WHERE expires_at <= ?").run(nowIso());
-      this.db.prepare(`INSERT INTO oauth_transactions (state_hash, browser_hash, purpose, staff_id, expires_at)
-        VALUES (?, ?, ?, ?, ?)`)
-        .run(stateHash, browserHash, input.purpose, input.staffId, new Date(input.expiresAt).toISOString());
+      this.db.prepare(`INSERT INTO oauth_transactions (state_hash, browser_hash, purpose, staff_id, organization_id, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(stateHash, browserHash, input.purpose, input.staffId, input.organizationId ?? null, new Date(input.expiresAt).toISOString());
     })();
   }
 
@@ -3636,20 +3663,24 @@ export class Repo {
     state: string;
     browserToken: string;
     staffId: number | null;
+    organizationId?: number | null;
     now?: string;
   }): OAuthTransaction | null {
     if (!/^[a-f0-9]{64}$/i.test(input.state) || !/^[a-f0-9]{64}$/i.test(input.browserToken)) return null;
     const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
     const browserHash = crypto.createHash("sha256").update(input.browserToken).digest("hex");
     return this.db.transaction(() => {
-      const row = this.db.prepare(`SELECT purpose, staff_id FROM oauth_transactions
+      const row = this.db.prepare(`SELECT purpose, staff_id, organization_id FROM oauth_transactions
         WHERE state_hash = ? AND browser_hash = ? AND expires_at > ?`)
         .get(stateHash, browserHash, new Date(input.now ?? nowIso()).toISOString()) as
-        { purpose: OAuthPurpose; staff_id: number | null } | undefined;
+        { purpose: OAuthPurpose; staff_id: number | null; organization_id: number | null } | undefined;
       if (!row || (row.staff_id !== null && row.staff_id !== input.staffId)) return null;
+      // When the caller supplies an organization, it must match the one
+      // bound at start (mailbox connect enforces ownership at callback).
+      if (input.organizationId !== undefined && row.organization_id !== null && row.organization_id !== input.organizationId) return null;
       const removed = this.db.prepare("DELETE FROM oauth_transactions WHERE state_hash = ?").run(stateHash).changes;
       if (removed !== 1) return null;
-      return { purpose: row.purpose, staffId: row.staff_id };
+      return { purpose: row.purpose, staffId: row.staff_id, ...(row.organization_id === null ? {} : { organizationId: row.organization_id }) };
     })();
   }
 
@@ -3680,6 +3711,298 @@ export class Repo {
 
   unlinkGoogleAccount(staffId: number): void {
     this.db.prepare("UPDATE staff_users SET google_email = NULL, google_sub = NULL WHERE id = ?").run(staffId);
+  }
+
+  // ── Customer signup (transactional workspace creation) ──────────────────
+
+  /**
+   * Create a new workspace + first customer-admin + session atomically.
+   * Idempotent by provider identity: if `googleSub` already maps to a
+   * staff account, that account is returned and NO new workspace is
+   * created (repeated callbacks never duplicate workspaces). The caller
+   * must have verified the provider identity (email_verified) — email
+   * alone is never an authorization boundary here.
+   */
+  createSignupWorkspace(input: {
+    organizationName: string;
+    username: string;
+    displayName: string;
+    passwordHash: string;
+    googleSub?: string | null;
+    googleEmail?: string | null;
+  }): { organizationId: number; staffId: number; session: { token: string; csrf: string; expiresAt: string }; created: boolean } {
+    const orgName = input.organizationName.trim();
+    if (orgName.length < 2 || orgName.length > 120) throw new Error("Organization name must be 2–120 characters.");
+    const username = input.username.trim().toLowerCase();
+    if (!username) throw new Error("Username is required.");
+    return this.db.transaction(() => {
+      if (input.googleSub) {
+        const existing = this.getStaffByGoogleSub(input.googleSub);
+        if (existing) {
+          return { organizationId: existing.organization_id ?? 1, staffId: existing.id, session: this.createSession(existing.id), created: false };
+        }
+      }
+      if (this.getStaffByUsername(username)) throw new Error("That username is already taken.");
+      const organization = this.createOrganization({ name: orgName });
+      // Starter reply templates are owned by the new organization.
+      // Case types, checklists and rules stay blank (tenant's to describe).
+      seedStarterTemplates(this, organization.id);
+      this.db.prepare(
+        "INSERT INTO staff_users (username, display_name, password_hash, role, demo, organization_id, google_email, google_sub, platform_operator) VALUES (?,?,?,?,0,?,?,?,0)"
+      ).run(username, input.displayName.trim() || username, input.passwordHash, "admin", organization.id, input.googleEmail ?? null, input.googleSub ?? null);
+      const staff = this.getStaffByUsername(username)!;
+      this.audit(null, username, "customer_signup", `Workspace "${organization.name}" created with first customer-admin (platform_operator=0)`);
+      return { organizationId: organization.id, staffId: staff.id, session: this.createSession(staff.id), created: true };
+    })();
+  }
+
+  /** Unique username derived from an email local part (for Google signup). */
+  uniqueUsernameFromEmail(email: string): string {
+    const local = email.split("@")[0] ?? "user";
+    let base = normalizeUsername(local).replace(/[^a-z0-9._-]/g, "").slice(0, 24) || "user";
+    if (base.length < 2) base = `${base}user`.slice(0, 24);
+    if (!this.getStaffByUsername(base)) return base;
+    for (let i = 2; i < 1000; i++) {
+      const candidate = `${base.slice(0, 20)}${i}`;
+      if (!this.getStaffByUsername(candidate)) return candidate;
+    }
+    return `${base}${Date.now() % 100000}`;
+  }
+
+  // ── Organization suspension ─────────────────────────────────────────────
+
+  suspendOrganization(organizationId: number, reason: string): void {
+    if (!this.getOrganization(organizationId)) throw new Error("Unknown organization");
+    this.db.prepare("UPDATE organizations SET suspended_at = ?, suspended_reason = ? WHERE id = ?")
+      .run(new Date().toISOString(), reason.slice(0, 300), organizationId);
+  }
+
+  unsuspendOrganization(organizationId: number): void {
+    this.db.prepare("UPDATE organizations SET suspended_at = NULL, suspended_reason = NULL WHERE id = ?").run(organizationId);
+  }
+
+  organizationSuspension(organizationId: number): { suspended: boolean; reason: string } {
+    const row = this.db.prepare("SELECT suspended_at, suspended_reason FROM organizations WHERE id = ?").get(organizationId) as { suspended_at: string | null; suspended_reason: string | null } | undefined;
+    return { suspended: Boolean(row?.suspended_at), reason: row?.suspended_reason ?? "" };
+  }
+
+  // ── Organization-owned Gmail connections ────────────────────────────────
+
+  private rowToConnection(row: any): import("../types").GmailConnection {
+    let scopes: string[] = [];
+    try { scopes = JSON.parse(row.scopes || "[]"); } catch { scopes = []; }
+    return {
+      id: row.id, organization_id: row.organization_id, provider: row.provider,
+      provider_subject: row.provider_subject, mailbox_address: row.mailbox_address,
+      scopes, status: row.status, refresh_token_ciphertext: row.refresh_token_ciphertext,
+      key_id: row.key_id, access_token_expires_at: row.access_token_expires_at,
+      last_successful_sync_at: row.last_successful_sync_at, last_sync_checkpoint: row.last_sync_checkpoint,
+      last_error: row.last_error ?? "", error_code: row.error_code ?? "",
+      connected_at: row.connected_at, created_at: row.created_at, updated_at: row.updated_at,
+    };
+  }
+
+  getConnection(organizationId: number): import("../types").GmailConnection | undefined {
+    const row = this.db.prepare("SELECT * FROM gmail_connections WHERE organization_id = ?").get(organizationId);
+    return row ? this.rowToConnection(row) : undefined;
+  }
+
+  /** The organization that owns a mailbox address, if any (never reassigned silently). */
+  organizationForMailbox(mailboxAddress: string): number | null {
+    const row = this.db.prepare("SELECT organization_id FROM gmail_connections WHERE lower(mailbox_address) = ?").get(mailboxAddress.trim().toLowerCase()) as { organization_id: number } | undefined;
+    return row?.organization_id ?? null;
+  }
+
+  listConnections(): import("../types").GmailConnection[] {
+    return (this.db.prepare("SELECT * FROM gmail_connections ORDER BY organization_id").all() as any[]).map((r) => this.rowToConnection(r));
+  }
+
+  listConnectedConnections(): import("../types").GmailConnection[] {
+    return this.listConnections().filter((c) => c.status === "connected" || c.status === "syncing");
+  }
+
+  /**
+   * Upsert the connection for ONE organization. A mailbox owned by a
+   * different organization is refused (no silent reassignment).
+   */
+  upsertConnection(organizationId: number, patch: {
+    providerSubject?: string | null; mailboxAddress?: string; scopes?: string[];
+    status?: import("../types").ConnectionStatus; refreshTokenCiphertext?: string | null;
+    keyId?: string | null; accessTokenExpiresAt?: string | null;
+    lastError?: string; errorCode?: string; connectedAt?: string | null;
+  }): import("../types").GmailConnection {
+    if (!this.getOrganization(organizationId)) throw new Error("Unknown organization");
+    const mailbox = (patch.mailboxAddress ?? "").trim().toLowerCase();
+    if (mailbox) {
+      const owner = this.organizationForMailbox(mailbox);
+      if (owner !== null && owner !== organizationId) {
+        throw new Error(`Mailbox ${mailbox} is already connected to another workspace — it cannot be reassigned automatically. Ask an operator to disconnect it there first.`);
+      }
+    }
+    const existing = this.getConnection(organizationId);
+    if (!existing) {
+      this.db.prepare(`INSERT INTO gmail_connections (organization_id, provider, provider_subject, mailbox_address, scopes, status, refresh_token_ciphertext, key_id, access_token_expires_at, last_error, error_code, connected_at)
+        VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(organizationId, patch.providerSubject ?? null, mailbox, JSON.stringify(patch.scopes ?? []), patch.status ?? "not_connected",
+          patch.refreshTokenCiphertext ?? null, patch.keyId ?? null, patch.accessTokenExpiresAt ?? null,
+          patch.lastError ?? "", patch.errorCode ?? "", patch.connectedAt ?? null);
+    } else {
+      this.db.prepare(`UPDATE gmail_connections SET provider_subject = COALESCE(?, provider_subject),
+        mailbox_address = CASE WHEN ? <> '' THEN ? ELSE mailbox_address END,
+        scopes = ?, status = ?, refresh_token_ciphertext = COALESCE(?, refresh_token_ciphertext),
+        key_id = COALESCE(?, key_id), access_token_expires_at = COALESCE(?, access_token_expires_at),
+        last_error = ?, error_code = ?, connected_at = COALESCE(?, connected_at), updated_at = datetime('now')
+        WHERE organization_id = ?`)
+        .run(patch.providerSubject ?? null, mailbox, mailbox, JSON.stringify(patch.scopes ?? existing.scopes),
+          patch.status ?? existing.status, patch.refreshTokenCiphertext ?? null, patch.keyId ?? null,
+          patch.accessTokenExpiresAt ?? null, patch.lastError ?? "", patch.errorCode ?? "", patch.connectedAt ?? null, organizationId);
+    }
+    return this.getConnection(organizationId)!;
+  }
+
+  setConnectionStatus(organizationId: number, status: import("../types").ConnectionStatus, opts: { lastError?: string; errorCode?: string } = {}): void {
+    this.db.prepare("UPDATE gmail_connections SET status = ?, last_error = ?, error_code = ?, updated_at = datetime('now') WHERE organization_id = ?")
+      .run(status, opts.lastError ?? "", opts.errorCode ?? "", organizationId);
+  }
+
+  recordConnectionSync(organizationId: number, opts: { checkpoint?: string; error?: string; errorCode?: string } = {}): void {
+    if (opts.error) {
+      this.db.prepare("UPDATE gmail_connections SET status = 'error', last_error = ?, error_code = ?, updated_at = datetime('now') WHERE organization_id = ? AND status = 'syncing'")
+        .run(opts.error.slice(0, 300), opts.errorCode ?? "", organizationId);
+    } else {
+      this.db.prepare(`UPDATE gmail_connections SET status = 'connected', last_successful_sync_at = ?,
+        last_sync_checkpoint = COALESCE(?, last_sync_checkpoint), last_error = '', error_code = '', updated_at = datetime('now')
+        WHERE organization_id = ? AND status = 'syncing'`)
+        .run(new Date().toISOString(), opts.checkpoint ?? null, organizationId);
+    }
+  }
+
+  disconnectConnection(organizationId: number): void {
+    // Clear the credential and cancel queued delivery work promptly.
+    this.db.prepare(`UPDATE gmail_connections SET status = 'not_connected', refresh_token_ciphertext = NULL,
+      key_id = NULL, access_token_expires_at = NULL, last_error = '', error_code = '', updated_at = datetime('now')
+      WHERE organization_id = ?`).run(organizationId);
+    this.db.prepare("UPDATE delivery_intents SET status = 'canceled', held_reason = 'mailbox_disconnected', updated_at = datetime('now') WHERE organization_id = ? AND status IN ('queued','held')")
+      .run(organizationId);
+  }
+
+  // ── Delivery ledger ─────────────────────────────────────────────────────
+
+  private rowToIntent(row: any): import("../types").DeliveryIntent {
+    return {
+      id: row.id, organization_id: row.organization_id, applicant_id: row.applicant_id,
+      decision_key: row.decision_key, origin: row.origin, to_address: row.to_address,
+      subject: row.subject, body: row.body, thread_id: row.thread_id,
+      message_id_header: row.message_id_header, status: row.status,
+      held_reason: row.held_reason, provider_message_id: row.provider_message_id,
+      provider_thread_id: row.provider_thread_id, simulated: row.simulated ?? 0,
+      attempts: row.attempts ?? 0, lease_expires_at: row.lease_expires_at,
+      claimed_by: row.claimed_by, created_at: row.created_at, updated_at: row.updated_at,
+    };
+  }
+
+  /**
+   * Create an intent, or return the existing one for the same decision
+   * key (unique application decision key — duplicates never double-send).
+   */
+  createDeliveryIntent(input: {
+    organizationId: number; applicantId?: number | null; decisionKey: string;
+    origin: "auto" | "manual"; toAddress: string; subject: string; body: string;
+    threadId?: string; messageIdHeader?: string; status?: import("../types").DeliveryStatus;
+    heldReason?: import("../types").HeldReason | null; simulated?: number;
+  }): import("../types").DeliveryIntent {
+    const existing = this.getIntentByDecisionKey(input.decisionKey);
+    if (existing) return existing;
+    const result = this.db.prepare(`INSERT OR IGNORE INTO delivery_intents
+      (organization_id, applicant_id, decision_key, origin, to_address, subject, body, thread_id, message_id_header, status, held_reason, simulated)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.organizationId, input.applicantId ?? null, input.decisionKey, input.origin, input.toAddress,
+        input.subject, input.body, input.threadId ?? "", input.messageIdHeader ?? "",
+        input.status ?? "held", input.heldReason ?? null, input.simulated ? 1 : 0);
+    const row = this.db.prepare("SELECT * FROM delivery_intents WHERE id = ?").get(Number(result.lastInsertRowid));
+    return this.rowToIntent(row);
+  }
+
+  getIntentByDecisionKey(decisionKey: string): import("../types").DeliveryIntent | undefined {
+    const row = this.db.prepare("SELECT * FROM delivery_intents WHERE decision_key = ?").get(decisionKey);
+    return row ? this.rowToIntent(row) : undefined;
+  }
+
+  getIntent(id: number): import("../types").DeliveryIntent | undefined {
+    const row = this.db.prepare("SELECT * FROM delivery_intents WHERE id = ?").get(id);
+    return row ? this.rowToIntent(row) : undefined;
+  }
+
+  listIntentsForOrg(organizationId: number, limit = 50): import("../types").DeliveryIntent[] {
+    return (this.db.prepare("SELECT * FROM delivery_intents WHERE organization_id = ? ORDER BY id DESC LIMIT ?").all(organizationId, limit) as any[])
+      .map((r) => this.rowToIntent(r));
+  }
+
+  /** Claim only queued work. An expired sending lease may have reached
+   * Gmail before the worker died, so it must be reviewed, never reclaimed. */
+  claimIntent(id: number, claimedBy: string, leaseMs = 10 * 60_000): boolean {
+    const now = new Date();
+    const leaseUntil = new Date(now.getTime() + leaseMs).toISOString();
+    this.db.prepare(`UPDATE delivery_intents SET status = 'uncertain', held_reason = 'uncertain_review',
+      lease_expires_at = NULL, claimed_by = NULL, updated_at = datetime('now')
+      WHERE id = ? AND status = 'sending' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`).run(id, now.toISOString());
+    const res = this.db.prepare(`UPDATE delivery_intents SET status = 'sending', claimed_by = ?, lease_expires_at = ?, attempts = attempts + 1, updated_at = datetime('now')
+      WHERE id = ? AND status = 'queued'`)
+      .run(claimedBy, leaseUntil, id);
+    return res.changes > 0;
+  }
+
+  updateIntent(id: number, patch: {
+    status?: import("../types").DeliveryStatus; heldReason?: import("../types").HeldReason | null;
+    providerMessageId?: string | null; providerThreadId?: string | null; simulated?: number;
+  }): void {
+    this.db.prepare(`UPDATE delivery_intents SET status = COALESCE(?, status), held_reason = ?,
+      provider_message_id = COALESCE(?, provider_message_id), provider_thread_id = COALESCE(?, provider_thread_id),
+      simulated = COALESCE(?, simulated), lease_expires_at = NULL, claimed_by = NULL, updated_at = datetime('now') WHERE id = ?`)
+      .run(patch.status ?? null, patch.heldReason === undefined ? undefined : patch.heldReason, patch.providerMessageId ?? null,
+        patch.providerThreadId ?? null, patch.simulated ?? null, id);
+  }
+
+  recordAttempt(input: {
+    intentId: number; organizationId: number; outcome: import("../types").AttemptOutcome;
+    errorCode?: string; error?: string; providerMessageId?: string | null;
+    providerThreadId?: string | null; simulated?: number;
+  }): void {
+    this.db.prepare(`INSERT INTO delivery_attempts (intent_id, organization_id, finished_at, outcome, error_code, error, provider_message_id, provider_thread_id, simulated)
+      VALUES (?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)`)
+      .run(input.intentId, input.organizationId, input.outcome, input.errorCode ?? "",
+        (input.error ?? "").slice(0, 500), input.providerMessageId ?? null, input.providerThreadId ?? null, input.simulated ? 1 : 0);
+  }
+
+  countAcceptedToday(organizationId: number): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM delivery_intents
+      WHERE organization_id = ? AND status = 'accepted' AND date(updated_at) = date('now')`).get(organizationId) as { n: number };
+    return row.n;
+  }
+
+  // ── Sync runs (durable per-connection jobs) ─────────────────────────────
+
+  startSyncRun(organizationId: number, connectionId: number | null): number {
+    const result = this.db.prepare("INSERT INTO sync_runs (organization_id, connection_id) VALUES (?, ?)").run(organizationId, connectionId);
+    return Number(result.lastInsertRowid);
+  }
+
+  finishSyncRun(id: number, outcome: "succeeded" | "failed" | "skipped", opts: { seen?: number; processed?: number; errorCode?: string; error?: string } = {}): void {
+    this.db.prepare(`UPDATE sync_runs SET finished_at = datetime('now'), outcome = ?, messages_seen = ?, messages_processed = ?, error_code = ?, error = ? WHERE id = ?`)
+      .run(outcome, opts.seen ?? 0, opts.processed ?? 0, opts.errorCode ?? "", (opts.error ?? "").slice(0, 500), id);
+  }
+
+  // ── Mailbox-scoped processing claim ─────────────────────────────────────
+
+  /** Org-scoped claim: the same provider id in two mailboxes is two messages. */
+  claimProcessedForOrg(organizationId: number, emailId: string, threadId: string): boolean {
+    const res = this.db.prepare("INSERT OR IGNORE INTO processed_emails (organization_id, email_id, thread_id) VALUES (?, ?, ?)")
+      .run(organizationId, emailId, threadId);
+    return res.changes > 0;
+  }
+
+  isProcessedForOrg(organizationId: number, emailId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM processed_emails WHERE organization_id = ? AND email_id = ?").get(organizationId, emailId);
   }
 
 
