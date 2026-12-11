@@ -36,10 +36,10 @@ function main(): void {
   const repo = new Repo(openDb(cfg.dbPath));
   seedDefaults(repo, { live: cfg.mode === "live" });
 
-  // A corrupt setting must not crash the run with an opaque RangeError from
-  // Invalid Date — fall back to the documented 730-day default.
-  const retentionDays = envInt(repo.getSetting("retention_days", "730"), 730);
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 3600_000).toISOString();
+  /** A corrupt value must not crash the run with an opaque RangeError from an
+   *  Invalid Date — fall back to the documented 730-day default. */
+  const retentionDaysFor = (organizationId: number): number =>
+    envInt(repo.getOrganizationSetting(organizationId, "retention_days", "730"), 730);
   const archiveDir = path.resolve(path.dirname(path.resolve(cfg.dbPath)), "archive");
   fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
   const archiveDirStat = fs.lstatSync(archiveDir);
@@ -58,13 +58,26 @@ function main(): void {
   const realm: number | undefined = allRealms ? undefined : 0;
 
   // retentionDue normalises the two date formats before comparing — a raw
-  // string compare archives cases up to 24 h early on the boundary day.
-  const candidates = repo.allApplicants(realm).filter(
-    (a) => a.lifecycle === "completed" && retentionDue(a.updated_at, cutoff)
-  );
-  // Applicant-less Mail rows do not carry a demo flag; the Mail window treats
-  // them as live, and this sweep applies the same policy across all orgs.
-  const emailCandidates = repo.dueUnlinkedEmails(cutoff);
+  // string compare archives cases up to 24 h early on the boundary day. Keep
+  // one sweep instant so every organization is evaluated consistently.
+  const sweepAt = Date.now();
+  const cutoffFor = (days: number): string => new Date(sweepAt - days * 24 * 3600_000).toISOString();
+
+  // Each customer uses its own retention window; one organization's shorter
+  // period must never sweep another organization's cases or Mail rows.
+  const candidates = repo.allApplicants(realm).filter((a) => {
+    if (a.lifecycle !== "completed") return false;
+    const cutoff = cutoffFor(retentionDaysFor(a.organization_id ?? 1));
+    return retentionDue(a.updated_at, cutoff);
+  });
+  // Applicant-less Mail has no demo flag and is treated as live by the Mail
+  // window. It remains org-scoped and uses that organization's own cutoff;
+  // --all-realms only changes case selection.
+  const emailCandidates = repo.listOrganizations().flatMap((organization) => {
+    const days = retentionDaysFor(organization.id);
+    const cutoff = cutoffFor(days);
+    return repo.dueUnlinkedEmails(organization.id, cutoff).map((email) => ({ email, days, cutoff }));
+  });
 
   let archived = 0;
   let emailArchived = 0;
@@ -74,10 +87,12 @@ function main(): void {
   for (const candidate of candidates) {
     let archivePath = "";
     try {
+      const days = retentionDaysFor(candidate.organization_id ?? 1);
+      const cutoff = cutoffFor(days);
       const reference = repo.archiveAndDeleteDueApplicant(
         candidate.id,
         cutoff,
-        retentionDays,
+        days,
         (record) => {
           // Reference numbers come from persisted rows. Refuse path separators
           // or unexpected characters rather than letting a row choose a path.
@@ -128,11 +143,13 @@ function main(): void {
   for (const candidate of emailCandidates) {
     let archivePath = "";
     try {
-      const emailId = candidate.id;
+      const emailId = candidate.email.id;
+      const organizationId = candidate.email.organization_id;
       const archivedId = repo.archiveAndDeleteDueUnlinkedEmail(
         emailId,
-        cutoff,
-        retentionDays,
+        organizationId,
+        candidate.cutoff,
+        candidate.days,
         (record) => {
           if (!Number.isSafeInteger(record.email.id) || record.email.id < 1) {
             throw new Error("no-case email has an invalid archive id; no data was removed");
@@ -165,7 +182,7 @@ function main(): void {
       );
       if (archivedId === undefined) {
         emailNoLongerDue++;
-        console.log(`retain: skipped applicant-less email #${emailId}; it is no longer unlinked or past cutoff`);
+        console.log(`retain: skipped applicant-less email #${emailId}; it is no longer unlinked or past its organization's cutoff`);
         continue;
       }
       emailArchived++;
@@ -173,15 +190,15 @@ function main(): void {
     } catch (error) {
       failed++;
       const message = error instanceof Error ? error.message : "unknown failure";
-      console.error(`retain: failed applicant-less email #${candidate.id}; the live row remains: ${message}`);
+      console.error(`retain: failed applicant-less email #${candidate.email.id}; the live row remains: ${message}`);
     }
   }
 
   console.log(
-    `retain: ${archived} completed case(s) and ${emailArchived} applicant-less email row(s) archived and removed; ` +
-    `${noLongerDue} case(s) and ${emailNoLongerDue} mail row(s) no longer eligible; ${failed} failed; ` +
-    `${candidates.length + emailCandidates.length} total initial candidate(s) (retention ${retentionDays} days; ` +
-    `case realm: ${allRealms ? "live + demo" : "live only"}; no-case mail: live rows across all organizations).`
+    `retain: ${archived} completed case(s) and ${emailArchived} applicant-less Mail row(s) archived and removed; ` +
+    `${noLongerDue} case(s) and ${emailNoLongerDue} Mail row(s) no longer eligible; ${failed} failed; ` +
+    `${candidates.length + emailCandidates.length} initial candidate(s) (retention is each organization's own window; ` +
+    `cases: ${allRealms ? "live + demo" : "live only"}; applicant-less Mail: live rows only, by organization).`
   );
   if (failed > 0) process.exitCode = 1;
 }

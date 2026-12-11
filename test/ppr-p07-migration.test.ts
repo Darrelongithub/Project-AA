@@ -29,6 +29,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { openDb } from "../src/db/db";
+import { decryptSecret, isEncryptedSecret } from "../src/util/secretbox";
 import { Repo } from "../src/db/repo";
 import type Database from "better-sqlite3";
 
@@ -189,7 +190,7 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
     for (const t of ["organizations", "secrets", "workflow_rules", "attachment_sets", "attachment_set_files", "organization_templates", "staff_permissions", "staff_case_type_scopes", "case_type_aliases"]) {
       expect(tables(), t).toContain(t);
     }
-    expect(Number(db.pragma("user_version", { simple: true }))).toBe(2);
+    expect(Number(db.pragma("user_version", { simple: true }))).toBe(3);
   });
 
   it("stamps existing rows into the migrated organization exactly once", () => {
@@ -222,16 +223,32 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
   });
 
   it("moves secrets out of settings exactly once and migrates from_name to the org row", () => {
+    // Platform secrets stay in the secret store. Mailbox credentials are
+    // CUSTOMER-owned: they move onto the owning organization's connection, not
+    // into a shared installation slot every tenant could read.
     const secrets = db.prepare("SELECT key, value, organization_id FROM secrets ORDER BY key").all() as Array<{ key: string; value: string; organization_id: number }>;
-    expect(secrets.map((s) => s.key)).toEqual(SECRET_KEYS.map(([k]) => k).sort());
-    for (const [key, value] of SECRET_KEYS) expect(secrets.find((s) => s.key === key)!.value).toBe(value);
+    expect(secrets.map((s) => s.key)).toEqual(["gemini_api_key"]);
+    expect(secrets[0].value).toBe("sk-legacy-gemini-9f3");
+    expect(secrets[0].organization_id).toBe(1);
+    const connection = db.prepare("SELECT address, client_id, refresh_token, client_secret FROM organization_mail_connections WHERE organization_id = 1").get() as
+      { address: string; client_id: string; refresh_token: string; client_secret: string };
+    // Credentials are migrated into the encrypted format (v1.<keyId>.<payload>),
+    // so the raw row holds ciphertext and the row only opens with the key. The
+    // plaintext must be nowhere in the file.
+    expect(isEncryptedSecret(connection.refresh_token)).toBe(true);
+    expect(isEncryptedSecret(connection.client_secret)).toBe(true);
+    expect(decryptSecret(connection.refresh_token)).toBe("1//legacy-refresh-token");
+    expect(decryptSecret(connection.client_secret)).toBe("GOCSPX-legacy-client");
     // The settings bag no longer carries them (it is exported to the UI)…
     for (const [key] of SECRET_KEYS) expect(db.prepare("SELECT value FROM settings WHERE key = ?").get(key)).toBeUndefined();
     expect(db.prepare("SELECT value FROM settings WHERE key = 'from_name'").get()).toBeUndefined();
     // …and a re-open neither duplicates nor resurrects anything.
     const again = openDb(file);
     try {
-      expect((again.prepare("SELECT COUNT(*) AS n FROM secrets").get() as { n: number }).n).toBe(SECRET_KEYS.length);
+      expect((again.prepare("SELECT COUNT(*) AS n FROM secrets").get() as { n: number }).n).toBe(1);
+      // One mailbox, one owner: the legacy connection is never copied to a
+      // second organization.
+      expect((again.prepare("SELECT COUNT(*) AS n FROM organization_mail_connections").get() as { n: number }).n).toBe(1);
       expect(again.prepare("SELECT value FROM settings WHERE key = 'from_name'").get()).toBeUndefined();
     } finally {
       again.close();
@@ -401,7 +418,7 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
     const newer = path.join(os.tmpdir(), `ppr-p07-newer-${process.pid}.db`);
     fs.rmSync(newer, { force: true });
     const db2: Database.Database = new (require("better-sqlite3"))(newer);
-    db2.pragma("user_version = 3");
+    db2.pragma("user_version = 4");
     db2.close();
     expect(() => openDb(newer)).toThrow(/newer version/i);
     fs.rmSync(newer, { force: true });

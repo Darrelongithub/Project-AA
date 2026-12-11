@@ -85,14 +85,16 @@ A quoted reference is not sufficient to disclose a case to an unverified sender.
 
 ### Gmail and Gemini
 
-The default mode is `MODE=mock`; external services are not contacted in that mode. Gmail setup is performed by an administrator in **Settings → Connections**. The product's Gmail operations require only these OAuth scopes:
+The default mode is `MODE=mock`; external services are not contacted in that mode. Every institution connects **its own** mailbox from **its own** Settings → Connections: its address, its OAuth client secret and refresh token (encrypted at rest), its sync state and its sender. An installation-wide `GOOGLE_CLIENT_ID`/`SECRET` may supply the OAuth *client* only — never a mailbox or a refresh token. There is no shared/head-office mailbox. The product's Gmail operations require only these OAuth scopes:
 
 - `https://www.googleapis.com/auth/gmail.readonly`
 - `https://www.googleapis.com/auth/gmail.send`
 
 Do **not** grant `gmail.modify`: the application does not delete, label, move, or mark mail as read. No Gmail or Gemini endpoint has been exercised against a real account as part of the repository's automated checks. See the pilot checklist in [`BUGS.md`](BUGS.md#real-mail-pilot-unverified).
 
-Gmail and Gemini credentials are stored in the organization-scoped `secrets` table rather than the rendered/exportable settings bag. The Gemini API key is installation-wide, is managed through **Settings → Connections**, and is read only from that secret store; `GEMINI_API_KEY` environment values are not used. Headless CLI tools read the same database secret. `GEMINI_MODEL` remains an optional, non-secret model-name override. Do not put credentials into source control or chat.
+Mailbox credentials live in `organization_mail_connections` and other secrets in `secrets` — never in the rendered/exportable settings bag — and are stored as versioned AES-256-GCM values (`v1.<keyId>.<payload>`) when `SECRETS_ENCRYPTION_KEY` is set, which a live deployment must do. `npm run secrets:encrypt` migrates legacy plaintext rows and a legacy single mailbox. Backups are encrypted separately with `BACKUP_ENCRYPTION_KEY`; see [`docs/deploy-recipe.md`](docs/deploy-recipe.md).
+
+The Gemini (document AI) key is installation-wide and managed in the **platform console** by a platform operator — being organization 1 grants nothing. It is read only from the secret store; `GEMINI_API_KEY` environment values are not used. `GEMINI_MODEL` remains an optional, non-secret model-name override. Do not put credentials into source control or chat.
 
 ## Architecture and limits
 
@@ -107,7 +109,7 @@ Gmail and Gemini credentials are stored in the organization-scoped `secrets` tab
 
 ## First run
 
-A fresh database contains no organization, staff account, case, contact, or seeded workflow. Setup creates the first organization and its administrator; there is no default `admin/admin123` account.
+A fresh database contains no organization, staff account, case, contact, or seeded workflow. Setup creates the first organization and its administrator; there is no default `admin/admin123` account. That first administrator is also the installation's **platform operator** and can open `/platform` (provision further institutions, suspend/reactivate them, see connection and subscription health). Operators are a separate capability from an institution's own `admin` role and can never be granted by a tenant administrator. On an installation created before the platform console existed, promote an existing administrator once with `npm run platform:grant -- <username>` (or `PLATFORM_ADMIN_USERNAME=<username>` for one boot).
 
 Requirements: Node.js ≥22.13 and the platform's native build prerequisites for any packages that need compiling. On supported Linux, the setup script installs the build toolchain and project dependencies:
 
@@ -133,6 +135,21 @@ Opening an older database invokes the declared storage migration transactionally
 ### Reverse proxy deployment
 
 When deployed behind exactly one trusted reverse proxy, set `TRUST_PROXY=1` so Express uses the expected forwarded client address for request/rate-limit handling. Under HTTPS, set `COOKIE_SECURE=1` so session cookies are `Secure`. Do not enable proxy trust unless the network topology is controlled; forwarding headers from an untrusted client must not be treated as authoritative.
+
+## Production readiness
+
+The infrastructure audit and the remediation applied afterwards are documented in
+[`docs/production-readiness-audit-2026-12.md`](docs/production-readiness-audit-2026-12.md) and
+[`docs/production-readiness-audit-2026-12-changes.md`](docs/production-readiness-audit-2026-12-changes.md).
+Read them before selling to a second institution. Per-institution mailboxes and senders, held
+(operator-reviewed) unattributable mail, encrypted credentials, encrypted off-site backups with failure
+alerts and an isolated restore drill are implemented and tested; live Gmail, Paystack and any real
+deployment remain **unverified** here. The tenant and operational guarantees are stated in
+[`docs/tenant-isolation-and-operations.md`](docs/tenant-isolation-and-operations.md).
+
+`GET /healthz` performs a real database probe and answers 503 when the database is unavailable; boot logs
+`config_*` findings for unsafe configuration and refuses to start when a setting cannot work. `SIGTERM`
+drains in-flight requests and closes SQLite before exit.
 
 ## Optional demo organization
 

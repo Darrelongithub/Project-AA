@@ -1,6 +1,8 @@
 /**
- * `npm run backup` — consistent SQLite snapshot, encrypted at rest, optionally
- * copied to a dedicated rclone off-host prefix, and pruned by retention policy.
+ * `npm run backup` — a consistent encrypted SQLite snapshot, optionally copied
+ * to a dedicated rclone off-host prefix, then pruned by the approved retention.
+ * The database contains all customer cases and documents; plaintext backups
+ * are never written or retained.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -8,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { loadConfig } from "../config";
 import { openDb } from "../db/db";
+import { alertBackupFailure, alertBackupSuccess } from "../db/backupAlerts";
 import { pruneLocalBackups } from "../ops/backupRetention";
 import { encryptBackupFile, parseBackupEncryptionKey, type BackupFileManifest } from "../util/backupCrypto";
 
@@ -15,6 +18,7 @@ const cfg = loadConfig();
 const dbFile = path.resolve(cfg.dbPath);
 const outDir = path.resolve(process.env.BACKUP_DIR || "./backups");
 const production = process.env.NODE_ENV === "production" || process.env.BILLING_ENFORCEMENT === "enforce";
+const alertLog = path.join(outDir, "backup-alerts.log");
 
 function atomicJson(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -23,8 +27,18 @@ function atomicJson(file: string, value: unknown): void {
   try {
     fs.writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`, "utf8");
     fs.fsyncSync(fd);
-  } finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch { /* best effort */ }
+    throw error;
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch { /* best effort */ }
+    throw error;
+  }
 }
 
 function retentionDays(): number {
@@ -63,8 +77,11 @@ async function main(): Promise<void> {
   const remoteBase = dedicatedRemoteTarget();
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
   const outDirStat = fs.lstatSync(outDir);
-  if (!outDirStat.isDirectory() || outDirStat.isSymbolicLink()) throw new Error("Backup output path must be a private directory, not a symlink.");
+  if (!outDirStat.isDirectory() || outDirStat.isSymbolicLink()) {
+    throw new Error("Backup output path must be a private directory, not a symlink.");
+  }
   fs.chmodSync(outDir, 0o700);
+
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const baseName = `email-sorter-${stamp}.sqlite`;
   const plaintextPath = path.join(outDir, `.${baseName}.${process.pid}.tmp`);
@@ -79,10 +96,17 @@ async function main(): Promise<void> {
     try { await db.backup(plaintextPath); }
     finally { process.umask(priorUmask); }
     fs.chmodSync(plaintextPath, 0o600);
-    db.close(); db = undefined;
+    db.close();
+    db = undefined;
+
     const encrypted: BackupFileManifest = await encryptBackupFile(plaintextPath, encryptedPath, key);
     const manifest = { ...encrypted, completed_at: new Date().toISOString(), encrypted: true };
-    atomicJson(manifestPath, manifest);
+    try {
+      atomicJson(manifestPath, manifest);
+    } catch (error) {
+      try { fs.unlinkSync(encryptedPath); } catch { /* do not leave an unusable partial backup */ }
+      throw error;
+    }
     const size = fs.statSync(encryptedPath).size;
 
     let offsiteCopied = false;
@@ -102,8 +126,10 @@ async function main(): Promise<void> {
       // applies the same age window to encrypted files and their sidecars.
       const remoteRetentionOk = rclone(["delete", "--min-age", `${keepDays}d`, remoteBase]);
       retentionOk = retentionOk && remoteRetentionOk;
-      if (!remoteRetentionOk) console.error("backup: remote retention command failed; inspect the private operator logs.");
-    } else if (production) retentionOk = false;
+      if (!remoteRetentionOk) console.error("backup: remote retention command failed; inspect private operator logs.");
+    } else if (production) {
+      retentionOk = false;
+    }
 
     atomicJson(path.join(outDir, "last-success.json"), {
       completed_at: new Date().toISOString(),
@@ -114,7 +140,12 @@ async function main(): Promise<void> {
       retention_days: keepDays,
     });
     console.log(`backup: encrypted SQLite snapshot written (${(size / 1024).toFixed(0)} KB); off-host=${offsiteCopied ? "confirmed" : "not confirmed"}; retention=${retentionOk ? "ok" : "needs attention"}`);
-    if (production && (!offsiteCopied || !retentionOk)) process.exitCode = 1;
+    if (production && (!offsiteCopied || !retentionOk)) {
+      alertBackupFailure("Encrypted snapshot is local, but required off-host copy or retention was not confirmed.", alertLog);
+      process.exitCode = 1;
+    } else {
+      alertBackupSuccess(encryptedPath, size);
+    }
   } finally {
     try { db?.close(); } catch { /* closed if backup completed */ }
     try { fs.unlinkSync(plaintextPath); } catch { /* remove sensitive plaintext snapshot */ }
@@ -122,6 +153,8 @@ async function main(): Promise<void> {
 }
 
 main().catch(() => {
-  console.error("backup: failed. No unencrypted backup was retained; inspect the private operator logs and run readiness.");
+  const safeMessage = "Backup failed; inspect private operator logs. No plaintext backup was retained.";
+  console.error(`backup: ${safeMessage}`);
+  alertBackupFailure(safeMessage, alertLog);
   process.exitCode = 1;
 });

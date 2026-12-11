@@ -2,8 +2,15 @@
  * `npm run serve` — the staff web console + public status page.
  *
  * In mock mode it runs fully offline (no Gmail/Gemini needed).
- * In live mode with Gmail configured it ALSO polls Gmail All Mail every 60s,
- * so archived and new intake emails flow into the dashboard automatically.
+ * In live mode every organization with its own connected mailbox is polled
+ * every 60 s, each through that organization's OWN credentials, and each with
+ * its own lock and its own last-sync state.
+ *
+ * There is no installation-wide mailbox any more. `MODE=live` with `GMAIL_*`
+ * in the environment is still supported for a single-customer deployment: the
+ * environment mailbox is attached to the organization that owns the install
+ * (the first organization) as that organization's connection — it is never a
+ * shared credential other tenants can borrow.
  */
 import { loadConfig } from "../config";
 import { envInt } from "../util/envnum";
@@ -12,37 +19,50 @@ import { Repo } from "../db/repo";
 import { seedDefaults } from "../db/seed";
 import { seedDemoOrganization } from "../db/demoOrg";
 import { seedDemoClearingOrganization } from "../db/demoClearing";
-import { buildAdapters, MockSender, type EmailSender, type PipelineContext, type SendExtras } from "../pipeline/adapters";
-import { GmailClient } from "../ingestion/gmailClient";
+import { buildAdapters, MockSender, type EmailSender, type PipelineContext } from "../pipeline/adapters";
 import { GmailSender } from "../ingestion/sender";
-import { ingestNewEmails } from "../ingestion";
-import { missingGmailCredentials, resolveLookbackDays } from "../ingestion/sync";
+import {
+  backfillOrganizationMailbox,
+  ConnectionLocks,
+  missingConnectionParts,
+  syncAllMailboxes,
+  syncOrganizationMailbox,
+  testOrganizationConnection,
+  type ConnectionSyncDeps,
+  type ConnectionSyncResult,
+} from "../ingestion/connections";
 import { createApp, runEscalationSweep } from "../web/server";
 import { onceAtATime } from "../util/once";
 import { log, logField } from "../util/log";
 import { runBillingSweep } from "../billing/service";
+import { describeFinding, preflight } from "../util/preflight";
 
-/** Forwards to a swappable inner sender so Gmail can connect without a restart. */
-class DelegatingSender implements EmailSender {
-  constructor(public inner: EmailSender) {}
-  async send(to: string, subject: string, body: string, threadId: string, extras?: SendExtras): Promise<void> {
-    await this.inner.send(to, subject, body, threadId, extras);
-  }
-  /** Follows the inner sender: connecting Gmail from Settings flips this. */
-  get delivers(): boolean { return this.inner.delivers === true; }
-}
+/** Is this process a restore drill? Then it must never reach the outside. */
+const restoreDrill = process.env.RESTORE_DRILL === "1";
 
-/** Credentials entered in Settings, when a complete DB-managed connection exists. */
-type GmailConnectionConfig = { address: string; clientId: string; clientSecret: string; refreshToken: string };
+/**
+ * Environment credentials, when the deployment supplies one mailbox there.
+ *
+ * These are NOT a shared installation sender: they are adopted as the FIRST
+ * organization's own connection on boot, and only when that organization has
+ * none of its own. A customer's saved connection always wins.
+ */
+type EnvMailbox = { address: string; clientId: string; clientSecret: string; refreshToken: string };
 
-export function gmailFromSettings(repo: Repo): GmailConnectionConfig | null {
-  const address = repo.getSetting("gmail_address", "").trim();
-  const clientId = repo.getSetting("gmail_client_id", "").trim();
-  const clientSecret = repo.getSecret("gmail_client_secret").trim();
-  const refreshToken = repo.getSecret("gmail_refresh_token").trim();
-  return address && clientId && clientSecret && refreshToken
-    ? { address, clientId, clientSecret, refreshToken }
-    : null;
+function adoptEnvironmentMailbox(repo: Repo, env: EnvMailbox): number | null {
+  const owner = repo.listOrganizations()[0]?.id;
+  if (!owner) return null;
+  const existing = repo.getMailConnection(owner);
+  if (existing?.refresh_token.trim() && existing.client_id.trim()) return null; // never overwrite a saved connection
+  repo.saveMailConnection(owner, {
+    address: env.address,
+    clientId: env.clientId,
+    clientSecret: env.clientSecret,
+    refreshToken: env.refreshToken,
+  });
+  repo.audit(null, "system", "mail_connection_from_environment",
+    `organization ${owner}: the environment mailbox (${logField(env.address, 120)}) was adopted as this organization's connection`);
+  return owner;
 }
 
 async function main(): Promise<void> {
@@ -56,6 +76,28 @@ async function main(): Promise<void> {
     catch { /* best effort when the database itself is part of the failure */ }
   });
   seedDefaults(repo, { live: cfg.mode === "live" });
+
+  // BOOT CHECKS: configuration problems that are silent at runtime become log
+  // lines here. Only impossible combinations stop the boot.
+  const findings = preflight(process.env);
+  for (const finding of findings) log(describeFinding(finding), finding.level === "error" ? "error" : "warn");
+  if (findings.some((finding) => finding.level === "error")) {
+    log("serve: refusing to start with an invalid configuration (see the config_* lines above)", "error");
+    process.exit(1);
+  }
+
+  // BOOTSTRAP: installations that predate the platform console have no
+  // operator. PLATFORM_ADMIN_USERNAME names an existing administrator once;
+  // after that the role is managed in the console.
+  const bootstrapUsername = (process.env.PLATFORM_ADMIN_USERNAME ?? "").trim();
+  if (bootstrapUsername && repo.platformAdminCount() === 0) {
+    if (repo.bootstrapPlatformAdmin(bootstrapUsername)) {
+      repo.audit(null, "system", "platform_admin_granted", `${bootstrapUsername} (PLATFORM_ADMIN_USERNAME)`);
+      log(`serve: "${bootstrapUsername}" promoted to platform administrator (no operator existed)`);
+    } else {
+      log(`serve: PLATFORM_ADMIN_USERNAME names no account ("${bootstrapUsername}")`, "warn");
+    }
+  }
   // DEMO: opt-in second organization, seeded alongside Organization #1.
   if (process.env.SEED_DEMO_ORG === "1") {
     const demo = seedDemoOrganization(repo);
@@ -67,123 +109,134 @@ async function main(): Promise<void> {
     log(`serve: demo clearing organization #${clearing.organizationId} ${clearing.created ? "seeded" : "present"}`);
   }
 
-  // Keep track of where the active client came from. An environment-only
-  // deployment deliberately has no Gmail rows in SQLite; that must not look
-  // like a Settings disconnect on the first poll.
-  let gmail: GmailClient | null = null;
-  let gmailSource: "env" | "settings" | null = null;
-  if (cfg.mode === "live" && cfg.gmail && repo.getSetting("gmail_disabled", "") !== "1") {
-    gmail = new GmailClient(cfg.gmail);
-    gmailSource = "env";
-    log("serve: live mode — Gmail ingestion enabled from environment");
-  } else {
-    // Gmail can still be connected later from Settings → Connections.
-    log("serve: no Gmail/Gemini connected yet — set them up under Settings → Connections.");
+  const envSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || undefined;
+  if (cfg.mode === "live" && cfg.gmail) {
+    const owned = adoptEnvironmentMailbox(repo, cfg.gmail);
+    if (owned !== null) log(`serve: live mode — environment mailbox attached to organization #${owned}`);
+    else if (repo.getMailConnection(repo.listOrganizations()[0]?.id ?? 0)) log("serve: a saved connection exists — the environment mailbox was not adopted");
+    else log("serve: no organization exists yet, so the environment mailbox has no owner; connect mail after first-run setup", "warn");
   }
-  const sender = new DelegatingSender(gmail ? new GmailSender(gmail) : new MockSender());
 
+  // ONE sender for every organization: it resolves the tenant's OWN connection
+  // per send and refuses when that tenant has none. A restore drill gets the
+  // recording sender instead, so a restored copy can never mail a customer.
+  const sender: EmailSender = restoreDrill ? new MockSender() : new GmailSender({ repo, envSecret });
   const adapters = buildAdapters(cfg, sender, repo);
   const ctx: PipelineContext = { repo, adapters, jsonlPath: cfg.logToFile ? "./logs/decisions.jsonl" : undefined };
-  // One ingest pass, usable by BOTH the 60s poll and Configuration → "Sync now".
-  const runSyncOnce = async (backfillDays?: number): Promise<Error | null> => {
-    try {
-      const fromSettings = gmailFromSettings(repo);
-      const settingsDisabled = repo.getSetting("gmail_disabled", "") === "1";
 
-      // Settings credentials take precedence when present. If they are absent,
-      // preserve a valid environment client: MODE=live + GMAIL_* is a fully
-      // supported infrastructure-as-code deployment and normally has no DB
-      // rows at all. The old `gmail && !fromSettings` branch tore that client
-      // down on the first poll and silently replaced it with MockSender.
-      if (fromSettings && !settingsDisabled && (!gmail || gmailSource !== "settings")) {
-        gmail = new GmailClient(fromSettings);
-        gmailSource = "settings";
-        sender.inner = new GmailSender(gmail);
-        log(`serve: Gmail connected via Settings (${logField(fromSettings.address)}) — live sorting enabled`);
-      } else if ((!fromSettings || settingsDisabled) && gmailSource === "settings") {
-        log(`serve: Gmail disconnected via Settings — live fetching stopped`);
-        gmail = null;
-        gmailSource = null;
-        sender.inner = new MockSender();
-      } else if (settingsDisabled && gmailSource === "env") {
-        // An explicit Settings disconnect can pause an env-configured client
-        // for the lifetime of this process without deleting its env secret.
-        gmail = null;
-        gmailSource = null;
-        sender.inner = new MockSender();
-        log("serve: Gmail paused by Settings — live fetching stopped");
-      }
-      if (!gmail) {
-        const missing = missingGmailCredentials(repo);
-        return new Error(
-          missing.length
-            ? `Gmail is not connected — missing: ${missing.join(", ")} (Settings → Connections)`
-            : "Gmail is not connected (Settings → Connections)."
-        );
-      }
-      const opts = { autoMissingDocsEmails: cfg.autoMissingDocsEmails, autoStatusAnswers: cfg.autoStatusAnswers };
-      // The window is re-read every pass: Settings changes apply without a
-      // restart, and a backfill pass covers a deeper one-shot window.
-      const lookback = backfillDays ?? resolveLookbackDays(repo, cfg.ingestLookbackDays);
-      await ingestNewEmails(gmail, ctx, lookback, opts);
-      repo.setSetting("gmail_last_sync_at", new Date().toISOString());
-      repo.setSetting("gmail_last_error", "");
-      return null;
-    } catch (e) {
-      const err = e as Error;
-      log(`ingest poll failed: ${logField(err.message)}`, "error");
-      try { repo.setSetting("gmail_last_error", err.message.slice(0, 300)); } catch { /* best-effort */ }
-      return err;
+  const locks = new ConnectionLocks();
+  const deps: ConnectionSyncDeps = { repo, ctx, envSecret, locks };
+  const pipelineOptions = { autoMissingDocsEmails: cfg.autoMissingDocsEmails, autoStatusAnswers: cfg.autoStatusAnswers };
+
+  // One poll across every connected organization. Per-connection locks mean a
+  // manual sync for one tenant never waits on another tenant's poll, and a
+  // failing mailbox is reported on its own connection without stopping the rest.
+  const pollAll = async (): Promise<Error | null> => {
+    const results = await syncAllMailboxes(deps);
+    const failed = results.filter((result) => result.error);
+    if (failed.length) {
+      log(`serve: ${failed.length} mailbox connection(s) failed this pass`, "error");
+      return failed[0].error;
     }
+    return null;
   };
-  const testGmail = async (): Promise<Error | null> => {
-    try {
-      const active = gmail ?? (() => {
-        const fromSettings = gmailFromSettings(repo);
-        return fromSettings ? new GmailClient(fromSettings) : cfg.gmail ? new GmailClient(cfg.gmail) : null;
-      })();
-      if (!active) return new Error("Gmail is not configured in the environment or Settings.");
-      await active.listRecentMessageIds(1, { perPage: 1, maxPages: 1 });
-      return null;
-    } catch (e) {
-      return e as Error;
+
+  // Overlap guard for the WHOLE tick (per-connection locks are inside it): a
+  // slow pass must never let the next 60 s tick stack a second pass on top.
+  const guardedPoll = onceAtATime(pollAll);
+
+  /** Settings → "Sync now" for the acting administrator's own organization. */
+  const syncOne = async (organizationId: number): Promise<{ ran: boolean; result: Error | null }> => {
+    if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
+    if (!repo.getMailConnection(organizationId)) {
+      return { ran: true, result: new Error("No mailbox is connected for this organization yet.") };
     }
+    const result: ConnectionSyncResult = await syncOrganizationMailbox(deps, organizationId, { pipelineOptions });
+    return { ran: result.ran, result: result.error };
   };
-  // Overlap guard: a slow pass (OCR / vision latency) must never let the
-  // next 60 s tick stack a second pass on top — both would process the same
-  // message ids. Overlapped ticks are skipped, not queued.
-  const guardedSync = onceAtATime(runSyncOnce);
+
+  /** Settings → "Pull older mail" for the acting administrator's own organization. */
+  const backfillOne = async (organizationId: number, days: number): Promise<{ ran: boolean; result: Error | null }> => {
+    if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
+    const result = await backfillOrganizationMailbox(deps, organizationId, days, { pipelineOptions });
+    return { ran: result.ran, result: result.error };
+  };
+
   const app = createApp({
     repo,
     ctx,
-    gmailSync: guardedSync,
-    gmailBackfill: guardedSync,
-    gmailConfigured: cfg.mode === "live" && Boolean(cfg.gmail),
+    organizationSync: syncOne,
+    organizationBackfill: backfillOne,
+    organizationConnectionTest: (organizationId: number) => (restoreDrill
+      ? Promise.resolve({ ok: false, error: new Error("Restore drill: live mailbox polling is disabled."), messageCount: 0 })
+      : testOrganizationConnection({ repo, envSecret }, organizationId)),
+    gmailConfigured: cfg.mode === "live",
     gmailAddress: cfg.gmail?.address,
-    gmailTest: testGmail,
   });
 
   const port = cfg.port;
-  app.listen(port, "0.0.0.0", () => {
+  const server = app.listen(port, "0.0.0.0", () => {
     log(`serve: listening on http://0.0.0.0:${port}`);
-    if (sender.delivers !== true) {
+    if (restoreDrill) {
       log(
-        "serve: MAIL IS NOT CONNECTED — automated replies are held as queued drafts and NOT delivered. " +
-        "Connect Gmail under Settings → Connections (or set MODE=live with GMAIL_* credentials).",
+        "serve: RESTORE DRILL — outbound mail is recorded only, mailbox polling is disabled and billing is disabled. " +
+        "Do not use this process to serve customers.",
+        "warn",
+      );
+    }
+    const anyConnection = repo.listMailConnections().some((connection) => connection.refresh_token.trim() && connection.address.trim());
+    if (!anyConnection) {
+      log(
+        "serve: MAIL IS NOT CONNECTED for any organization — automated replies are held as queued drafts and NOT delivered. " +
+        "Each organization connects its own mailbox under Settings → Connections.",
         "warn"
       );
+    } else {
+      const connected = repo.listMailConnections()
+        .filter((connection) => connection.refresh_token.trim() && connection.address.trim())
+        .map((connection) => `#${connection.organization_id} (${logField(connection.address, 80)})`);
+      log(`serve: ${connected.length} mailbox connection(s) will be polled: ${connected.join(", ")}`);
     }
     log(`serve: staff console → /login — on a fresh install you name your organization and create the administrator account on first visit`);
     log(`serve: a fresh workspace is empty — configure case types, checklists and rules before connecting mail`);
   });
 
+  // GRACEFUL SHUTDOWN: stop accepting work, let in-flight requests finish,
+  // then close the database so a deploy cannot leave a write half-applied or
+  // a WAL checkpoint pending. A hard timeout guarantees the supervisor can
+  // still replace a wedged process.
+  let closing = false;
+  const shutdown = (signal: string): void => {
+    if (closing) return;
+    closing = true;
+    log(`serve: ${signal} received — draining`);
+    const force = setTimeout(() => {
+      log("serve: drain timed out — forcing exit", "warn");
+      process.exit(1);
+    }, 15_000);
+    force.unref();
+    server.close(() => {
+      try {
+        repo.db.close();
+      } catch (error) {
+        log(`serve: database close failed: ${logField((error as Error).message)}`, "warn");
+      }
+      clearTimeout(force);
+      log("serve: stopped cleanly");
+      process.exit(0);
+    });
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+
   // Escalation sweep every 5 minutes (feature 29). The window is re-read
-  // each sweep so Settings changes apply without a restart.
+  // each sweep per organization, so one customer's target hours never move
+  // another customer's clock.
   setInterval(() => {
     try {
       // A corrupt setting must not poison the sweep's audit trail (NaN window).
-      const escalationHours = envInt(repo.getSetting("escalation_hours", "8"), 8);
-      runEscalationSweep(repo, escalationHours);
+      const fallback = envInt(process.env.ESCALATION_HOURS, 8);
+      runEscalationSweep(repo, fallback);
     } catch (e) {
       log(`escalation sweep failed: ${logField((e as Error).message)}`, "error");
     }
@@ -191,26 +244,45 @@ async function main(): Promise<void> {
 
   // Follow-up ladder sweep every 2 minutes (v3 feature 13).
   const { runFollowUpSweep } = await import("../followups");
-  setInterval(() => {
-    runFollowUpSweep(repo, ctx).catch((e) =>
-      log(`followup sweep failed: ${logField((e as Error).message)}`, "error")
-    );
-  }, 2 * 60_000);
+  if (!restoreDrill) {
+    setInterval(() => {
+      runFollowUpSweep(repo, ctx).catch((e) =>
+        log(`followup sweep failed: ${logField((e as Error).message)}`, "error")
+      );
+    }, 2 * 60_000);
+  }
 
   // Paystack renewals and card-verification refunds are reconciled every minute.
   // A single-flight guard prevents duplicate sweeps in this process; provider
   // references/idempotency keys also make process restarts safe.
   const billingSweep = onceAtATime(async () => { await runBillingSweep(repo); });
   const runBilling = (): void => {
+    if (restoreDrill) return; // a restored environment must not initiate charges
     void billingSweep().catch(() => log("billing sweep failed; pending items will be retried", "error"));
   };
-  runBilling();
-  setInterval(runBilling, 60_000);
+  if (!restoreDrill) {
+    runBilling();
+    setInterval(runBilling, 60_000);
+  } else {
+    log("serve: restore drill — billing sweep disabled");
+  }
 
-  // Live inbox polling. Runs always: if Gmail gets connected from Settings
-  // while the server is up, the next tick picks it up — no restart needed.
-  await guardedSync();
-  setInterval(() => { void guardedSync(); }, 60_000);
+  // Live inbox polling, one connection at a time inside the pass. Runs always
+  // (apart from a restore drill): a mailbox connected from Settings is picked
+  // up by the next tick, no restart needed.
+  if (!restoreDrill) {
+    await guardedPoll();
+    setInterval(() => { void guardedPoll(); }, 60_000);
+  }
+
+  // Report which organizations are still missing part of their connection, so
+  // an operator can see a half-configured tenant without opening the console.
+  for (const connection of repo.listMailConnections()) {
+    const missing = missingConnectionParts(connection, { clientSecret: envSecret });
+    if (missing.length && connection.address.trim()) {
+      log(`serve: organization #${connection.organization_id} mailbox is incomplete — missing: ${missing.join(", ")}`, "warn");
+    }
+  }
 }
 
 main().catch((e) => {

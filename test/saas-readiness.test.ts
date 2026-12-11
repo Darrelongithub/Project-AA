@@ -247,7 +247,7 @@ describe("onboarding progress and handlers", () => {
     const session = await boot(repo);
     const health = await fetch(`${session.base}/healthz`);
     expect(health.status).toBe(200);
-    expect(await health.json()).toEqual({ ok: true });
+    expect(await health.json()).toMatchObject({ ok: true, database: "ok" });
     const page = await (await fetch(`${session.base}/onboarding`, { headers: { cookie: session.cookie } })).text();
     expect(page).toContain("Getting started");
     expect(page).toContain("Run a test submission");
@@ -396,20 +396,20 @@ describe("data preservation", () => {
       subject: "Recent parked subject", body: "Recent body", category: "other", auto: 0,
       at: new Date().toISOString(),
     });
-    repo.recordDeadLetter({ message_id: "parked-old", subject: "retry subject", from_addr: "old-sender@example.test", error: "temporary retry" });
-    expect(repo.claimProcessed("parked-old", "parked-thread")).toBe(true);
+    repo.recordDeadLetter({ organizationId: orgId, demo: 0, message_id: "parked-old", subject: "retry subject", from_addr: "old-sender@example.test", error: "temporary retry" });
+    expect(repo.claimProcessed("parked-old", "parked-thread", orgId)).toBe(true);
     const deadLetterBefore = repo.db.prepare("SELECT * FROM dead_letters WHERE message_id='parked-old'").get();
     const cutoff = "2026-01-01T00:00:00.000Z";
-    expect(repo.dueUnlinkedEmails(cutoff).map((email) => email.id)).toContain(oldId);
-    expect(repo.dueUnlinkedEmails(cutoff).map((email) => email.id)).not.toContain(recentId);
+    expect(repo.dueUnlinkedEmails(orgId, cutoff).map((email) => email.id)).toContain(oldId);
+    expect(repo.dueUnlinkedEmails(orgId, cutoff).map((email) => email.id)).not.toContain(recentId);
 
-    expect(() => repo.archiveAndDeleteDueUnlinkedEmail(oldId, cutoff, 730, () => {
+    expect(() => repo.archiveAndDeleteDueUnlinkedEmail(oldId, orgId, cutoff, 730, () => {
       throw new Error("simulated archive disk failure");
     })).toThrow("simulated archive disk failure");
     expect(repo.db.prepare("SELECT body FROM emails WHERE id=?").get(oldId)).toEqual({ body: "Old parked message body" });
 
     let archive: RetentionEmailArchiveRecord | undefined;
-    expect(repo.archiveAndDeleteDueUnlinkedEmail(oldId, cutoff, 730, (record) => { archive = record; })).toBe(oldId);
+    expect(repo.archiveAndDeleteDueUnlinkedEmail(oldId, orgId, cutoff, 730, (record) => { archive = record; })).toBe(oldId);
     expect(archive?.archive_type).toBe("unlinked_email");
     expect(archive?.retention_days).toBe(730);
     expect((archive?.email as { body: string }).body).toBe("Old parked message body");
@@ -417,7 +417,7 @@ describe("data preservation", () => {
     expect(repo.db.prepare("SELECT id FROM emails WHERE id=?").get(oldId)).toBeUndefined();
     expect(repo.db.prepare("SELECT id FROM emails WHERE id=?").get(recentId)).toEqual({ id: recentId });
     expect(repo.db.prepare("SELECT * FROM dead_letters WHERE message_id='parked-old'").get()).toEqual(deadLetterBefore);
-    expect(repo.isProcessed("parked-old")).toBe(true);
+    expect(repo.isProcessed("parked-old", orgId)).toBe(true);
     repo.db.close();
   });
 
@@ -489,17 +489,17 @@ describe("data preservation", () => {
     expect(demoNotifications).not.toContain("TENANT-CASE-NOTIFICATION");
     expect(repo.unreadCount(tenantStaffId, 0, repo.caseScopeFor(liveStaff))).toBe(3);
     expect(repo.unreadCount(demoStaffId, 1, repo.caseScopeFor(demoStaff))).toBe(3);
-    const liveDeadLetter = repo.parkDeadLetter({ message_id: "live-dead-letter", subject: "LIVE-PARKED-MAIL", from_addr: "live@example.test", error: "live issue", organization_id: orgId, demo: 0 });
-    const demoDeadLetter = repo.parkDeadLetter({ message_id: "demo-dead-letter", subject: "DEMO-PARKED-MAIL", from_addr: "demo@example.test", error: "demo issue", organization_id: orgId, demo: 1 });
-    const foreignDeadLetter = repo.parkDeadLetter({ message_id: "foreign-dead-letter", subject: "FOREIGN-PARKED-MAIL", from_addr: "foreign@example.test", error: "foreign issue", organization_id: foreignOrgId, demo: 0 });
+    const liveDeadLetter = repo.parkDeadLetter({ organizationId: orgId, message_id: "live-dead-letter", subject: "LIVE-PARKED-MAIL", from_addr: "live@example.test", error: "live issue", demo: 0 });
+    const demoDeadLetter = repo.parkDeadLetter({ organizationId: orgId, message_id: "demo-dead-letter", subject: "DEMO-PARKED-MAIL", from_addr: "demo@example.test", error: "demo issue", demo: 1 });
+    const foreignDeadLetter = repo.parkDeadLetter({ organizationId: foreignOrgId, message_id: "foreign-dead-letter", subject: "FOREIGN-PARKED-MAIL", from_addr: "foreign@example.test", error: "foreign issue", demo: 0 });
     expect(repo.listDeadLetters(true, orgId, 0).map((row) => row.id)).toEqual([liveDeadLetter.id]);
     expect(repo.listDeadLetters(true, orgId, 1).map((row) => row.id)).toEqual([demoDeadLetter.id]);
     expect(repo.getDeadLetter(foreignDeadLetter.id, orgId, 0)).toBeUndefined();
     recordMailboxConnection(repo.db, orgId, "export-mailbox@example.test");
     recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "export-test", model: "test-model", inputBytes: 12 });
     repo.createStaff("export-user", "Export User", hashPassword("safe-pass-123"), "user", false, orgId);
-    repo.setSecret("gmail_refresh_token", "provider-secret-must-not-export");
-    repo.setSecret("webhook_ingest_key", "webhook-secret-must-not-export");
+    repo.setSecret("gmail_refresh_token", "provider-secret-must-not-export", orgId);
+    repo.setSecret("webhook_ingest_key", "webhook-secret-must-not-export", orgId);
     const session = await boot(repo);
     const billingPage = await (await fetch(`${session.base}/billing`, { headers: { cookie: session.cookie } })).text();
     expect(billingPage).toContain("Plan usage");

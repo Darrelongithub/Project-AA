@@ -23,6 +23,9 @@ describe("notifications follow an admin's active organization", () => {
     seedDefaults(repo);
     const home = repo.createOrganization({ name: "Head Office" });
     const tenant = repo.createOrganization({ name: "Switched Tenant" });
+    // Cross-organization switching is a platform-owner action, never a normal
+    // customer-admin permission. Name the head office before the login session.
+    repo.setSetting("primary_organization_id", String(home.id));
     repo.createStaff("switch-admin", "Switching Admin", hashPassword("switch-pass-123"), "admin", false, home.id);
     const homeCase = repo.createCase({ emailAddress: "home@example.test", threadId: "home-thread", organizationId: home.id });
     const tenantCase = repo.createCase({ emailAddress: "tenant@example.test", threadId: "tenant-thread", organizationId: tenant.id });

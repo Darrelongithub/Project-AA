@@ -1018,13 +1018,22 @@ describe("I9 — enforcement gate allows paid/observe non-admin staff, exempts r
     const apiRes = await fetch(`${base}/api/search?q=test`, { headers: { cookie: admin2.cookie }, redirect: "manual" });
     expect(apiRes.status).toBe(402);
 
-    // Multi-org admin switched into unpaid Org 2 is NOT trapped — can switch back to paid Org 1.
+    // A tenant admin has no switching capability at all now: the route answers
+    // 403 (not a billing 402, and no cross-tenant hop).
     const toOrg2 = await fetch(`${base}/org/switch`, {
       method: "POST", redirect: "manual",
       headers: { cookie: admin1.cookie, "content-type": "application/x-www-form-urlencoded" },
       body: `_csrf=${encodeURIComponent(admin1.csrf)}&organization_id=${org2.id}`,
     });
-    expect(toOrg2.status).toBe(302);
+    expect(toOrg2.status).toBe(403);
+    // A platform operator can switch, including into an unpaid org and back.
+    repo.setPlatformAdmin(repo.getStaffByUsername("admin1")!.id, true);
+    const operatorSwitch = await fetch(`${base}/org/switch`, {
+      method: "POST", redirect: "manual",
+      headers: { cookie: admin1.cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: `_csrf=${encodeURIComponent(admin1.csrf)}&organization_id=${org2.id}`,
+    });
+    expect(operatorSwitch.status).toBe(302);
     const backToOrg1 = await fetch(`${base}/org/switch`, {
       method: "POST", redirect: "manual",
       headers: { cookie: admin1.cookie, "content-type": "application/x-www-form-urlencoded" },

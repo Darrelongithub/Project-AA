@@ -391,7 +391,7 @@ describe("web console v3", () => {
 
   it("draft-first mode holds the reply and staff can approve it (features 16, 17)", async () => {
     const { cookie, csrf } = await login();
-    repo.setAutomationMode("document_submission", "draft");
+    repo.setAutomationMode("document_submission", "draft", 1);
     const res = mustProcessed(await processEmail(
       {
         id: "web-held-1", threadId: "web-held-t", from: "held@example.org", fromName: "Held One",
@@ -420,7 +420,7 @@ describe("web console v3", () => {
     expect(send.status).toBe(302);
     expect(repo.queuedOutbox(a.id)).toBeUndefined();
     expect(repo.auditForApplicant(a.id).some((e) => e.event === "human_override")).toBe(true);
-    repo.setAutomationMode("document_submission", "auto");
+    repo.setAutomationMode("document_submission", "auto", 1);
   });
 
   it("automation settings endpoints persist modes and intake deadlines (features 17, 20, 21)", async () => {
@@ -432,7 +432,7 @@ describe("web console v3", () => {
       redirect: "manual",
     });
     expect(cat.status).toBe(302);
-    expect(repo.allAutomationConfig().find((r) => r.category === "complaint")?.mode).toBe("draft");
+    expect(repo.allAutomationConfig(1).find((r) => r.category === "complaint")?.mode).toBe("draft");
 
     const dl = await fetch(`${base}/settings/intake-deadline`, {
       method: "POST",
@@ -637,7 +637,9 @@ describe("production-readiness pass", () => {
 
   it("workspace branding is configurable and defaults to the organization's own name", async () => {
     const { cookie } = await login();
-    repo.setSetting("institution_name", "Test Cooperative");
+    // The name signed on mail is the ORGANIZATION's setting, not a shared key.
+    repo.setOrganizationSetting(1, "institution_name", "Test Cooperative");
+    repo.updateOrganization(1, { name: "Test Cooperative" });
     const home = await (await fetch(`${base}/`, { headers: { cookie } })).text();
     expect(home).toContain("Test Cooperative");
     const settings = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
@@ -646,23 +648,23 @@ describe("production-readiness pass", () => {
     expect(settings).toContain('name="institution_name"');
     // The sign-in screen names the organization row, not a bundled brand.
     const loginHtml = await (await fetch(`${base}/login`)).text();
-    expect(loginHtml).toContain("Example Service Cooperative");
+    expect(loginHtml).toContain("Test Cooperative");
     expect(loginHtml).not.toMatch(/riara/i);
-    repo.setSetting("institution_name", "Example Service Cooperative");
+    repo.setOrganizationSetting(1, "institution_name", "Example Service Cooperative");
   });
 
   it("settings page offers the Gmail connection card (moved out of Configuration)", async () => {
     const { cookie } = await login();
     // OR-4: ONE home for connections — Settings.
     const settings = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
-    expect(settings).toContain("Gmail connection");
+    expect(settings).toContain("Gmail mailbox");
     expect(settings).toContain("not connected");
     expect(settings).toContain('action="/settings/gmail/credentials"');
     expect(settings).toContain("Automation mode");
     // Configuration no longer hosts connection controls.
     const cfg = await (await fetch(`${base}/config?tab=replies`, { headers: { cookie } })).text();
     expect(cfg).not.toContain('action="/settings/gmail/credentials"');
-    expect(cfg).not.toContain("Gmail connection");
+    expect(cfg).not.toContain("Gmail mailbox");
   });
 
   it("the legacy course catalogue is gone — assignment is rule data on a case type", async () => {
@@ -781,7 +783,7 @@ describe("QA audit regressions", () => {
     const cfgPage = await (await fetch(`${base}/config?tab=replies`, { headers: { cookie } })).text();
     expect(cfgPage).not.toContain("TOP-SECRET-VALUE");
     // clean up
-    repo.setSetting("gmail_address", ""); repo.setSetting("gmail_client_id", ""); repo.setSetting("gmail_client_secret", "");
+    repo.clearGmailConnection(1);
   });
 
   it("an email containing only the case reference gets a factual status reply — drafted unless the tenant opted in", async () => {

@@ -1686,6 +1686,7 @@ export function layout(opts: {
     paletteLinks.push({ label: "Notices", hint: "alerts", href: "/#alerts", keys: "alerts notifications bell" });
     paletteLinks.push({ label: "Account", hint: "your profile", href: "/account", keys: "account your profile username password theme dark light appearance" });
     if (opts.user?.role === "admin") paletteLinks.push({ label: "Templates", hint: "Correspondence templates", href: "/templates", keys: "templates emails replies placeholders pack reset" });
+    if (opts.user?.is_platform_admin === true) paletteLinks.push({ label: "Platform console", hint: "installation", href: "/platform", keys: "platform installation customers organizations suspend provision integrations billing" });
   }
   const paletteJs = PALETTE_JS.replace("__PALETTE_LINKS__", JSON.stringify(paletteLinks));
 
@@ -1716,12 +1717,16 @@ export function layout(opts: {
             { href: "/settings", label: "Settings", active: "settings", description: "Workspace preferences" },
           ]
         : []),
+      ...(opts.user.is_platform_admin === true
+        ? [{ href: "/platform", label: "Platform", active: "platform", description: "Customers and installation health" }]
+        : []),
       { href: "/account", label: "Account", active: "account", description: "Your your profile and access" },
     ];
     const navIcons: Record<string, keyof typeof ICONS> = {
       "Overview": "grid", "Cases": "chart", "Queues": "inbox", "Mail": "archive",
       "Compose": "send", "Billing": "card", "Getting Started": "grid", "Staff Configuration": "users", "Configuration": "gear",
       "Templates": "clip", "Security Console": "shield", "Settings": "gear", "Account": "users",
+      "Platform": "shield",
     };
     // DEMO: a visible organization switcher next to the account chip, so an
     // admin can move between tenants without knowing any URL.

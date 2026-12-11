@@ -125,9 +125,11 @@ export { EMAIL_CATEGORIES };
  * alone no longer sends anything). A test that wants to prove a hold simply
  * does not call this.
  */
-export function releaseAutomation(repo: Repo, categories: string[] = EMAIL_CATEGORIES): void {
-  repo.setSetting("automation_mode", "auto");
-  for (const category of categories) repo.setAutomationMode(category, "auto");
+export function releaseAutomation(repo: Repo, categories: string[] = EMAIL_CATEGORIES, organizationId = 1): void {
+  // Both gates are the ORGANIZATION's own: "auto" for one customer's ladder must
+  // never release another customer's automated replies.
+  repo.setOrganizationSetting(organizationId, "automation_mode", "auto");
+  for (const category of categories) repo.setAutomationMode(category, "auto", organizationId);
 }
 
 /**

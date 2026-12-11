@@ -166,9 +166,9 @@ describe("PPR P1-1/P1-2/P1-6/P1-8: vocabulary, stages & queues, SLA settings, pe
     expect((await post("/settings/general", {
       sla_target_hours: "6", escalation_hours: "48", followup_ladder_days: "3,7,10",
     }, adminAuth)).status).toBe(302);
-    expect(repo.getSetting("sla_target_hours", "")).toBe("6");
-    expect(repo.getSetting("escalation_hours", "")).toBe("48");
-    expect(repo.getSetting("followup_ladder_days", "")).toBe("3,7,10");
+    expect(repo.getOrganizationSetting(1, "sla_target_hours", "")).toBe("6");
+    expect(repo.getOrganizationSetting(1, "escalation_hours", "")).toBe("48");
+    expect(repo.getOrganizationSetting(1, "followup_ladder_days", "")).toBe("3,7,10");
   });
 
   it("P1-8: the four automation actions are distinct permissions, enforced on the routes", async () => {

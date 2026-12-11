@@ -65,17 +65,36 @@ describe("retention boundary", () => {
 });
 
 describe("GmailSender forwards extras on every path", () => {
-  it("attachments and banner reach the wire", async () => {
+  it("attachments and banner reach the wire, through the tenant's own client", async () => {
     const calls: unknown[][] = [];
-    const fakeGmail = { sendReply: async (...args: unknown[]) => { calls.push(args); } };
-    const sender = new GmailSender(fakeGmail as never);
+    const repo = new Repo(openDb(":memory:"));
+    seedDefaults(repo);
+    configureTestOrganization(repo);
+    // The sender resolves the connection PER ORGANIZATION; the injected client
+    // factory stands in for the real Gmail client built from those credentials.
+    repo.saveMailConnection(1, {
+      address: "intake@example.org", clientId: "cid", clientSecret: "csecret", refreshToken: "rt",
+    });
+    const sender = new GmailSender({
+      repo,
+      clientFor: () => ({ sendReply: async (...args: unknown[]) => { calls.push(args); } }),
+    });
     const extras = {
       attachments: [{ filename: "RU Hostels List.pdf", mimeType: "application/pdf", content: Buffer.from("x") }],
       banner: { mime: "image/jpeg", base64: "QUJD" },
     };
-    await sender.send("a@b.c", "s", "b", "t-1", extras);
+    await sender.send("a@b.c", "s", "b", "t-1", extras, 1);
     expect(calls.length).toBe(1);
     expect(calls[0][4]).toEqual(extras); // extras MUST be forwarded
+  });
+
+  it("refuses to send for an organization with no connection", async () => {
+    const repo = new Repo(openDb(":memory:"));
+    seedDefaults(repo);
+    configureTestOrganization(repo);
+    const sender = new GmailSender({ repo, clientFor: () => ({ sendReply: async () => { throw new Error("must not be called"); } }) });
+    expect(sender.deliversFor(1)).toBe(false);
+    await expect(sender.send("a@b.c", "s", "b", "t-1", undefined, 1)).rejects.toThrow(/not connected/i);
   });
 });
 

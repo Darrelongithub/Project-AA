@@ -65,52 +65,45 @@ export function loadConfig(): AppConfig {
   };
 }
 
-/** Process-wide operational defaults; no tenant or workflow is configured on boot. */
+/**
+ * INSTALLATION-wide operational defaults (platform-owned). Nothing that a
+ * customer owns belongs here — see `ORGANIZATION_SETTING_DEFAULTS` in db/repo.
+ *
+ * `intake_hotwords` seeds each organization's own starting list; it is not a
+ * shared value that tenants read from each other.
+ */
 export const DEFAULT_SETTINGS: Record<string, string> = {
-  institution_name: "Organization",
-  sla_target_hours: "4",
-  escalation_hours: "8",
-  // v3
-  unanswered_target_hours: "4", // unanswered-email panel threshold
-  followup_ladder_days: "3,7,10", // Day 3 reminder, Day 7 final, Day 10 → human
-  retention_days: "730", // completed cases and applicant-less Mail age 2 years before encrypted archive+removal
-  automation_mode: "draft", // 'draft' holds EVERY automated reply for approval
-  webhook_rate_limit_per_minute: "30", // public ingest: accepted calls per key
-  intake_hotwords: DEFAULT_INTAKE_HOTWORDS, // round 9: which emails become cases
+  webhook_rate_limit_per_minute: "30", // installation-wide fallback for per-organization limits
+  intake_hotwords: DEFAULT_INTAKE_HOTWORDS, // starting word list copied into each organization
 };
 
 /**
- * Intake hotwords for ONE organization: the installation-wide list plus that
- * organization's own additions.
+ * Intake hotwords for ONE organization.
  *
- * `intake_hotwords` is a single installation-global setting (there is one
- * Settings field for it), so a tenant-specific value has to live beside it
- * under `intake_hotwords_<organizationId>`. Seeding a process template used to
- * append straight to the global key, which meant one tenant's starter pack
- * silently widened every other tenant's intake (BUG-11).
+ * The value is CUSTOMER-owned: it selects which of that customer's mail becomes
+ * a case, so a word list one tenant adds can never widen another tenant's
+ * intake (BUG-11 followed by every tenant reading the same global key). An
+ * organization that has never set one gets the documented starter list.
  */
 export function intakeHotwordsFor(
-  repo: Pick<Repo, "getSetting">,
+  repo: Pick<Repo, "getOrganizationSetting">,
   organizationId: number
 ): string {
-  const base = repo.getSetting("intake_hotwords", "").trim();
-  if (organizationId === 1) return base;
-  const own = repo.getSetting(`intake_hotwords_${organizationId}`, "").trim();
-  return [base, own].filter(Boolean).join(", ");
+  return repo.getOrganizationSetting(organizationId, "intake_hotwords", DEFAULT_INTAKE_HOTWORDS).trim();
 }
 
-/** Add hotwords to ONE organization without touching the shared list (BUG-11). */
+/** Add hotwords to ONE organization; no other organization's list is touched. */
 export function addIntakeHotwords(
-  repo: Pick<Repo, "getSetting" | "setSetting">,
+  repo: Pick<Repo, "getOrganizationSetting" | "setOrganizationSetting">,
   organizationId: number,
   words: string[]
 ): void {
-  const key = organizationId === 1 ? "intake_hotwords" : `intake_hotwords_${organizationId}`;
   const set = new Set<string>(
-    repo.getSetting(key, "").split(",").map((w: string) => w.trim().toLowerCase()).filter(Boolean)
+    repo.getOrganizationSetting(organizationId, "intake_hotwords", DEFAULT_INTAKE_HOTWORDS)
+      .split(",").map((w: string) => w.trim().toLowerCase()).filter(Boolean)
   );
   for (const w of words) set.add(w.toLowerCase());
-  repo.setSetting(key, [...set].join(", "));
+  repo.setOrganizationSetting(organizationId, "intake_hotwords", [...set].join(", "));
 }
 // NOTE: the sender display name is NOT a setting — it lives on the
 // organization row (`organizations.from_name`) and is applied to the MIME

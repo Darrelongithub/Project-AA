@@ -178,7 +178,11 @@ describe("Settings → Web submissions", () => {
     // Per-tenant, not a write into the shared settings row that every other
     // organization's intake budget is read from.
     expect(repo.webhookRateLimitPerMinute(2)).not.toBe(7);
-    expect(repo.getSetting("webhook_rate_limit_per_minute", "")).toBe("30"); // still the seeded default, not what was just saved
+    // The installation-wide fallback budget is untouched by a customer's change
+    // — no shared row was written, so the platform default still answers.
+    expect(repo.getSetting("webhook_rate_limit_per_minute", "30")).toBe("30");
+    // …and this organization's own column holds what was just saved.
+    expect((repo.db.prepare("SELECT webhook_rate_limit_per_minute AS v FROM organizations WHERE id = 1").get() as { v: string }).v).toBe("7");
     repo.setWebhookRateLimitPerMinute(1, null);
   });
 

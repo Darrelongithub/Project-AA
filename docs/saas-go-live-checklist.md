@@ -18,7 +18,7 @@
 - [ ] Approve refunds, chargebacks, failure handling, customer notices, recovery and support escalation.
 - [ ] Approve expiry lockout, grace, admin recovery, export and retention/deletion behavior.
 - [ ] Approve privacy notice, lawful basis, data roles, customer requests, cross-border transfers, subprocessors, incident/breach process and retention.
-- [ ] Privacy owner approves the implemented retention schedule: the same `retention_days` archives then purges completed cases by `updated_at` and applicant-less Mail by message time; dead-letter metadata and source-mailbox copies remain under separately approved retention, and no-case attachment bytes are not stored by the app.
+- [ ] Privacy owner approves the implemented per-organization retention schedule: each organization's `retention_days` archives then purges its completed cases by `updated_at` and applicant-less Mail by message time. Demo cases are excluded unless explicitly included; applicant-less Mail has no demo marker and is treated as live. Dead-letter metadata and source-mailbox copies remain under separately approved retention, and no-case attachment bytes are not stored by the app.
 - [ ] Approve capacity allowances only after tenant usage, resource headroom, provider invoices and stress tests are reviewed.
 - [ ] Name accountable billing, security/privacy, backup/restore, incident and support owners with escalation contacts.
 - [ ] Store dated decision record and qualified approvals. No unresolved Stage 0 item.

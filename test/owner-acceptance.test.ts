@@ -31,7 +31,14 @@ function freshCtx(): { repo: Repo; ctx: PipelineContext } {
 }
 
 async function startServer(repo: Repo, ctx: PipelineContext): Promise<{ base: string; server: Server }> {
-  const app = createApp({ repo, ctx });
+  const app = createApp({
+    repo,
+    ctx,
+    // The live server answers "Test connection" by calling the provider. This
+    // offline stand-in fails the way unusable credentials do, so the ROUTE's
+    // behaviour (an honest, recorded failure) is what is under test.
+    organizationConnectionTest: async () => ({ ok: false, error: new Error("invalid_grant: Token has been expired or revoked"), messageCount: 0 }),
+  });
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
   });
@@ -281,6 +288,9 @@ describe("OR-2: queue placement follows the pipeline", () => {
 async function or4Server() {
   const repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
+  // First-run created the owner's organization; all mailbox configuration
+  // below belongs to it.
+  repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
   repo.createStaff("boss", "Owner", hashPassword("first-run-password-1"), "admin");
   const ctx: PipelineContext = {
     repo,
@@ -360,7 +370,8 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       expect(res.status).toBe(302);
       expect(res.headers.get("location")).toContain("/settings");
       expect(res.headers.get("location")).toContain("#connections");
-      expect(repo.getSetting("gmail_client_id", "")).toBe("12345-abc.apps.googleusercontent.com");
+      // Stored on the organization's own connection, not in an installation key.
+      expect(repo.getMailConnection(1)?.client_id).toBe("12345-abc.apps.googleusercontent.com");
     } finally {
       server.close();
     }
@@ -384,7 +395,9 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
         }).toString(),
         redirect: "manual",
       });
-      repo.setSecret("gmail_refresh_token", "1//fake-refresh-token");
+      // The connection is the organization's own; the test route reads it from
+      // the session's organization.
+      repo.saveMailConnection(1, { address: "intake@example.org", clientId: "cid", clientSecret: "csecret", refreshToken: "1//fake-refresh-token" });
       const res = await fetch(`${base}/settings/gmail/test`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },
@@ -394,7 +407,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       expect(res.status).toBe(302);
       const loc = decodeURIComponent(res.headers.get("location") || "");
       expect(loc).toMatch(/failed|not connected/i);
-      expect(repo.getSetting("gmail_last_error", "")).not.toBe("");
+      expect(repo.getMailConnection(1)?.last_sync_error ?? "").not.toBe("");
     } finally {
       server.close();
     }
@@ -405,6 +418,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
     const dbPath = path.join(tmp, "db.sqlite");
     const repo = new Repo(openDb(dbPath));
     seedDefaults(repo);
+    repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
     repo.createStaff("boss", "Owner", hashPassword("first-run-password-1"), "admin");
     const ctx: PipelineContext = {
       repo,
@@ -414,6 +428,18 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
     try {
       const cookie = await or4Login(base);
       const csrf = await csrfFor(base, cookie);
+      // A tenant administrator cannot touch the installation-wide model key —
+      // that is a platform capability, not a head-office privilege.
+      const refused = await fetch(`${base}/settings/gemini`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ _csrf: csrf, gemini_api_key: "AIza-fake-key-not-real" }).toString(),
+        redirect: "manual",
+      });
+      expect([403, 404]).toContain(refused.status);
+      expect(repo.getSecret("gemini_api_key", 1)).toBe("");
+
+      repo.setPlatformAdmin(repo.getStaffByUsername("boss")!.id, true);
       const res = await fetch(`${base}/settings/gemini`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },
@@ -424,14 +450,14 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       const loc = decodeURIComponent(res.headers.get("location") || "");
       expect(loc).toMatch(/failed/i);
       expect(repo.getSetting("gemini_last_error", "")).not.toBe("");
-      const html = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
+      const html = await (await fetch(`${base}/platform`, { headers: { cookie } })).text();
       expect(html).toContain("Last test failed");
     } finally {
       server.close();
     }
     // Restart: a fresh Repo over the same file still has the key + the error.
     const reborn = new Repo(openDb(dbPath));
-    expect(reborn.getSecret("gemini_api_key")).toBe("AIza-fake-key-not-real");
+    expect(reborn.getSecret("gemini_api_key", 1)).toBe("AIza-fake-key-not-real");
     expect(reborn.getSetting("gemini_last_error", "")).not.toBe("");
   }, 60_000);
 });

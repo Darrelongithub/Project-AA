@@ -16,25 +16,28 @@ function removeSqliteFiles(file: string): void {
 }
 
 function readManifest(file: string): BackupFileManifest {
-  const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as BackupFileManifest;
-  return parsed;
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Backup manifest is not a regular file.");
+  return JSON.parse(fs.readFileSync(file, "utf8")) as BackupFileManifest;
 }
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
   const options = parseRestoreArgs(process.argv.slice(2));
   const source = path.resolve(options.backupFile);
+  const sourceStat = fs.lstatSync(source);
+  if (!sourceStat.isFile() || sourceStat.isSymbolicLink()) throw new Error("Encrypted backup is not a regular file.");
+
   const liveDb = path.resolve(cfg.dbPath);
   const key = parseBackupEncryptionKey(process.env.BACKUP_ENCRYPTION_KEY);
-  const manifestPath = `${source}.manifest.json`;
-  const manifest = readManifest(manifestPath);
+  const manifest = readManifest(`${source}.manifest.json`);
   const tempRoot = path.resolve(process.env.RESTORE_TEMP_DIR || path.dirname(liveDb));
   fs.mkdirSync(tempRoot, { recursive: true, mode: 0o700 });
   const tempDb = path.join(tempRoot, `.restore-verified-${process.pid}-${randomBytes(12).toString("hex")}.sqlite`);
   try {
     await decryptBackupFile(source, tempDb, manifest, key);
     // Inspect the decrypted SQLite snapshot using an unconfigured temporary
-    // connection. The application DB is not imported here, so restored data
+    // connection. It is not imported into the application, so restored data
     // cannot trigger mail, webhooks, billing, or case automation.
     const probe = new Database(tempDb, { readonly: true, fileMustExist: true });
     try {
@@ -53,6 +56,7 @@ async function main(): Promise<void> {
       restoreDatabaseFromBackup(staged, liveDb, { forceActiveDatabase: options.forceActiveDatabase });
     } finally { removeSqliteFiles(staged); }
     console.log(`restore: authenticated encrypted backup restored to ${liveDb}; application processes were not started.`);
+    console.log("restore: this database is a copy — before serving customers, run it with RESTORE_DRILL=1 and confirm no outbound mail or billing occurs.");
   } finally { removeSqliteFiles(tempDb); }
 }
 

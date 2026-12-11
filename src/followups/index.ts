@@ -16,7 +16,7 @@
  * Returns the number of rungs processed.
  */
 import type { Repo } from "../db/repo";
-import type { PipelineContext, SendExtras } from "../pipeline/adapters";
+import { senderDeliversFor, type PipelineContext, type SendExtras } from "../pipeline/adapters";
 import { checklistText, renderTemplate } from "../drafting";
 import { fillSlots } from "../documents/matrix";
 import { docLabel } from "../rules";
@@ -28,17 +28,15 @@ import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
 const nowIso = () => new Date().toISOString();
 
-export function ladderDays(repo: Repo): number[] {
+export function ladderDays(repo: Repo, organizationId: number): number[] {
   return repo
-    .getSetting("followup_ladder_days", "3,7,10")
+    .getOrganizationSetting(organizationId, "followup_ladder_days", "3,7,10")
     .split(",")
     .map((s) => Number(s.trim()))
     .filter((n) => Number.isFinite(n) && n > 0);
 }
 
 export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promise<number> {
-  const ladder = ladderDays(repo);
-  if (ladder.length === 0) return 0;
   const due = repo.dueFollowUps(nowIso());
   let processed = 0;
 
@@ -46,6 +44,10 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
   const enforcement = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   for (const a of due) {
     const organizationId = a.organization_id ?? 1;
+    // The reminder ladder is the ORGANIZATION's own cadence: one customer
+    // pulling its ladder tighter must not re-time another customer's reminders.
+    const ladder = ladderDays(repo, organizationId);
+    if (ladder.length === 0) continue;
     const entitlement = billingAccess(billing.get(organizationId), new Date());
     if (enforcement === "enforce" && entitlement.decision !== "full_access") {
       repo.audit(a.id, "system", "billing_followup_blocked", `organization ${organizationId}: scheduled reminder skipped while billing is unresolved`);
@@ -92,7 +94,7 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
       const gateOn = (caseType?.evidence_gate ?? 1) !== 0;
       // The global draft-first switch governs EVERY outgoing reply, including
       // reminder rungs: a rule that says "send" cannot outvote it.
-      const globalAuto = repo.automationAllowedGlobally();
+      const globalAuto = repo.automationAllowedGlobally(organizationId);
       // P1-9: the rung wording comes from the case's own templates — a case
       // type never inherits another type's vocabulary.
       const tpl = repo.getTemplate("missing_documents", organizationId, caseType?.id);
@@ -114,15 +116,15 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
         if (rungAction === "send" && !gateOn && globalAuto && a.triage === "Green") {
           // Explicit rule action + un-gated case type + the global switch
           // released + a Green case: only then may the reminder go out.
-          if (ctx.adapters.sender.delivers !== true) {
+          if (!senderDeliversFor(ctx.adapters.sender, organizationId)) {
             repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "queued", template_key: "missing_documents" });
             repo.audit(a.id, "system", "email_not_delivered", `no mail connection is configured, so "${subject}" was NOT delivered to ${a.email_address}; reminder kept as a draft`);
             repo.notify("review_needed", `${a.ref_number}: reminder could not be delivered — mail is not connected`, a.id);
             log(`followups: ${a.ref_number} rung ${rung} held; mail is not connected`, "warn");
           } else {
-            const extras: SendExtras = { banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
+            const extras: SendExtras = { organizationId, banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
             try {
-              await ctx.adapters.sender.send(a.email_address, subject, rendered.body, "", extras);
+              await ctx.adapters.sender.send(a.email_address, subject, rendered.body, "", extras, organizationId);
               repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });
               repo.audit(a.id, "system", "followup_sent", `rung ${rung}/${ladder.length - 1} reminder sent (${subject})`);
               log(`followups: ${a.ref_number} rung ${rung} reminder sent`);

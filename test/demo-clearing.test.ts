@@ -152,12 +152,13 @@ describe("DEMO CLEARING — Kilindini Clearing Ltd", () => {
   it("leaves draft-first intact and the auto-send allowlist empty", async () => {
     const repo = fresh();
     await seedDemoClearingOrganization(repo);
-    expect(repo.globalAutomationMode()).toBe("draft");
-    expect(repo.automationAllowedGlobally()).toBe(false);
-    expect(repo.allAutomationConfig()).toEqual([]);
     const org = repo.listOrganizations().find((row) => row.ref_prefix === DEMO_CLEARING_ORG_PREFIX)!;
+    // Every gate is the DEMO ORGANIZATION's own, not an installation default.
+    expect(repo.globalAutomationMode(org.id)).toBe("draft");
+    expect(repo.automationAllowedGlobally(org.id)).toBe(false);
+    expect(repo.allAutomationConfig(org.id)).toEqual([]);
     for (const ct of repo.listCaseTypes(org.id)) {
-      expect(repo.automationMode("general_enquiry")).toBe("draft");
+      expect(repo.automationMode("general_enquiry", org.id)).toBe("draft");
       expect(ct.default_reply_action).toBe("draft");
       expect(ct.evidence_gate).toBe(1);
       const responseRules = repo.listWorkflowRules(org.id, { caseTypeId: ct.id, kind: "response" });

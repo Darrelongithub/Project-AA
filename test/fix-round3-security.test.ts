@@ -117,7 +117,7 @@ describe("B2 — CSV exports honour realm + school scope", () => {
 });
 
 describe("B3+B5 — retention: archive dir locked, live realm by default", () => {
-  it("archives old completed LIVE cases only; demo untouched; dir mode 0700", () => {
+  it("uses each organization's completed-case retention window; demo stays untouched; dir mode 0700", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retain-"));
     const dbPath = path.join(dir, "t.sqlite");
     const r = new Repo(openDb(dbPath));
@@ -129,6 +129,13 @@ describe("B3+B5 — retention: archive dir locked, live realm by default", () =>
     raw.db.prepare("UPDATE applicants SET lifecycle='completed', demo=0, updated_at=? WHERE id=?").run(old, live.id);
     const demo = r.getOrCreateApplicant("old-demo@example.ke", "t2");
     raw.db.prepare("UPDATE applicants SET lifecycle='completed', demo=1, updated_at=? WHERE id=?").run(old, demo.id);
+    const longerRetentionOrgId = r.createOrganization({ name: "Long case retention tenant" }).id;
+    r.setOrganizationSetting(longerRetentionOrgId, "retention_days", "900");
+    const longerRetentionCase = r.createCase({
+      emailAddress: "old-long-window@example.ke", threadId: "t-long-window", organizationId: longerRetentionOrgId,
+    });
+    const oldLongWindow = new Date(Date.now() - 740 * 24 * 3600_000).toISOString();
+    raw.db.prepare("UPDATE applicants SET lifecycle='completed', demo=0, updated_at=? WHERE id=?").run(oldLongWindow, longerRetentionCase.id);
 
     const archiveKey = "4b".repeat(32);
     const run = spawnSync("./node_modules/.bin/tsx", ["src/cli/retain.ts"], {
@@ -141,6 +148,7 @@ describe("B3+B5 — retention: archive dir locked, live realm by default", () =>
     const r2 = new Repo(openDb(dbPath));
     expect(r2.getApplicant(live.id)).toBeUndefined();       // archived + removed
     expect(r2.getApplicant(demo.id)).toBeDefined();          // demo NOT swept
+    expect(r2.getApplicant(longerRetentionCase.id)).toBeDefined(); // this tenant keeps cases for 900 days
     const archiveDir = path.join(dir, "archive");
     const mode = fs.statSync(archiveDir).mode & 0o777;
     expect(mode).toBe(0o700);                                 // dir locked (today: 0755)
@@ -156,13 +164,15 @@ describe("B3+B5 — retention: archive dir locked, live realm by default", () =>
     expect(fs.statSync(path.join(archiveDir, file)).mode & 0o777).toBe(0o600);
   });
 
-  it("archives aged applicant-less Mail across organizations and leaves retry metadata intact", () => {
+  it("archives aged applicant-less Mail within its organization and leaves retry metadata intact", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retain-no-case-mail-"));
     try {
       const dbPath = path.join(dir, "t.sqlite");
       const r = new Repo(openDb(dbPath));
       seedDefaults(r);
       const { organizationId } = configureTestOrganization(r, { name: "Mail retention tenant" });
+      const longerRetentionOrgId = r.createOrganization({ name: "Long Mail retention tenant" }).id;
+      r.setOrganizationSetting(longerRetentionOrgId, "retention_days", "900");
       const oldAt = new Date(Date.now() - 740 * 24 * 3600_000).toISOString();
       const messageId = "parked-retention-message";
       const parkedId = r.insertEmail({
@@ -177,8 +187,14 @@ describe("B3+B5 — retention: archive dir locked, live realm by default", () =>
         subject: "Recent parked subject", body: "Recent parked body", category: "other", auto: 0,
         at: new Date().toISOString(),
       });
-      r.recordDeadLetter({ message_id: messageId, subject: "retry subject", from_addr: "parked-person@example.test", error: "temporary failure" });
-      r.claimProcessed(messageId, "parked-retention-thread");
+      const longerWindowId = r.insertEmail({
+        applicant_id: null, organization_id: longerRetentionOrgId, message_id: "long-window-message", thread_id: "long-window-thread",
+        direction: "in", from_addr: "long-window@example.test", to_addr: "intake@example.test",
+        subject: "Long-window parked subject", body: "Retain under 900-day policy", category: "other", auto: 0,
+        at: oldAt,
+      });
+      r.recordDeadLetter({ organizationId, demo: 0, message_id: messageId, subject: "retry subject", from_addr: "parked-person@example.test", error: "temporary failure" });
+      r.claimProcessed(messageId, "parked-retention-thread", organizationId);
       const deadBefore = r.db.prepare("SELECT * FROM dead_letters WHERE message_id=?").get(messageId);
       r.db.close();
 
@@ -190,14 +206,15 @@ describe("B3+B5 — retention: archive dir locked, live realm by default", () =>
         timeout: 60_000,
       });
       expect(run.status, run.stderr).toBe(0);
-      expect(run.stdout).toContain("1 applicant-less email row(s) archived and removed");
+      expect(run.stdout).toContain("1 applicant-less Mail row(s) archived and removed");
 
       const checkDb = openDb(dbPath);
       try {
         expect(checkDb.prepare("SELECT id FROM emails WHERE id=?").get(parkedId)).toBeUndefined();
         expect(checkDb.prepare("SELECT id FROM emails WHERE id=?").get(recentId)).toEqual({ id: recentId });
+        expect(checkDb.prepare("SELECT id FROM emails WHERE id=?").get(longerWindowId)).toEqual({ id: longerWindowId });
         expect(checkDb.prepare("SELECT * FROM dead_letters WHERE message_id=?").get(messageId)).toEqual(deadBefore);
-        expect(new Repo(checkDb).isProcessed(messageId)).toBe(true);
+        expect(new Repo(checkDb).isProcessed(messageId, organizationId)).toBe(true);
       } finally {
         checkDb.close();
       }

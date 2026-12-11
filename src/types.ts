@@ -142,6 +142,24 @@ export interface StaffUser {
   /** DEMO: installation-owner admins (home = Organization #1) may switch the
    *  active organization from the sidebar; tenant admins never see it. */
   can_switch_org?: boolean;
+  /**
+   * PLATFORM-OWNER powers: manage the service and its customer provisioning
+   * (create organizations, switch between them, installation-wide AI keys,
+   * payment credentials, platform-wide operational data).
+   *
+   * Deliberately separate from `role === "admin"`. A customer administrator is
+   * an admin OF THEIR WORKSPACE; a subscription (or an `admin` role) must never
+   * grant these. Only an account in the platform-owner tenant (the head-office
+   * organization named by `primary_organization_id`) holds them.
+   */
+  is_platform_owner?: boolean;
+  /**
+   * EXPLICIT platform-operator grant (the `staff_users.is_platform_admin`
+   * column). An installation operator can appoint a second operator without
+   * moving that account into the head-office tenant; the computed
+   * `is_platform_owner` rule is unchanged, and either one grants access.
+   */
+  is_platform_admin?: boolean;
 }
 
 export interface RequirementSetEntry {
@@ -367,6 +385,8 @@ export interface Attachment {
 export type Channel = "email" | "portal" | "webhook" | "whatsapp" | "sms" | "other";
 
 export interface IncomingEmail {
+  /** Lower-case MIME headers supplied by a mailbox connector, when available. */
+  headers?: Record<string, string>;
   id: string;
   threadId: string;
   from: string;
@@ -569,7 +589,13 @@ export interface ProcessedCommon {
  * from an FK crash, and the type system now makes that access impossible.
  */
 export type ProcessResult = ProcessedCommon &
-  ({ skipped?: false; applicantId: number; refNumber?: string } | { skipped: true; applicantId: null; refNumber?: string; skipReason?: "already_processed" | "billing_restricted" });
+  ({ skipped?: false; applicantId: number; refNumber?: string }
+    | {
+        skipped: true;
+        applicantId: null;
+        refNumber?: string;
+        skipReason?: "already_processed" | "billing_restricted" | "organization_unattributed" | "organization_suspended";
+      });
 
 export interface DecisionLogEntry {
   id?: number;
