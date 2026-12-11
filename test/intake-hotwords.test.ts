@@ -178,7 +178,8 @@ describe("intake hotwords — the case gate", () => {
       redirect: "manual",
     });
     expect(saved.status).toBe(302);
-    expect(repo.getSetting("intake_hotwords", "")).toBe("zombieland");
+    // Stored on the administrator's own organization, never installation-wide.
+    expect(repo.getOrganizationSetting(1, "intake_hotwords")).toBe("zombieland");
 
     // A phrase nobody configured is parked…
     const parked = await processEmail(mail({ from: "a@b.example", subject: "Application for something", body: "hello" }), ctx);

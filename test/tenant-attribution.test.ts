@@ -8,9 +8,10 @@
  * tenant's mail was processed against the head office's case types, templates,
  * checklist and reference prefix, and its cases were created there.
  *
- * A message that names no tenant falls back (the only tenant, else the head
- * office) and the fallback is written to the audit trail: silent
- * mis-attribution is the failure mode this pins.
+ * A message that names no tenant is NOT given an implicit destination. It is
+ * held for the platform operator, invisible to every customer, and released
+ * only by an explicit decision. Silent fallback to organization 1 is the
+ * failure mode this pins.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDb } from "../src/db/db";
@@ -57,32 +58,42 @@ function secondTenant(address: string | null): number {
 describe("resolving the tenant from the delivered address", () => {
   it("matches an organization's own inbound address, however it is written", () => {
     const org2 = secondTenant("freight@hillcrest.example");
-    expect(repo.organizationForInboundAddress("freight@hillcrest.example")).toEqual({ organizationId: org2, matched: true });
-    expect(repo.organizationForInboundAddress("FREIGHT@Hillcrest.Example")).toEqual({ organizationId: org2, matched: true });
-    expect(repo.organizationForInboundAddress("<freight@hillcrest.example>")).toEqual({ organizationId: org2, matched: true });
-    expect(repo.organizationForInboundAddress('"Hillcrest Freight" <freight@hillcrest.example>')).toEqual({ organizationId: org2, matched: true });
-    // A shared mailbox: any one of several recipients is enough.
-    expect(repo.organizationForInboundAddress("accounts@elsewhere.example, freight@hillcrest.example")).toEqual({ organizationId: org2, matched: true });
-    expect(repo.organizationForInboundAddress(["", null, "freight@hillcrest.example"])).toEqual({ organizationId: org2, matched: true });
+    const expected = { kind: "matched", organizationId: org2 };
+    expect(repo.organizationForInboundAddress("freight@hillcrest.example")).toEqual(expected);
+    expect(repo.organizationForInboundAddress("FREIGHT@Hillcrest.Example")).toEqual(expected);
+    expect(repo.organizationForInboundAddress("<freight@hillcrest.example>")).toEqual(expected);
+    expect(repo.organizationForInboundAddress('"Hillcrest Freight" <freight@hillcrest.example>')).toEqual(expected);
+    // Any one of several recipients is enough — as long as it names ONE tenant.
+    expect(repo.organizationForInboundAddress("accounts@elsewhere.example, freight@hillcrest.example")).toEqual(expected);
+    expect(repo.organizationForInboundAddress(["", null, "freight@hillcrest.example"])).toEqual(expected);
   });
 
-  it("falls back honestly when nothing matches", () => {
+  it("never invents a destination when nothing matches", () => {
     secondTenant("freight@hillcrest.example");
-    // Two tenants, no match → the head office, flagged as a fallback.
-    expect(repo.organizationForInboundAddress("someone@example.org")).toEqual({ organizationId: 1, matched: false });
-    expect(repo.organizationForInboundAddress("")).toEqual({ organizationId: 1, matched: false });
-    expect(repo.organizationForInboundAddress(undefined)).toEqual({ organizationId: 1, matched: false });
+    expect(repo.organizationForInboundAddress("someone@example.org")).toEqual({ kind: "unmatched" });
+    expect(repo.organizationForInboundAddress("")).toEqual({ kind: "unmatched" });
+    expect(repo.organizationForInboundAddress(undefined)).toEqual({ kind: "unmatched" });
+    // The removal of the organization-1 fallback is the point.
+    expect(repo.organizationForInboundAddress("someone@example.org")).not.toEqual(expect.objectContaining({ organizationId: 1 }));
   });
 
-  it("a single-tenant installation always resolves to that tenant", () => {
+  it("reports a conflict instead of choosing between two claimants", () => {
+    repo.updateOrganization(1, { inboundAddress: "intake@example.org" });
+    const org2 = secondTenant("intake@example.org"); // same address as organization 1
+    expect(repo.organizationForInboundAddress("intake@example.org")).toEqual({ kind: "conflict", organizationIds: [1, org2] });
+  });
+
+  it("a single-tenant installation still resolves only through its address", () => {
     expect(repo.listOrganizations().length).toBe(1);
-    expect(repo.organizationForInboundAddress("whoever@example.org")).toEqual({ organizationId: 1, matched: false });
+    expect(repo.organizationForInboundAddress("whoever@example.org")).toEqual({ kind: "unmatched" });
+    expect(repo.onlyOrganizationId()).toBe(1); // no address needed, but no implicit org 1 either
   });
 
-  it("no tenants at all resolves to nothing (a fresh install stays empty)", () => {
+  it("a fresh install has no tenant to fall back to", () => {
     const blank = new Repo(openDb(":memory:"));
     seedDefaults(blank);
-    expect(blank.organizationForInboundAddress("anyone@example.org")).toBeNull();
+    expect(blank.organizationForInboundAddress("anyone@example.org")).toEqual({ kind: "unmatched" });
+    expect(blank.onlyOrganizationId()).toBeNull();
   });
 
   it("refuses a malformed inbound address and stores a valid one", () => {
@@ -115,14 +126,14 @@ describe("the inbound address is editable in Settings", () => {
       const good = await post({ organization_name: "Example Service Cooperative", primary_color: "#650019", accent_color: "#c89a4a", ref_prefix: "ORG", inbound_address: "Intake@Example.Org" });
       expect(good.status).toBe(302);
       expect(repo.getOrganization(1)!.inbound_address).toBe("intake@example.org");
-      expect(repo.organizationForInboundAddress("intake@example.org")).toEqual({ organizationId: 1, matched: true });
+      expect(repo.organizationForInboundAddress("intake@example.org")).toEqual({ kind: "matched", organizationId: 1 });
     } finally {
       server.close();
     }
   });
 });
 
-describe("ingestion files mail under the tenant it was delivered to", () => {
+describe("ingestion files mail under the tenant whose CONNECTOR fetched it", () => {
   const message = (over: Partial<IncomingEmail>): IncomingEmail => ({
     id: over.id ?? "att-1", threadId: over.threadId ?? "att-thread", from: "sam@example.org", fromName: "Sam Okonkwo",
     subject: "Freight quote for a consignment", body: "Please quote our consignment.",
@@ -139,9 +150,11 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     };
   }
 
-  it("a message addressed to tenant 2 opens a tenant-2 case with tenant-2 wording", async () => {
+  it("mail fetched through tenant 2's connection opens a tenant-2 case with tenant-2 wording", async () => {
     const org2 = secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-2", to: "freight@hillcrest.example" })]) as never, ctx, 14);
+    // The organization is bound at the CONNECTOR boundary, not inferred from
+    // the recipient afterwards.
+    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-2", to: "freight@hillcrest.example" })]) as never, ctx, 14, undefined, org2);
     expect(results.length).toBe(1);
     const caseRow = repo.getApplicant(results[0].applicantId!)!;
     expect(caseRow.organization_id).toBe(org2);
@@ -153,9 +166,13 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     expect(repo.recentAudit(20).some((a) => a.event === "tenant_attribution_fallback")).toBe(false);
   });
 
-  it("a message that names no tenant falls back to the head office and says so", async () => {
+  it("a message that names no tenant stays with the fetching organization, and the guess is audited", async () => {
+    // Two tenants exist, and the message arrives at an address that belongs to
+    // neither. Ownership is still unambiguous — the connector that fetched it —
+    // so the case must land there. What gets audited is the weaker fact that
+    // the recipient header agreed with nobody.
     secondTenant("freight@hillcrest.example");
-    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-3", to: "unknown@example.org", subject: "Service request", body: "Please advise on our service request." })]) as never, ctx, 14);
+    const results = await ingestNewEmails(fakeMailbox([message({ id: "att-3", to: "unknown@example.org", subject: "Service request", body: "Please advise on our service request." })]) as never, ctx, 14, undefined, 1);
     const caseRow = repo.getApplicant(results[0].applicantId!)!;
     expect(caseRow.organization_id).toBe(1);
     expect(caseRow.ref_number).toMatch(/^ORG-/);
@@ -163,12 +180,52 @@ describe("ingestion files mail under the tenant it was delivered to", () => {
     expect(fallback).toBeTruthy();
     expect(fallback!.detail).toContain("named no organization");
     expect(fallback!.detail).toContain("unknown@example.org");
+    // And it never became Hillcrest's.
+    expect(repo.allApplicants(0, [])).toHaveLength(0);
   });
 
-  it("the pipeline attributes too, so no entry point depends on the caller", async () => {
+  it("mail fetched by one tenant's connector can NEVER become another tenant's case", async () => {
+    // The reproduction: an address belonging to tenant 2 shows up in tenant 1's
+    // mailbox. Ownership is bound at the connector AND the address header is
+    // checked against that binding. A message that names ANOTHER institution's
+    // intake address is ambiguous — it could be a forward, a mis-send, or mail
+    // about tenant 2 that tenant 1 happens to hold — so it is HELD for the
+    // operator. It becomes nobody's case: not Hillcrest's, and not tenant 1's.
     const org2 = secondTenant("freight@hillcrest.example");
-    const result = await processEmail(message({ id: "att-4", to: "freight@hillcrest.example" }), ctx);
-    expect(repo.getApplicant(result.applicantId!)!.organization_id).toBe(org2);
+    const results = await ingestNewEmails(
+      fakeMailbox([message({
+        id: "att-cross", to: "freight@hillcrest.example",
+        subject: "Service request", body: "Please advise on our service request.",
+      })]) as never,
+      ctx, 14, undefined, 1,
+    );
+    expect(results).toHaveLength(0); // nothing was processed
+    expect(repo.allApplicants(0, [])).toHaveLength(0); // nothing landed in Hillcrest
+    expect(repo.allApplicants(1, [])).toHaveLength(0); // and nothing was filed under tenant 1 either
+    const held = repo.listIntakeHolds(10).find((row) => row.messageId === "att-cross");
+    expect(held).toBeTruthy();
+    expect(held!.reason).toBe("address_belongs_to_another_tenant");
+    expect(held!.connectionOrganizationId).toBe(1);
+    expect(held!.releasedOrganizationId).toBeNull();
+    expect(held!.completedAt).toBeNull();
+    expect(org2).toBeGreaterThan(1);
+  });
+
+  it("the pipeline refuses an unattributable message instead of defaulting to organization 1", async () => {
+    secondTenant("freight@hillcrest.example");
+    const result = await processEmail(message({ id: "att-6", to: "nobody@example.org" }), ctx);
+    expect(result.skipped).toBe(true);
+    if (!result.skipped) throw new Error("expected a skip");
+    expect(result.skipReason).toBe("organization_unattributed");
+    expect(result.applicantId).toBeNull();
+  });
+
+  it("the pipeline refuses a suspended tenant", async () => {
+    repo.setOrganizationSuspended(1, "test suspension");
+    const result = await processEmail(message({ id: "att-7", to: "intake@example.org", organizationId: 1 }), ctx);
+    expect(result.skipped).toBe(true);
+    if (!result.skipped) throw new Error("expected a skip");
+    expect(result.skipReason).toBe("organization_suspended");
   });
 
   it("a connector that declares the tenant still wins over the address", async () => {

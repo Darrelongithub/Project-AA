@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as path from "path";
 import legacyStorage from "../../migrations/legacy-storage.json";
 import { markDatabaseActive } from "./activity";
+import { encryptSecret, secretsEncryptionAvailable } from "../util/secretbox";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS applicants (
@@ -87,9 +88,13 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_applicant ON tasks(applicant_id);
 
+-- The per-category send allowlist is CUSTOMER-owned: one organization releasing
+-- a category must never release it for another tenant.
 CREATE TABLE IF NOT EXISTS automation_config (
-  category TEXT PRIMARY KEY,
-  mode     TEXT NOT NULL DEFAULT 'auto'
+  organization_id INTEGER NOT NULL DEFAULT 1,
+  category TEXT NOT NULL,
+  mode     TEXT NOT NULL DEFAULT 'auto',
+  PRIMARY KEY (organization_id, category)
 );
 
 CREATE TABLE IF NOT EXISTS documents (
@@ -112,17 +117,23 @@ CREATE TABLE IF NOT EXISTS documents (
 CREATE INDEX IF NOT EXISTS idx_documents_applicant ON documents(applicant_id, document_type);
 CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(sha256);
 
+-- Dead letters belong to the connection that fetched the message: two tenants
+-- may legitimately receive the same mailbox message id (a shared message), and
+-- one tenant parking it must never hide it from the other.
 CREATE TABLE IF NOT EXISTS dead_letters (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  message_id  TEXT NOT NULL UNIQUE,
+  organization_id INTEGER NOT NULL DEFAULT 1,
+  message_id  TEXT NOT NULL,
   subject     TEXT NOT NULL DEFAULT '',
   from_addr   TEXT NOT NULL DEFAULT '',
   error       TEXT NOT NULL DEFAULT '',
   attempts    INTEGER NOT NULL DEFAULT 1,
   dead        INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, message_id)
 );
+CREATE INDEX IF NOT EXISTS idx_dead_letters_message ON dead_letters(message_id);
 
 CREATE TABLE IF NOT EXISTS gemini_cache (
   sha256      TEXT PRIMARY KEY,
@@ -201,6 +212,9 @@ CREATE TABLE IF NOT EXISTS staff_users (
   active        INTEGER NOT NULL DEFAULT 1,
   demo          INTEGER NOT NULL DEFAULT 0,
   organization_id INTEGER,
+  -- Explicit platform-operator grant (in addition to the computed rule that
+  -- makes an administrator of the platform-owner tenant an operator).
+  is_platform_admin INTEGER NOT NULL DEFAULT 0,
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -241,105 +255,65 @@ CREATE TABLE IF NOT EXISTS templates (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Installation-wide settings ONLY. Anything a customer owns lives in
+-- organization_settings below; nothing customer-specific is stored here and no
+-- read of this table may stand in for an organization's value (that is how
+-- organization 1's Gmail credentials silently served every tenant).
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 
+-- Customer-owned configuration: one row per organization and key. A missing row
+-- means "this organization has not set it", never "use another tenant's value".
+CREATE TABLE IF NOT EXISTS organization_settings (
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  key   TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (organization_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS oauth_transactions (
   state_hash TEXT PRIMARY KEY,
   browser_hash TEXT NOT NULL,
-  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup','gmail_connect_org')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
   staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
+  -- The tenant the flow was STARTED for, and the server-side session that
+  -- started it. A callback is accepted only for the same organization and the
+  -- same sign-in session — a state string alone is not a claim on a mailbox.
   organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+  session_hash TEXT,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expiry ON oauth_transactions(expires_at);
 
--- Organization-owned Gmail connections (one per organization). Refresh
--- tokens are stored ONLY as versioned AES-256-GCM ciphertext under an
--- external key (see src/delivery/crypto.ts); the key id travels beside
--- the ciphertext so rotation never needs a schema change.
-CREATE TABLE IF NOT EXISTS gmail_connections (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  organization_id INTEGER NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL DEFAULT 'google',
-  provider_subject TEXT,
-  mailbox_address TEXT NOT NULL DEFAULT '',
-  scopes TEXT NOT NULL DEFAULT '[]',
-  status TEXT NOT NULL DEFAULT 'not_connected' CHECK (status IN ('not_connected','connecting','connected','syncing','needs_reconnect','missing_permissions','error')),
-  refresh_token_ciphertext TEXT,
-  key_id TEXT,
-  access_token_expires_at TEXT,
-  last_successful_sync_at TEXT,
-  last_sync_checkpoint TEXT,
-  last_error TEXT NOT NULL DEFAULT '',
-  error_code TEXT NOT NULL DEFAULT '',
+-- One mailbox connection per organization. The lifecycle of a connection
+-- (credentials, OAuth grant, last sync, last error, pause) is the tenant's own;
+-- disconnecting one organization can never touch another's row.
+CREATE TABLE IF NOT EXISTS organization_mail_connections (
+  organization_id INTEGER PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  address      TEXT NOT NULL DEFAULT '',
+  client_id    TEXT NOT NULL DEFAULT '',
+  public_base_url TEXT NOT NULL DEFAULT '',
+  refresh_token   TEXT NOT NULL DEFAULT '',
+  client_secret   TEXT NOT NULL DEFAULT '',
+  -- '' = connected, '1' = paused by the organization's own administrator.
+  disabled     TEXT NOT NULL DEFAULT '',
+  -- Bumped on every credential change; a poll that completes under an old
+  -- generation is stale news and is not written back as the connection's state.
+  generation   INTEGER NOT NULL DEFAULT 0,
+  -- Short human-readable state for an administrator who reconnects later.
+  last_sync_at TEXT,
+  last_sync_error TEXT NOT NULL DEFAULT '',
+  last_sync_error_at TEXT,
+  -- Backfill bookkeeping: deep windows already pulled, so "Pull older mail"
+  -- is idempotent per connection.
+  backfill_through_days INTEGER NOT NULL DEFAULT 0,
   connected_at TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_gmail_connections_mailbox ON gmail_connections(mailbox_address) WHERE mailbox_address <> '';
-
--- Durable per-connection sync jobs: one row per pass, so a restart can
--- tell what ran, what failed, and where each mailbox's checkpoint sits.
-CREATE TABLE IF NOT EXISTS sync_runs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  connection_id INTEGER REFERENCES gmail_connections(id) ON DELETE CASCADE,
-  started_at TEXT NOT NULL DEFAULT (datetime('now')),
-  finished_at TEXT,
-  outcome TEXT NOT NULL DEFAULT 'running' CHECK (outcome IN ('running','succeeded','failed','skipped')),
-  messages_seen INTEGER NOT NULL DEFAULT 0,
-  messages_processed INTEGER NOT NULL DEFAULT 0,
-  error_code TEXT NOT NULL DEFAULT '',
-  error TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_sync_runs_org_recent ON sync_runs(organization_id, id DESC);
-
--- Delivery ledger: one intent per application decision (unique
--- decision_key), with a separate row per attempt. Accepted means the
--- provider accepted the message — never "recipient delivered".
-CREATE TABLE IF NOT EXISTS delivery_intents (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  applicant_id INTEGER REFERENCES applicants(id) ON DELETE SET NULL,
-  decision_key TEXT NOT NULL UNIQUE,
-  origin TEXT NOT NULL DEFAULT 'auto' CHECK (origin IN ('auto','manual')),
-  to_address TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  body TEXT NOT NULL,
-  thread_id TEXT NOT NULL DEFAULT '',
-  message_id_header TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'held' CHECK (status IN ('held','queued','sending','accepted','failed','uncertain','canceled')),
-  held_reason TEXT,
-  provider_message_id TEXT,
-  provider_thread_id TEXT,
-  simulated INTEGER NOT NULL DEFAULT 0,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  lease_expires_at TEXT,
-  claimed_by TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS idx_delivery_intents_org_status ON delivery_intents(organization_id, status, id);
-CREATE INDEX IF NOT EXISTS idx_delivery_intents_applicant ON delivery_intents(applicant_id, id DESC);
-
-CREATE TABLE IF NOT EXISTS delivery_attempts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  intent_id INTEGER NOT NULL REFERENCES delivery_intents(id) ON DELETE CASCADE,
-  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  started_at TEXT NOT NULL DEFAULT (datetime('now')),
-  finished_at TEXT,
-  outcome TEXT NOT NULL DEFAULT 'held',
-  error_code TEXT NOT NULL DEFAULT '',
-  error TEXT NOT NULL DEFAULT '',
-  provider_message_id TEXT,
-  provider_thread_id TEXT,
-  simulated INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_delivery_attempts_intent ON delivery_attempts(intent_id, id);
 
 CREATE TABLE IF NOT EXISTS ref_counters (
   year     INTEGER PRIMARY KEY,
@@ -416,6 +390,10 @@ CREATE TABLE IF NOT EXISTS organizations (
   logo TEXT,
   ref_prefix TEXT NOT NULL DEFAULT 'ORG',
   theme TEXT NOT NULL DEFAULT '{"primary":"#334155","accent":"#0f766e"}',
+  -- Suspension: non-NULL means the institution and everything it owns is
+  -- blocked. Data is retained; only access and mail are stopped.
+  suspended_at TEXT,
+  suspended_reason TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS case_types (
@@ -496,6 +474,30 @@ CREATE TABLE IF NOT EXISTS secrets (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (organization_id, key)
 );
+-- ── Intake holds (attribution the product refuses to guess) ─────────────────
+-- Mail whose organization cannot be established unambiguously is held here.
+-- It is NOT filed into any tenant and NOT disclosed to customers; only a
+-- platform operator sees it and decides where it belongs.
+CREATE TABLE IF NOT EXISTS intake_holds (
+  id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider                  TEXT NOT NULL DEFAULT 'gmail',
+  message_id                TEXT NOT NULL,
+  connection_organization_id INTEGER,
+  delivered_to              TEXT NOT NULL DEFAULT '',
+  envelope_from             TEXT NOT NULL DEFAULT '',
+  subject                   TEXT NOT NULL DEFAULT '',
+  reason                    TEXT NOT NULL,
+  detail                    TEXT NOT NULL DEFAULT '',
+  held_at                   TEXT NOT NULL DEFAULT (datetime('now')),
+  released_at               TEXT,
+  released_by               TEXT,
+  released_organization_id  INTEGER,
+  completed_at              TEXT,
+  discarded_at              TEXT,
+  UNIQUE (provider, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_intake_holds_open ON intake_holds(discarded_at, completed_at, id);
+
 CREATE TABLE IF NOT EXISTS workflow_rules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -704,17 +706,16 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["document_definitions", "axis", "TEXT"],
   ["document_definitions", "axis_values", "TEXT"],
   ["applicants", "axis_selections", "TEXT"],
+  ["staff_users", "is_platform_admin", "INTEGER NOT NULL DEFAULT 0"],
   ["staff_users", "google_email", "TEXT"],
   ["staff_users", "google_sub", "TEXT"],
-  // Explicit platform-operator flag: the ONLY source of installation
-  // privileges. Never derived from organization id; new signups get 0.
-  ["staff_users", "platform_operator", "INTEGER NOT NULL DEFAULT 0"],
-  // Organization suspension: while set, intake and sending are held with
-  // an explicit reason. Billing entitlement is a separate gate.
-  ["organizations", "suspended_at", "TEXT"],
-  ["organizations", "suspended_reason", "TEXT"],
-  // OAuth transactions bound to an organization (mailbox connect flow).
-  ["oauth_transactions", "organization_id", "INTEGER"]];
+  // Customer-owned configuration is per organization; the shared `secrets`
+  // table becomes installation-scoped (organization 1) so a platform-wide
+  // secret can never be shadowed by a customer row and vice versa.
+  ["organization_settings", "updated_at", "TEXT NOT NULL DEFAULT (datetime('now'))"],
+  ["oauth_transactions", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE CASCADE"],
+  ["oauth_transactions", "session_hash", "TEXT"],
+  ["dead_letters", "organization_id", "INTEGER NOT NULL DEFAULT 1"]];
 
 /**
  * SCHEMA carries tables and indexes in one string, and an index may reference
@@ -833,9 +834,151 @@ function tenantConstraints(db: Database.Database): void {
       withTenantColumn.replace(globalIntakes, "name TEXT NOT NULL").replace(/\)\s*$/, ", PRIMARY KEY (organization_id, name))")
     );
   }
+  // The per-category send allowlist used to be global (category PRIMARY KEY),
+  // so one tenant's release sent mail for every tenant. Rebuild per tenant.
+  const automationSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'automation_config'").get() as { sql: string } | undefined)?.sql;
+  if (automationSql && /"category"\s+TEXT\s+PRIMARY KEY/i.test(automationSql)) {
+    const withTenant = /organization_id/i.test(automationSql)
+      ? automationSql
+      : automationSql.replace(/\)\s*$/, ", organization_id INTEGER NOT NULL DEFAULT 1)");
+    rebuildConstraint(
+      db,
+      "automation_config",
+      withTenant.replace(/"category"\s+TEXT\s+PRIMARY KEY/i, "category TEXT NOT NULL").replace(/\)\s*$/, ", PRIMARY KEY (organization_id, category))")
+    );
+  }
   const processedSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'processed_emails'").get() as { sql: string }).sql;
   const singleKey = /("?email_id"?\s+TEXT)\s+PRIMARY KEY/i;
   if (singleKey.test(processedSql)) rebuildConstraint(db, "processed_emails", processedSql.replace(singleKey, "$1 NOT NULL").replace(/\)\s*$/, ", PRIMARY KEY (organization_id, email_id))"));
+  // Dead letters used to be keyed by message id alone, so one tenant parking a
+  // message hid it from every other tenant that received the same id. Rebuild
+  // to a per-organization key, preserving existing rows (they belong to the
+  // connection that parked them — the head office, where the only connection
+  // used to live).
+  const deadSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dead_letters'").get() as { sql: string } | undefined)?.sql;
+  if (deadSql && /message_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(deadSql)) {
+    rebuildConstraint(
+      db,
+      "dead_letters",
+      deadSql
+        .replace(/message_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i, "message_id TEXT NOT NULL")
+        .replace(/\)\s*$/, ", UNIQUE (organization_id, message_id))")
+    );
+  }
+}
+
+export const LEGACY_SETTINGS_ORGANIZATION_MIGRATION_MARKER = "organization_settings_v1";
+
+/**
+ * Which organization owns the data a pre-tenant database already contains.
+ *
+ * The old shared Gmail configuration, the legacy settings rows and the cases
+ * fetched through that one connection all belong to the installation's FIRST
+ * organization — the tenant every earlier release hard-coded. There is no
+ * second candidate, and guessing one would be worse than saying so.
+ */
+function legacyOwningOrganization(db: Database.Database): number | null {
+  const explicit = db.prepare("SELECT value FROM settings WHERE key = 'primary_organization_id'").get() as { value: string } | undefined;
+  const named = Number(String(explicit?.value ?? "").trim());
+  if (Number.isInteger(named) && named > 0 && db.prepare("SELECT 1 FROM organizations WHERE id = ?").get(named)) return named;
+  const first = db.prepare("SELECT id FROM organizations ORDER BY id LIMIT 1").get() as { id: number } | undefined;
+  return first?.id ?? null;
+}
+
+/** Settings a customer owns: they belong to an organization, never to the
+ *  installation. A bare (installation-scoped) row for one of these is legacy
+ *  state and is handed to the organization below. */
+export const CUSTOMER_OWNED_SETTING_KEYS: readonly string[] = [
+  "institution_name",
+  "sla_target_hours",
+  "escalation_hours",
+  "unanswered_target_hours",
+  "followup_ladder_days",
+  "retention_days",
+  "automation_mode",
+  "intake_hotwords",
+  "classifier_prompt",
+  "gmail_public_base_url",
+  "gmail_lookback_days",
+  "gmail_last_sync_at",
+  "gmail_last_error",
+  "splash_tagline",
+];
+
+/**
+ * Move the single shared Gmail configuration to the organization that owned it
+ * (and its secrets, where the old code wrote them). Organization 1 is the only
+ * tenant that ever existed before this change, so it is the only recipient.
+ *
+ * Explicitly NOT a copy loop: the same mailbox credentials must never appear
+ * under a second organization, whatever the future multi-tenant shape.
+ */
+function migrateLegacyMailConnection(db: Database.Database, markerKey: string): void {
+  if (db.prepare("SELECT 1 FROM settings WHERE key = ?").get(markerKey)) return;
+  const hasLegacyRows = db.prepare("SELECT COUNT(*) AS n FROM settings WHERE key IN ('gmail_address','gmail_client_id') AND value <> ''").get() as { n: number };
+  const hasLegacySecrets = db.prepare("SELECT COUNT(*) AS n FROM secrets WHERE organization_id = 1 AND key IN ('gmail_client_secret','gmail_refresh_token') AND value <> ''").get() as { n: number };
+  if (hasLegacyRows.n === 0 && hasLegacySecrets.n === 0) {
+    db.prepare("INSERT INTO settings (key, value) VALUES (?, '1')").run(markerKey);
+    return;
+  }
+  const owner = legacyOwningOrganization(db);
+  if (owner === null) return; // no tenant to own it — keep the rows, retry next boot
+  const read = (key: string): string => (db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined)?.value ?? "";
+  const secretAtHeadOffice = (key: string): string => (db.prepare("SELECT value FROM secrets WHERE organization_id = 1 AND key = ?").get(key) as { value: string } | undefined)?.value ?? "";
+  // The credentials are written in the encrypted format when a key is
+  // configured; a plaintext legacy row is still readable, and
+  // `npm run secrets:encrypt` rewrites it.
+  const seal = (value: string): string => (value && secretsEncryptionAvailable() ? encryptSecret(value) : value);
+  const connection = {
+    address: read("gmail_address"),
+    client_id: read("gmail_client_id"),
+    public_base_url: read("gmail_public_base_url"),
+    refresh_token: seal(secretAtHeadOffice("gmail_refresh_token")),
+    client_secret: seal(secretAtHeadOffice("gmail_client_secret")),
+    disabled: read("gmail_disabled"),
+    last_sync_at: read("gmail_last_sync_at") || null,
+    last_sync_error: read("gmail_last_error"),
+  };
+  db.prepare(`INSERT INTO organization_mail_connections
+      (organization_id, address, client_id, public_base_url, refresh_token, client_secret, disabled, last_sync_at, last_sync_error, connected_at)
+      VALUES (?,?,?,?,?,?,?,?,?, datetime('now'))
+      ON CONFLICT(organization_id) DO NOTHING`)
+    .run(owner, connection.address, connection.client_id, connection.public_base_url,
+      connection.refresh_token, connection.client_secret, connection.disabled,
+      connection.last_sync_at, connection.last_sync_error);
+  // The old shared rows are retired so nothing can read them as a fallback for
+  // a DIFFERENT organization. The values now live in one organization's
+  // connection and nowhere else.
+  db.prepare("DELETE FROM settings WHERE key IN ('gmail_address','gmail_client_id','gmail_disabled','gmail_last_sync_at','gmail_last_error')").run();
+  db.prepare("DELETE FROM secrets WHERE organization_id = 1 AND key IN ('gmail_client_secret','gmail_refresh_token')").run();
+  db.prepare("INSERT INTO settings (key, value) VALUES (?, '1')").run(markerKey);
+}
+
+/**
+ * Hand every customer-owned setting to the organization that owned the data.
+ *
+ * Existing values are preserved verbatim (cases, workflows and billing read
+ * them), and the bare row is removed so no organization can inherit another
+ * tenant's value by omission. The marker makes the step once-only: a value an
+ * administrator later clears must not be resurrected on the next boot.
+ */
+function migrateLegacyOrganizationSettings(db: Database.Database): void {
+  const marker = db.prepare("SELECT 1 FROM settings WHERE key = ?").get(LEGACY_SETTINGS_ORGANIZATION_MIGRATION_MARKER);
+  if (marker) return;
+  const legacyRows = db.prepare(
+    `SELECT key, value FROM settings WHERE key IN (${CUSTOMER_OWNED_SETTING_KEYS.map(() => "?").join(",")})`
+  ).all(...CUSTOMER_OWNED_SETTING_KEYS) as Array<{ key: string; value: string }>;
+  if (legacyRows.length === 0) {
+    db.prepare("INSERT INTO settings (key, value) VALUES (?, '1')").run(LEGACY_SETTINGS_ORGANIZATION_MIGRATION_MARKER);
+    return;
+  }
+  const owner = legacyOwningOrganization(db);
+  if (owner === null) return; // no tenant yet — keep the rows and retry after setup
+  const insert = db.prepare(`INSERT INTO organization_settings (organization_id, key, value)
+    VALUES (?, ?, ?) ON CONFLICT(organization_id, key) DO NOTHING`);
+  for (const row of legacyRows) insert.run(owner, row.key, row.value);
+  db.prepare(`DELETE FROM settings WHERE key IN (${CUSTOMER_OWNED_SETTING_KEYS.map(() => "?").join(",")})`).run(...CUSTOMER_OWNED_SETTING_KEYS);
+  db.prepare("INSERT INTO settings (key, value) VALUES (?, '1')").run(LEGACY_SETTINGS_ORGANIZATION_MIGRATION_MARKER);
 }
 
 export const LEGACY_TEMPLATE_MIGRATION_MARKER = "organization_templates_v1";
@@ -876,41 +1019,6 @@ function migrateLegacyTemplates(db: Database.Database): void {
   }
 }
 
-/**
- * Migrate the legacy installation-global Gmail connection to its explicit
- * owner. The legacy address must match exactly one organization's
- * inbound_address; otherwise the connection is held for an operator
- * (`legacy_gmail_hold` setting + audit row) and NOT assigned anywhere.
- * Idempotent via the `legacy_gmail_migration_v1` marker. The refresh
- * token is copied as-is into the encrypted connection column only when
- * the caller can encrypt it — this migration runs inside openDb before
- * any key is guaranteed, so it records the hold/owner decision and the
- * token copy happens lazily in Repo.ensureLegacyConnectionMigrated(),
- * which has access to the encryption key. Here we only decide ownership.
- */
-function migrateLegacyGmailConnection(db: Database.Database): void {
-  if (db.prepare("SELECT 1 FROM settings WHERE key = 'legacy_gmail_migration_v1'").get()) return;
-  const address = ((db.prepare("SELECT value FROM settings WHERE key = 'gmail_address'").get() as { value: string } | undefined)?.value ?? "").trim().toLowerCase();
-  const hasLegacy = Boolean(address) && Boolean(
-    db.prepare("SELECT 1 FROM secrets WHERE key = 'gmail_refresh_token' AND value <> ''").get()
-  );
-  if (!hasLegacy) {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('legacy_gmail_migration_v1', 'no_legacy_connection')").run();
-    return;
-  }
-  const owners = db.prepare("SELECT id FROM organizations WHERE lower(inbound_address) = ?").all(address) as Array<{ id: number }>;
-  if (owners.length === 1) {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('legacy_gmail_migration_v1', ?)").run(`owner:${owners[0].id}`);
-  } else {
-    // Unknown or conflicting attribution: hold for an operator. Never
-    // organization 1 by default, never duplicated across tenants.
-    db.prepare("INSERT INTO settings (key, value) VALUES ('legacy_gmail_migration_v1', 'held_for_operator')").run();
-    db.prepare("INSERT INTO settings (key, value) VALUES ('legacy_gmail_hold', ?)").run(
-      `Legacy Gmail connection for ${address} has no single explicit owner (${owners.length} matching organizations) — held for operator review; not assigned to any workspace.`
-    );
-  }
-}
-
 function migrate(db: Database.Database): void {
   const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((table) => table.name));
   // Legacy storage names are rewritten while views are still attached, so SQLite
@@ -929,18 +1037,17 @@ function migrate(db: Database.Database): void {
   const suspendedViews = suspendViews(db);
   db.exec(SCHEMA_TABLES);
   for (const [table, name, definition] of ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
-  // SQLite cannot ALTER a CHECK constraint. Preserve outstanding OAuth
-  // transactions while widening the purpose constraint on pre-v3 databases.
-  const oauthSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'oauth_transactions'").get() as { sql: string }).sql;
+  // Widen the legacy CHECK without losing existing, session-bound transactions.
+  const oauthSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='oauth_transactions'").get() as { sql: string }).sql;
   if (!oauthSql.includes("'google_signup'")) {
     db.exec(`CREATE TABLE oauth_transactions_v3 (
       state_hash TEXT PRIMARY KEY, browser_hash TEXT NOT NULL,
-      purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup','gmail_connect_org')),
+      purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
       staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
       organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
-      expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      session_hash TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
-    INSERT INTO oauth_transactions_v3 SELECT state_hash, browser_hash, purpose, staff_id, organization_id, expires_at, created_at FROM oauth_transactions;
+    INSERT INTO oauth_transactions_v3 SELECT state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, expires_at, created_at FROM oauth_transactions;
     DROP TABLE oauth_transactions;
     ALTER TABLE oauth_transactions_v3 RENAME TO oauth_transactions;`);
   }
@@ -977,6 +1084,12 @@ function migrate(db: Database.Database): void {
   // Non-destructive template migration: the old table stays in place as a
   // read fallback until a separately approved cleanup removes it.
   migrateLegacyTemplates(db);
+  // Tenant ownership of the old shared configuration. Order matters: the
+  // settings move first (so `primary_organization_id`/`institution_name`, which
+  // describe the owning tenant, are already where the connection lookup reads
+  // them), then the single mailbox connection is attributed to that tenant.
+  migrateLegacyOrganizationSettings(db);
+  migrateLegacyMailConnection(db, "organization_mail_connection_v1");
   db.exec("CREATE INDEX IF NOT EXISTS idx_outbox_applicant ON outbox(applicant_id)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_cases_org_email ON applicants(organization_id,email_address)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_emails_org_thread ON emails(organization_id,thread_id)");
@@ -984,20 +1097,6 @@ function migrate(db: Database.Database): void {
   // Materialize billing state for every tenant, including legacy installations,
   // so operations can track trials/locks without waiting for a tenant visit.
   db.exec("INSERT OR IGNORE INTO billing_subscriptions (organization_id, status) SELECT id, 'card_required' FROM organizations");
-  // Platform-operator backfill (explicit flag, never organization id):
-  // legacy first-run admins (organization 1) keep the installation
-  // capability they already had; every later account defaults to 0 and
-  // new signups never receive it. Runs once, guarded by the marker.
-  if (!db.prepare("SELECT 1 FROM settings WHERE key = 'platform_operator_v1'").get()) {
-    db.exec("UPDATE staff_users SET platform_operator = 1 WHERE role = 'admin' AND COALESCE(organization_id, 1) = 1");
-    db.prepare("INSERT INTO settings (key, value) VALUES ('platform_operator_v1', '1')").run();
-  }
-  // Legacy shared Gmail connection migration: migrate ONLY to an explicit
-  // owner — the single organization whose inbound_address matches the
-  // legacy mailbox address. Anything else is held for an operator (never
-  // assigned to organization 1, never duplicated across tenants). The
-  // legacy rows themselves are left in place so rollback keeps working.
-  migrateLegacyGmailConnection(db);
   resumeViews(db, suspendedViews);
   db.pragma("user_version = 3");
 }

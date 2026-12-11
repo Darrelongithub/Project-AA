@@ -145,6 +145,9 @@ describe("DEMO — second organization", () => {
     const repo = fresh();
     const { organizationId: demoId } = seedDemoOrganization(repo);
     repo.createStaff("admin", "Administrator", hashPassword("admin123"), "admin");
+    // Tenant switching is a platform capability (support/provisioning), not a
+    // head-office right — grant it explicitly to the operator here.
+    repo.setPlatformAdmin(repo.getStaffByUsername("admin")!.id, true);
     // An Organization #1 case that shares the SAME contact email.
     const orgOneCase = repo.createCase({ emailAddress: "jordan.rivera@example.test", threadId: "org1-thread", organizationId: 1, caseTypeCode: "SERVICE_REQUEST", fullName: "Org One Person" });
     const sender = new MockSender();

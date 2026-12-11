@@ -117,7 +117,8 @@ describe("Google customer signup", () => {
     expect(callback.headers.get("set-cookie")).toContain("sid=");
     const customer = repo.getStaffByGoogleSub("new-customer-sub")!;
     expect(customer.role).toBe("admin");
-    expect(repo.isPlatformOperator(customer.id)).toBe(false);
+    expect(repo.isPlatformAdmin(customer.id)).toBe(false);
+    expect(repo.getSession(repo.createSession(customer.id).token)?.staff.can_switch_org).toBe(false);
     expect(repo.listOrganizations()).toHaveLength(initial + 1);
     expect(repo.db.prepare("SELECT status FROM billing_subscriptions WHERE organization_id = ?").get(customer.organization_id)).toEqual({ status: "card_required" });
     const replay = await httpFetch(callbackUrl, { headers: { cookie: cookie("", flow.browser) }, redirect: "manual" });
@@ -127,7 +128,7 @@ describe("Google customer signup", () => {
     expect(returning.headers.get("location")).toBe("/");
     expect(repo.listOrganizations()).toHaveLength(initial + 1);
     const customerSession = repo.createSession(customer.id);
-    const forbidden = await httpFetch(`${base}/settings/gmail/disconnect`, { method: "POST", redirect: "manual", headers: { cookie: cookie(customerSession.token), "content-type": "application/x-www-form-urlencoded" }, body: `_csrf=${customerSession.csrf}` });
+    const forbidden = await httpFetch(`${base}/platform`, { redirect: "manual", headers: { cookie: cookie(customerSession.token) } });
     expect(forbidden.status).toBe(403);
   });
 });
@@ -138,15 +139,19 @@ describe("Google identity OAuth security and behavior", () => {
     const browser = "f".repeat(64);
     repo.createOAuthTransaction({
       state, browserToken: browser, purpose: "google_login", staffId: null,
+      // Sign-in authenticates a person, not a mailbox: no tenant is bound.
+      organizationId: null,
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
     expect(repo.consumeOAuthTransaction({ state, browserToken: "0".repeat(64), staffId: null })).toBeNull();
-    expect(repo.consumeOAuthTransaction({ state, browserToken: browser, staffId: null })).toEqual({ purpose: "google_login", staffId: null });
+    // A person-level transaction carries no tenant; the returned record says so.
+    expect(repo.consumeOAuthTransaction({ state, browserToken: browser, staffId: null })).toEqual({ purpose: "google_login", staffId: null, organizationId: null });
     expect(repo.consumeOAuthTransaction({ state, browserToken: browser, staffId: null })).toBeNull();
 
     const expired = "1".repeat(64);
     repo.createOAuthTransaction({
       state: expired, browserToken: browser, purpose: "google_login", staffId: null,
+      organizationId: null,
       expiresAt: new Date(Date.now() - 60_000).toISOString(),
     });
     expect(repo.consumeOAuthTransaction({ state: expired, browserToken: browser, staffId: null })).toBeNull();
@@ -170,8 +175,9 @@ describe("Google identity OAuth security and behavior", () => {
   });
 
   it("does not let an unlinked Google account replace the workspace Gmail token or auto-login by username", async () => {
-    repo.setSecret("gmail_refresh_token", "existing-workspace-refresh-token");
-    repo.setSetting("gmail_disabled", "1");
+    // The head-office organization's mailbox connection stands in for "the
+    // workspace Gmail token" of old: signing in with Google must not touch it.
+    repo.saveMailConnection(1, { address: "intake@example.org", clientId: "cid", refreshToken: "existing-workspace-refresh-token", disabled: "1" });
     repo.createStaff("victim", "Victim Account", hashPassword("victim-password-123"), "user");
     const flow = await beginLogin();
     const fetchMock = stubGoogleFetch(
@@ -185,8 +191,9 @@ describe("Google identity OAuth security and behavior", () => {
     expect(callback.status, await callback.text()).toBe(302);
     expect(decodeURIComponent(callback.headers.get("location")!)).toContain("No staff account is linked");
     expect(callback.headers.get("set-cookie") ?? "").not.toContain("sid=");
-    expect(repo.getSecret("gmail_refresh_token")).toBe("existing-workspace-refresh-token");
-    expect(repo.getSetting("gmail_disabled", "")).toBe("1");
+    const connection = repo.getMailConnection(1)!;
+    expect(connection.refresh_token).toBe("existing-workspace-refresh-token");
+    expect(connection.disabled).toBe("1");
     expect(repo.getStaffByGoogleSub("attacker-google-sub")).toBeUndefined();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -211,12 +218,12 @@ describe("Google identity OAuth security and behavior", () => {
     expect(decodeURIComponent(callback.headers.get("location")!)).toContain("already linked to another staff account");
     expect(repo.getStaffByGoogleSub("google-sub-admin")?.id).toBe(adminId);
     expect(repo.getGoogleEmailForStaff(staffId)).toBeNull();
-    expect(repo.getSecret("gmail_refresh_token")).toBe("");
+    expect(repo.getMailConnection(1)?.refresh_token ?? "").toBe("");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("links a verified identity only to the initiating account and keeps identity OAuth separate from Gmail", async () => {
-    repo.setSecret("gmail_refresh_token", "mailbox-token");
+    repo.saveMailConnection(1, { address: "intake@example.org", clientId: "cid", refreshToken: "mailbox-token" });
     const start = await beginLink(staff);
     const authorize = new URL(start.headers.get("location")!);
     const browser = browserToken(start);
@@ -229,14 +236,14 @@ describe("Google identity OAuth security and behavior", () => {
     expect(decodeURIComponent(callback.headers.get("location")!)).toContain("Google account linked successfully");
     expect(repo.getStaffByGoogleSub("google-sub-staff")?.id).toBe(staffId);
     expect(repo.getGoogleEmailForStaff(staffId)).toBe("staff@example.test");
-    expect(repo.getSecret("gmail_refresh_token")).toBe("mailbox-token");
+    expect(repo.getMailConnection(1)?.refresh_token).toBe("mailbox-token");
 
     const account = await httpFetch(`${base}/account`, { headers: { cookie: cookie(staff.token) } });
     expect(await account.text()).toContain("Linked as <b>staff@example.test</b>");
   });
 
   it("signs in only the account linked by immutable Google subject and never uses the Gmail token response", async () => {
-    repo.setSecret("gmail_refresh_token", "workspace-mail-token");
+    repo.saveMailConnection(1, { address: "intake@example.org", clientId: "cid", refreshToken: "workspace-mail-token" });
     const flow = await beginLogin();
     stubGoogleFetch({ sub: "google-sub-admin", email: "admin@example.test" }, { refresh_token: "not-for-login" });
 
@@ -246,12 +253,12 @@ describe("Google identity OAuth security and behavior", () => {
     expect(callback.status).toBe(302);
     expect(callback.headers.get("location")).toBe("/");
     expect(callback.headers.get("set-cookie")).toContain("sid=");
-    expect(repo.getSecret("gmail_refresh_token")).toBe("workspace-mail-token");
+    expect(repo.getMailConnection(1)?.refresh_token).toBe("workspace-mail-token");
   });
 
   it("stores Gmail refresh credentials only through the admin-bound Gmail authorization callback", async () => {
-    repo.setSetting("gmail_client_id", "gmail-client-id");
-    repo.setSecret("gmail_client_secret", "gmail-client-secret");
+    // The OAuth client belongs to the organization whose mailbox it authorizes.
+    repo.saveMailConnection(1, { clientId: "gmail-client-id", clientSecret: "gmail-client-secret" });
     const start = await httpFetch(`${base}/settings/gmail/connect`, {
       headers: { cookie: cookie(admin.token) }, redirect: "manual",
     });
@@ -266,14 +273,14 @@ describe("Google identity OAuth security and behavior", () => {
       headers: { cookie: cookie(staff.token, browser) }, redirect: "manual",
     });
     expect(wrongSession.status).toBe(403);
-    expect(repo.getSecret("gmail_refresh_token")).toBe("");
+    expect(repo.getMailConnection(1)?.refresh_token ?? "").toBe("");
     expect(fetchMock).not.toHaveBeenCalled();
 
     const callback = await httpFetch(`${base}/settings/gmail/callback?state=${authorize.searchParams.get("state")}&code=mock-code`, {
       headers: { cookie: cookie(admin.token, browser) }, redirect: "manual",
     });
     expect(callback.status).toBe(302);
-    expect(repo.getSecret("gmail_refresh_token")).toBe("verified-mailbox-token");
+    expect(repo.getMailConnection(1)?.refresh_token).toBe("verified-mailbox-token");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

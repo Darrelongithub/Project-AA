@@ -39,7 +39,8 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       brand: organization ? {
         ...organizationTheme(repo, id),
         logo: organization.logo,
-        tagline: id === 1 ? repo.getSetting("splash_tagline", "") : "",
+        // Per-organization brand copy (empty when this workspace has none).
+        tagline: repo.getOrganizationSetting(id, "splash_tagline", ""),
       } : undefined,
       organizations: user?.role === "admin" && user.can_switch_org ? repo.listOrganizations().map((item) => ({ id: item.id, name: organizationName(repo, item.id) })) : [],
       activeOrganizationId: id,
@@ -103,6 +104,10 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
 
   const rawWebhookBody = express.raw({ type: "application/json", limit: "128kb" });
   app.post("/billing/paystack/webhook", (req, res, next) => {
+    if (process.env.RESTORE_DRILL === "1") {
+      res.status(503).json({ ok: false, error: "restore_drill" });
+      return;
+    }
     noStore(res);
     rawWebhookBody(req, res, (err: unknown) => {
       if (!err) return next();

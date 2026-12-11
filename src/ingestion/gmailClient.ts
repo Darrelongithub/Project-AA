@@ -461,8 +461,8 @@ export class GmailClient {
         requestBody: withThread ? { raw: encoded, threadId } : { raw: encoded },
       });
       return {
-        providerMessageId: res.data?.id ?? null,
-        providerThreadId: res.data?.threadId ?? threadId ?? null,
+        providerMessageId: res?.data?.id ?? null,
+        providerThreadId: res?.data?.threadId ?? threadId ?? null,
       };
     };
     try {

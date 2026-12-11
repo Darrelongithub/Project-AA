@@ -77,6 +77,8 @@ describe("CTR — CaseType round", () => {
   it("configures a second organization through the admin CaseType routes", async () => {
     const repo = fresh();
     repo.createStaff("admin", "Administrator", hashPassword("admin123"), "admin");
+    // Provisioning another institution is a platform-operator action.
+    repo.setPlatformAdmin(repo.getStaffByUsername("admin")!.id, true);
     const sender = new MockSender();
     const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender } };
     const app = createApp({ repo, ctx });

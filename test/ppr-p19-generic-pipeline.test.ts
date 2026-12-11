@@ -75,6 +75,8 @@ describe("PPR P1-9: core pipeline with education fully off — zero academic voc
   beforeAll(async () => {
     repo = fresh();
     repo.createStaff("admin", "Administrator", hashPassword("admin123"), "admin");
+    // Provisioning another institution is a platform-operator action.
+    repo.setPlatformAdmin(repo.getStaffByUsername("admin")!.id, true);
     sender = new MockSender();
     ctx = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender } };
     const app = createApp({ repo, ctx });

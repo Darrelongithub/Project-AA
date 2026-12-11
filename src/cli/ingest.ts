@@ -1,63 +1,100 @@
 /**
- * `npm run ingest` — live mode: pull recent incoming mail from Gmail All Mail
- * and run it through the pipeline.
+ * `npm run ingest` — pull recent incoming mail for EVERY connected organization
+ * and run it through that organization's own pipeline.
  *
  *   npm run ingest            # one pass over recent mail
  *   npm run ingest -- --watch # keep polling every 60s
  *
- * Requires MODE=live plus GMAIL_* in .env. Gemini is optional and reads only
- * the key already stored in this database through Settings → Connections.
+ * There is no installation-wide mailbox: each organization's own connection is
+ * polled with its own credentials, its own lookback window and its own lock, and
+ * the mail it fetches is stamped with that organization at the connector
+ * boundary. A mailbox that fails is reported and skipped — it never stops
+ * another organization's pass.
+ *
+ * `MODE=live` plus `GMAIL_*` in the environment still works for a single-customer
+ * deployment: the environment mailbox is adopted by the organization that owns
+ * the installation, as that organization's own connection. It is never a shared
+ * credential other tenants can borrow.
  */
 import { loadConfig } from "../config";
 import { openDb } from "../db/db";
 import { Repo } from "../db/repo";
 import { seedDefaults } from "../db/seed";
-import { GmailClient } from "../ingestion/gmailClient";
-import { ingestNewEmails } from "../ingestion";
+import { ConnectionLocks, syncAllMailboxes, type ConnectionSyncDeps } from "../ingestion/connections";
 import { buildAdapters, type PipelineContext } from "../pipeline/adapters";
 import { GmailSender } from "../ingestion/sender";
-import { log } from "../util/log";
+import { log, logField } from "../util/log";
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
-  if (cfg.mode !== "live" || !cfg.gmail) {
+  const repo = new Repo(openDb(cfg.dbPath));
+  seedDefaults(repo, { live: cfg.mode === "live" });
+  if (!repo.listOrganizations().length) throw new Error("Complete first-run setup and configure an organization before ingestion.");
+
+  const envSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || undefined;
+
+  // A single-customer deployment can still supply the mailbox in the
+  // environment. It becomes the first organization's OWN connection, and only
+  // when that organization has no connection of its own — it is never handed to
+  // a second organization.
+  if (cfg.mode === "live" && cfg.gmail) {
+    const owner = repo.listOrganizations()[0].id;
+    const existing = repo.getMailConnection(owner);
+    if (!existing?.refresh_token.trim()) {
+      repo.saveMailConnection(owner, {
+        address: cfg.gmail.address,
+        clientId: cfg.gmail.clientId,
+        clientSecret: cfg.gmail.clientSecret,
+        refreshToken: cfg.gmail.refreshToken,
+      });
+      log(`ingest: environment mailbox adopted by organization #${owner}`);
+    }
+  }
+
+  const connected = repo.listMailConnections().filter((c) => c.refresh_token.trim() && c.address.trim());
+  if (connected.length === 0) {
     console.error(
       [
-        "Live ingestion is not configured.",
+        "No organization has a connected mailbox.",
         "",
-        "Set these in .env (copy .env.example):",
+        "Connect one through the console (Settings → Connections), or set GMAIL_* in .env",
+        "for a single-customer deployment:",
         "  MODE=live",
         "  GMAIL_ADDRESS, GMAIL_OAUTH_CLIENT_ID, GMAIL_OAUTH_CLIENT_SECRET, GMAIL_OAUTH_REFRESH_TOKEN",
-        "",
-        "Tip: `npm run serve`, then connect Gmail under Settings → Connections.",
-        "Gemini is optional; save its key in that same database under Settings → Connections."
       ].join("\n")
     );
     process.exit(1);
   }
 
-  const repo = new Repo(openDb(cfg.dbPath));
-  seedDefaults(repo, { live: true });
-  if (!repo.listOrganizations().length) throw new Error("Complete first-run setup and configure an organization before ingestion.");
-
-  const gmail = new GmailClient(cfg.gmail);
-  const adapters = buildAdapters(cfg, new GmailSender(gmail), repo);
+  const sender = new GmailSender({ repo, envSecret });
   const ctx: PipelineContext = {
     repo,
-    adapters,
+    adapters: buildAdapters(cfg, sender, repo),
     jsonlPath: cfg.logToFile ? "./logs/decisions.jsonl" : undefined,
   };
-  const opts = { autoMissingDocsEmails: cfg.autoMissingDocsEmails, autoStatusAnswers: cfg.autoStatusAnswers };
+  const deps: ConnectionSyncDeps = {
+    repo,
+    ctx,
+    envSecret,
+    // ONE lock registry for the process, so the poll and a manual sync can never
+    // run the same organization's mailbox at the same time.
+    locks: new ConnectionLocks(),
+  };
 
   const watch = process.argv.includes("--watch");
   do {
-    log(`ingest: pass starting (lookback ${cfg.ingestLookbackDays}d)`);
-    const results = await ingestNewEmails(gmail, ctx, cfg.ingestLookbackDays, opts);
-    log(`ingest: pass complete — ${results.length} email(s) processed`);
-    for (const r of results) {
-      if (r.skipped) continue;
-      log(`ingest:   ${r.refNumber} → ${r.finalStatus} (auto=${r.autoKind ?? "none"})`);
+    log(`ingest: pass starting across ${connected.length} connection(s)`);
+    const results = await syncAllMailboxes(deps);
+    let processed = 0;
+    for (const result of results) {
+      if (result.error) {
+        log(`ingest: organization #${result.organizationId} FAILED — ${logField(result.error.message)} (other organizations are unaffected)`, "error");
+        continue;
+      }
+      processed += result.processed;
+      log(`ingest: organization #${result.organizationId} — ${result.processed} email(s) processed`);
     }
+    log(`ingest: pass complete — ${processed} email(s) processed across ${results.length} organization(s)`);
     if (watch) {
       log("ingest: sleeping 60s…");
       await new Promise((r) => setTimeout(r, 60_000));
