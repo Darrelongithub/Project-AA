@@ -2291,10 +2291,6 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
 <h1 style="margin-top:34px">Connections</h1>
 <div class="sub">This institution's mailbox, document AI and inbound channels.</div>
 
-${insecurePublicRedirect ? `<div class="card" role="alert" style="border-color:#f0b4ae">
-  <b>This looks like it is behind a proxy.</b>
-  <p class="small" style="margin:6px 0 0">The redirect URI below is plain <span class="mono">http://</span> on a public host, which Google will not let you register for a web client. Set the canonical <b>Public base URL</b> in the platform console (or reach the console over https) so the address shown here is the one Google sees.</p>
-</div>` : ""}
 <div class="card" id="gmail">
   <h2>Gmail mailbox connection ${connected
     ? `<span class="badge b-green">connected — live sorting on</span>`

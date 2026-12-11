@@ -37,7 +37,6 @@ import { readBackText, documentIssuesText, internalNote } from "../extraction/fe
 import { decide, docLabel, normalizeName } from "../rules";
 import { evaluateCaseTypeRules } from "../rules/caseType";
 import { caseTypeGate, gate } from "../gate";
-import { senderDelivers } from "../pipeline/adapters";
 import { fillSlots } from "../documents/matrix";
 import { categorizeEmail, classifyWithConfiguredCategories, priorityForCategory, CLASSIFIER_MIN_CONFIDENCE, type CategoryClassificationTrace } from "../categorize";
 import { emailTargetsKnownApplicant } from "../matching";

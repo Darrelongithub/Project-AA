@@ -24,7 +24,6 @@ import { LIFECYCLE_LABELS } from "../types";
 import { log } from "../util/log";
 import { organizationName, organizationSender, emailBanner } from "../branding";
 import { BillingRepository } from "../db/billing";
-import { senderDelivers } from "../pipeline/adapters";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
 const nowIso = () => new Date().toISOString();
