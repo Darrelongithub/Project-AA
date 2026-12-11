@@ -67,7 +67,8 @@ export function clearSessionCookie(secure = false, partitioned = false): string 
 export function authMiddleware(repo: Repo) {
   return (req: Request, _res: Response, next: NextFunction) => {
     const cookies = parseCookies(req.headers.cookie);
-    req.theme = cookies["theme"] === "light" ? "light" : "dark";
+    // Light is the current visual default; a saved dark preference is explicit.
+    req.theme = cookies["theme"] === "dark" ? "dark" : "light";
     const sid = cookies["sid"];
     if (sid) {
       const session = repo.getSession(sid);
@@ -101,6 +102,26 @@ export function requireRole(...roles: Array<StaffUser["role"]>) {
     }
     next();
   };
+}
+
+/**
+ * Platform (installation) administration. This is a SEPARATE capability from
+ * the tenant `admin` role: an institution's administrator must never reach
+ * these routes, and a platform operator does not gain access to case content
+ * by virtue of this flag.
+ */
+export function requirePlatformAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!req.staff) {
+    res.redirect("/login");
+    return;
+  }
+  if (req.staff.role !== "admin" || req.staff.is_platform_admin !== true) {
+    // Deliberately the same answer a tenant admin gets for an unknown route:
+    // the platform surface is not enumerable from inside a customer account.
+    res.status(404).send("Not found");
+    return;
+  }
+  next();
 }
 
 /** CSRF check for all state-changing POSTs from authenticated staff. */

@@ -281,6 +281,7 @@ describe("OR-2: queue placement follows the pipeline", () => {
 async function or4Server() {
   const repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
+  repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
   repo.createStaff("boss", "Owner", hashPassword("first-run-password-1"), "admin");
   const ctx: PipelineContext = {
     repo,
@@ -360,7 +361,12 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       expect(res.status).toBe(302);
       expect(res.headers.get("location")).toContain("/settings");
       expect(res.headers.get("location")).toContain("#connections");
-      expect(repo.getSetting("gmail_client_id", "")).toBe("12345-abc.apps.googleusercontent.com");
+      // Credentials belong to THIS institution's connection row, encrypted —
+      // not to a shared `gmail_*` setting any tenant could overwrite.
+      expect(repo.gmailConnectionStatus(1)?.clientIdPresent).toBe(true);
+      const stored = repo.getGmailConnection(1)!;
+      expect(stored.clientId).toBe("12345-abc.apps.googleusercontent.com");
+      expect(stored.clientSecret).toBe("GOCSPX-fake-secret");
     } finally {
       server.close();
     }
@@ -384,7 +390,11 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
         }).toString(),
         redirect: "manual",
       });
-      repo.setSecret("gmail_refresh_token", "1//fake-refresh-token");
+      repo.saveGmailConnection(1, {
+        address: "intake@example.org",
+        clientId: "12345-abc.apps.googleusercontent.com", clientSecret: "GOCSPX-fake-secret",
+        refreshToken: "1//fake-refresh-token",
+      });
       const res = await fetch(`${base}/settings/gmail/test`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },
@@ -394,7 +404,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       expect(res.status).toBe(302);
       const loc = decodeURIComponent(res.headers.get("location") || "");
       expect(loc).toMatch(/failed|not connected/i);
-      expect(repo.getSetting("gmail_last_error", "")).not.toBe("");
+      expect(repo.gmailConnectionStatus(1)?.lastError ?? "").not.toBe("");
     } finally {
       server.close();
     }
@@ -405,6 +415,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
     const dbPath = path.join(tmp, "db.sqlite");
     const repo = new Repo(openDb(dbPath));
     seedDefaults(repo);
+    repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
     repo.createStaff("boss", "Owner", hashPassword("first-run-password-1"), "admin");
     const ctx: PipelineContext = {
       repo,
@@ -414,6 +425,18 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
     try {
       const cookie = await or4Login(base);
       const csrf = await csrfFor(base, cookie);
+      // A tenant administrator cannot touch the installation-wide model key —
+      // that is a platform capability, not a head-office privilege.
+      const refused = await fetch(`${base}/settings/gemini`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+        body: new URLSearchParams({ _csrf: csrf, gemini_api_key: "AIza-fake-key-not-real" }).toString(),
+        redirect: "manual",
+      });
+      expect([403, 404]).toContain(refused.status);
+      expect(repo.getSecret("gemini_api_key")).toBe("");
+
+      repo.setPlatformAdmin(repo.getStaffByUsername("boss")!.id, true);
       const res = await fetch(`${base}/settings/gemini`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },
@@ -424,7 +447,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       const loc = decodeURIComponent(res.headers.get("location") || "");
       expect(loc).toMatch(/failed/i);
       expect(repo.getSetting("gemini_last_error", "")).not.toBe("");
-      const html = await (await fetch(`${base}/settings`, { headers: { cookie } })).text();
+      const html = await (await fetch(`${base}/platform`, { headers: { cookie } })).text();
       expect(html).toContain("Last test failed");
     } finally {
       server.close();

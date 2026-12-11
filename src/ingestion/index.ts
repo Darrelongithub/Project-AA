@@ -20,7 +20,12 @@ export async function ingestNewEmails(
   gmail: GmailClient,
   ctx: PipelineContext,
   lookbackDays: number,
-  opts?: PipelineOptions
+  opts?: PipelineOptions,
+  /** The tenant that OWNS this mailbox connection. Mail fetched through a
+   *  tenant's own connection belongs to that tenant unless it names a different
+   *  tenant's address — which is a conflict, held for an operator, never a
+   *  guess. */
+  boundOrganizationId?: number,
 ): Promise<ProcessResult[]> {
   const { repo } = ctx;
   let ids: string[];
@@ -66,24 +71,74 @@ export async function ingestNewEmails(
       continue;
     }
 
-    // WHICH tenant owns this message? One mailbox may serve several
-    // organizations, so attribution comes from the address it was delivered
-    // to. Unmatched mail falls back (the only tenant, else the head office)
-    // and SAYS SO: silently filing it under organization 1 is how cases end up
-    // in the wrong workspace with the wrong templates and reference prefix.
-    if (email.organizationId === undefined) {
-      const attribution = repo.organizationForInboundAddress(email.to);
-      if (attribution) {
-        email.organizationId = attribution.organizationId;
-        if (!attribution.matched && repo.listOrganizations().length > 1) {
-          repo.audit(null, "system", "tenant_attribution_fallback",
-            `"${email.subject}" to ${email.to || "(no recipient header)"} named no organization — filed under #${attribution.organizationId}; set each tenant's inbound address under Settings`);
-          log(`ingestion: "${logField(email.subject)}" matched no tenant address — filed under organization #${attribution.organizationId}`, "warn");
-        }
+    // WHICH tenant owns this message? Never a silent fallback.
+    //
+    //  - Fetched through a tenant's own connection: that tenant owns it, unless
+    //    the message names ANOTHER tenant's inbound address (shared mailbox) —
+    //    a conflict, held for an operator.
+    //  - Address-based intake (webhook/CLI): exactly one matching address wins;
+    //    two matching addresses are a conflict; no match resolves only when the
+    //    installation has exactly one organization. Anything else is HELD.
+    //
+    // A hold is visible to no customer and creates no case: the product does
+    // not file one institution's correspondence inside another's workspace.
+    const attribution = repo.organizationForInboundAddress(email.to);
+    let targetOrganization: number | null = null;
+    if (boundOrganizationId !== undefined) {
+      if (attribution.kind === "conflict") {
+        repo.holdIntake({
+          messageId: email.id, connectionOrganizationId: boundOrganizationId,
+          deliveredTo: email.to, envelopeFrom: email.from, subject: email.subject,
+          reason: "conflicting_inbound_addresses",
+          detail: `connected to #${boundOrganizationId}; message names #${attribution.organizationIds.join(" and #")}`,
+        });
+        log(`ingestion: held ${logField(email.id)} — conflicting tenant addresses`, "warn");
+        continue;
       }
+      if (attribution.kind === "matched" && attribution.organizationId !== boundOrganizationId) {
+        repo.holdIntake({
+          messageId: email.id, connectionOrganizationId: boundOrganizationId,
+          deliveredTo: email.to, envelopeFrom: email.from, subject: email.subject,
+          reason: "address_belongs_to_another_tenant",
+          detail: `mailbox belongs to #${boundOrganizationId}; message addressed to #${attribution.organizationId}`,
+        });
+        log(`ingestion: held ${logField(email.id)} — addressed to another tenant`, "warn");
+        continue;
+      }
+      targetOrganization = boundOrganizationId;
+    } else if (attribution.kind === "matched") {
+      targetOrganization = attribution.organizationId;
+    } else if (attribution.kind === "conflict") {
+      repo.holdIntake({
+        messageId: email.id, deliveredTo: email.to, envelopeFrom: email.from, subject: email.subject,
+        reason: "conflicting_inbound_addresses",
+        detail: `message names #${attribution.organizationIds.join(" and #")}`,
+      });
+      log(`ingestion: held ${logField(email.id)} — conflicting tenant addresses`, "warn");
+      continue;
+    } else {
+      const only = repo.onlyOrganizationId();
+      if (only === null) {
+        repo.holdIntake({
+          messageId: email.id, deliveredTo: email.to, envelopeFrom: email.from, subject: email.subject,
+          reason: "unmatched_recipient",
+          detail: "no organization owns this address and the installation has more than one tenant",
+        });
+        log(`ingestion: held ${logField(email.id)} — no tenant owns the recipient address`, "warn");
+        continue;
+      }
+      targetOrganization = only;
     }
 
-    log(`ingestion: processing "${logField(email.subject)}" from ${logField(email.from)} → organization #${email.organizationId ?? 1}`);
+    // A suspended institution does not process mail. The message is left
+    // unprocessed so it flows again after reactivation.
+    if (repo.isOrganizationSuspended(targetOrganization)) {
+      log(`ingestion: organization #${targetOrganization} is suspended — mail left unprocessed`, "warn");
+      continue;
+    }
+    email.organizationId = targetOrganization;
+
+    log(`ingestion: processing "${logField(email.subject)}" from ${logField(email.from)} → organization #${targetOrganization}`);
     try {
       results.push(await processEmail(email, ctx, opts));
       // Successful processing clears any earlier failure record.

@@ -2,9 +2,9 @@
  * Page renderers — every page is built server-side from the database.
  * Single source of truth: nothing is rendered that isn't in the DB.
  */
-import { DEAD_GEMINI_MODELS, DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import { envInt } from "../util/envnum";
-import { missingGmailCredentials, resolveLookbackDays } from "../ingestion/sync";
+import { resolveGmailConnection } from "../ingestion/connections";
+import { resolveLookbackDays } from "../ingestion/sync";
 import type { Repo } from "../db/repo";
 import type { ApplicantRow, CaseType, DocType, EmailRecord, RuleNode, StaffUser } from "../types";
 import { EMAIL_CATEGORIES, EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, PERMISSIONS, PERMISSION_LABELS } from "../types";
@@ -16,8 +16,8 @@ import { organizationName, organizationTheme, orgSetting } from "../branding";
 import { WEBHOOK_PATH_PREFIX } from "./webhook";
 import { PROCESS_TEMPLATES } from "../db/seed";
 import {
-  avatar, categoryBadge, crest, esc, flagLabel, flowLine, fmtDate, gauge, gaugeRow,
-  heroClock, icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
+  avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge, gaugeRow,
+  icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
 } from "./views";
 
 interface Ctx {
@@ -46,7 +46,10 @@ function deliveryNotice(c: Ctx): string | undefined {
   // predicate was inverted, so a healthy Gmail connection showed a scary
   // warning while an offline installation stayed silent.
   if (c.mailDelivers === true) return undefined;
-  return `<b>Mail is not connected.</b> Automated replies are held as queued drafts and <b>not sent</b> — connect Gmail under <a href="/settings#connections">Settings &rarr; Connections</a>.`;
+  const guidance = c.user.role === "admin"
+    ? `connect Gmail under <a href="/settings#connections">Settings &rarr; Connections</a>`
+    : "ask your workspace administrator to connect Gmail under Settings → Connections";
+  return `<b>Mail is not connected.</b> Automated replies are held as queued drafts and <b>not sent</b> — ${guidance}.`;
 }
 
 function head(c: Ctx, title: string, active: string, content: string): string {
@@ -95,11 +98,11 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
   ${googleEnabled ? `<a class="btn" href="/auth/google" style="width:100%;background:#fff;color:#1f1f1f;border:1px solid #dadce0;box-shadow:none;display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.2l6.7-6.7C35.8 2.4 30.3 0 24 0 14.6 0 6.3 5.4 2.1 13.3l7.8 6.1C12 13.5 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-2.8-.4-4H24v8.5h12.4c-.5 2.6-2.1 4.8-4.4 6.2l7.8 6.1c4.5-4.2 7.1-10.4 7.1-17.9z"/><path fill="#FBBC05" d="M9.9 28.2c-.4-1.2-.6-2.5-.6-3.7s.2-2.5.6-3.7l-7.8-6.1C.7 17.8 0 20.8 0 24s.7 6.2 2.1 9.3l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.6l-7.8-6.1c-2.1 1.4-4.8 2.3-7.7 2.3-5.8 0-10.8-3.9-12.5-9.2l-7.8 6.1C6.3 42.6 14.6 48 24 48z"/></svg> Continue with Google</a><div style="display:flex;align-items:center;gap:12px;margin:10px 0 14px"><div style="flex:1;height:1px;background:var(--line)"></div><span class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-size:11px">or with your username</span><div style="flex:1;height:1px;background:var(--line)"></div></div>` : ""}
   <form method="post" action="/login">
     ${loginCsrf ? `<input type="hidden" name="_lcsrf" value="${esc(loginCsrf)}">` : ""}
-    <label>Username</label>
-    <input type="text" name="username" autofocus autocomplete="username" placeholder="your.username">
-    <label>Password</label>
-    <input type="password" name="password" autocomplete="current-password" placeholder="••••••••">
-    <p style="margin-top:18px"><button class="btn" style="width:100%">Enter the workspace to the console</button></p>
+    <label for="login-username">Username</label>
+    <input id="login-username" type="text" name="username" autofocus autocomplete="username" placeholder="your.username" required>
+    <label for="login-password">Password</label>
+    <input id="login-password" type="password" name="password" autocomplete="current-password" placeholder="••••••••" required>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Enter the workspace</button></p>
   </form>
   <p class="small center" style="margin-top:14px"><a href="/reset-password">Forgot your password? Request a new access code from your administrator.</a></p>
   <p class="small muted center">${googleEnabled ? `Or type your Gmail — if it\'s linked, Google will sign you right in.` : `Access is entrusted by your administrator.`}</p>
@@ -123,15 +126,15 @@ export function resetPasswordPage(error?: string, theme?: Theme, institution = "
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
   <form method="post" action="/reset-password">
     ${loginCsrf ? `<input type="hidden" name="_lcsrf" value="${esc(loginCsrf)}">` : ""}
-    <label>Username</label>
-    <input type="text" name="username" autofocus autocomplete="username" placeholder="your.username">
-    <label>Access code</label>
-    <input type="text" name="code" autocomplete="one-time-code" placeholder="e.g. 7KMQ3NP9XW" class="mono" style="text-transform:uppercase">
-    <label>New password</label>
-    <input type="password" name="password" autocomplete="new-password" placeholder="at least 8 characters">
-    <label>Confirm password</label>
-    <input type="password" name="confirm" autocomplete="new-password" placeholder="repeat it">
-    <p style="margin-top:18px"><button class="btn" style="width:100%">Set new password</button></p>
+    <label for="reset-username">Username</label>
+    <input id="reset-username" type="text" name="username" autofocus autocomplete="username" placeholder="your.username" required>
+    <label for="reset-code">Access code</label>
+    <input id="reset-code" type="text" name="code" autocomplete="one-time-code" placeholder="e.g. 7KMQ3NP9XW" class="mono" style="text-transform:uppercase" required>
+    <label for="reset-password">New password</label>
+    <input id="reset-password" type="password" name="password" autocomplete="new-password" placeholder="at least 8 characters" minlength="8" required>
+    <label for="reset-confirm">Confirm password</label>
+    <input id="reset-confirm" type="password" name="confirm" autocomplete="new-password" placeholder="repeat it" minlength="8" required>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Set new password</button></p>
   </form>
   <p class="small muted center"><a href="/login">← Return to the sign in page</a></p>
 </div>`,
@@ -154,17 +157,17 @@ export function setupPage(token: string, error?: string, theme?: Theme, institut
   <p class="sub center">This workspace is ready to be established. Create the administrator account. This page will not appear again.</p>
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
   <form method="post" action="/setup">
-    <label for="organization-name">Organization name</label><input id="organization-name" name="organization_name" required maxlength="120" autocomplete="organization" placeholder="Your organization name">
+    <label for="setup-organization">Organization name</label><input id="setup-organization" name="organization_name" required maxlength="120" autocomplete="organization" placeholder="Your organization name">
     <input type="hidden" name="_setup" value="${token}">
-    <label>Your name</label>
-    <input type="text" name="display_name" autofocus autocomplete="name" placeholder="e.g. Darrel">
-    <label>Username</label>
-    <input type="text" name="username" autocomplete="username" placeholder="your.username">
-    <label>Password (at least 8 characters)</label>
-    <input type="password" name="password" autocomplete="new-password" placeholder="••••••••">
-    <label>Confirm password</label>
-    <input type="password" name="confirm" autocomplete="new-password" placeholder="••••••••">
-    <p style="margin-top:18px"><button class="btn" style="width:100%">Establish administrator access</button></p>
+    <label for="setup-name">Your name</label>
+    <input id="setup-name" type="text" name="display_name" autofocus autocomplete="name" placeholder="e.g. Darrel" required>
+    <label for="setup-username">Username</label>
+    <input id="setup-username" type="text" name="username" autocomplete="username" placeholder="your.username" required>
+    <label for="setup-password">Password (at least 8 characters)</label>
+    <input id="setup-password" type="password" name="password" autocomplete="new-password" placeholder="••••••••" minlength="8" required>
+    <label for="setup-confirm">Confirm password</label>
+    <input id="setup-confirm" type="password" name="confirm" autocomplete="new-password" placeholder="••••••••" minlength="8" required>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Establish administrator access</button></p>
   </form>
 </div>`,
   });
@@ -204,6 +207,65 @@ function processTemplatePicker(c: Ctx, opts: { blurb?: boolean; firstPrimary?: b
   }).join("\n    ");
 }
 
+/** Labels aligned to weeklyHandled(): today minus six days through today. */
+function weeklyDayLabels(length: number): Array<{ short: string; full: string }> {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const shortDay = new Intl.DateTimeFormat("en-KE", { weekday: "short" });
+  const fullDay = new Intl.DateTimeFormat("en-KE", { weekday: "long", day: "numeric", month: "short" });
+  return Array.from({ length }, (_, index) => {
+    const date = new Date(today);
+    date.setDate(today.getDate() - (length - index - 1));
+    return { short: shortDay.format(date), full: fullDay.format(date) };
+  });
+}
+
+/** Shared dashboard heading: only backend-derived counts and send mode are shown. */
+function dashboardHeader(
+  c: Ctx,
+  state: { globalMode: "auto" | "draft"; drafts: number; humanReview: number; activeCases: number; handledLastSevenDays: number }
+): string {
+  const first = firstName(c.user.display_name);
+  const modeLabel = state.globalMode === "draft"
+    ? "Draft mode · automated replies are held"
+    : "Automatic mode · only allowlisted categories may send";
+  const deliverable = c.mailDelivers === true;
+  const primaryHref = state.drafts > 0 ? "/queue" : "/applicants";
+  const primaryLabel = state.drafts > 0 ? `Review ${state.drafts} saved drafts` : "Open the case queue";
+  return `<header class="overview-header">
+    <div class="overview-title">
+      <p class="eyebrow">Workspace overview</p>
+      <h1>${first ? `Good ${greeting().replace(/^Good /, "")}, ${esc(first)}` : "Workspace overview"}</h1>
+      <p class="lede">${state.drafts} saved response draft${state.drafts === 1 ? " is" : "s are"} waiting for review. ${state.humanReview} case${state.humanReview === 1 ? " needs" : "s need"} human attention.</p>
+    </div>
+    <div class="overview-controls">
+      <span class="badge ${state.globalMode === "draft" ? "b-purple" : "b-blue"}" title="Effective global automation mode">${esc(modeLabel)}</span>
+      <span class="badge ${deliverable ? "b-green" : "b-orange"}" title="Sender capability for this workspace">Outbound delivery ${deliverable ? "available" : "unavailable"}</span>
+      <a class="btn" href="${primaryHref}">${primaryLabel}</a>
+      ${!deliverable && c.user.role === "admin" ? `<a class="btn ghost" href="/settings#connections">Review Connections</a>` : ""}
+    </div>
+    <dl class="overview-stats" aria-label="Workspace counts">
+      <div><dt>Active cases</dt><dd>${state.activeCases}</dd></div>
+      <div><dt>Handled · last 7 days</dt><dd>${state.handledLastSevenDays}</dd></div>
+      <div><dt>Drafts awaiting review</dt><dd>${state.drafts}</dd></div>
+    </dl>
+  </header>`;
+}
+
+function automationSummary(globalMode: "auto" | "draft", mailDelivers: boolean | undefined, canManageWorkspace: boolean): string {
+  const mode = globalMode === "draft"
+    ? "Draft mode is active. Every automated reply is held for human review; category settings do not override this global hold."
+    : "Automatic mode is active. Only allowlisted categories may send, and the configured eligibility checks still apply.";
+  const delivery = mailDelivers === true
+    ? "This workspace's sender currently declares delivery capability."
+    : "Outbound delivery is unavailable for this workspace. Replies remain held; nothing is reported as sent.";
+  return `<section class="automation-summary" aria-labelledby="automation-summary-title">
+    <div><span class="eyebrow">Outbound state</span><h2 id="automation-summary-title">Sending and automation</h2></div>
+    <p>${mode}</p><p>${delivery}</p>
+    ${canManageWorkspace ? `<a class="btn ghost" href="/settings#automation">Review automation settings</a>` : ""}
+  </section>`;
+}
+
 function adminDashboard(c: Ctx): string {
   const { repo } = c;
   const realm = c.user.demo;
@@ -216,8 +278,11 @@ function adminDashboard(c: Ctx): string {
   const all = repo.allApplicants(realm, scope);
   const missingDocs = repo.commonMissingDocs(realm, scope, 5);
   const triage = repo.triageCounts(realm, scope);
-  const gmailConnected = Boolean(repo.hasSecret("gmail_refresh_token")) || Boolean(c.gmailConfigured);
-  const lastSync = repo.getSetting("gmail_last_sync_at", "");
+  // This institution's own mailbox, never a shared one.
+  const gmailStatus = repo.gmailConnectionStatus(orgId);
+  const gmailConfigured = c.gmailConfigured === true;
+  const gmailLabel = gmailStatus?.disabled ? "disconnected" : gmailStatus?.lastError ? "needs attention" : gmailConfigured ? "credentials ready" : "not configured";
+  const lastSync = gmailStatus?.lastSyncAt ?? "";
   const globalMode = repo.globalAutomationMode();
   const applications = Number(s.applications);
   const completed = Number(s.completed);
@@ -228,11 +293,11 @@ function adminDashboard(c: Ctx): string {
   const weekly = repo.weeklyHandled(realm, scope);
   const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
   const queue = repo.queueView(realm, scope);
-  const unanswered = repo.unansweredCases(scope);
+  const unanswered = repo.unansweredCases(scope, realm);
   const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4);
   const today = repo.todayStats(realm, scope);
   const accuracy = repo.accuracyStats(realm, scope);
-  const categories = repo.categoryCounts(scope);
+  const categories = repo.categoryCounts(scope, realm);
   const activeCount = Number(s.applications) - Number(s.completed);
 
   const teamRows = team
@@ -260,7 +325,7 @@ function adminDashboard(c: Ctx): string {
     .join("");
 
   const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
-  const setupCard = !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
+  const setupCard = c.user.role === "admin" && !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
 
   // shared lower sections (used by both dashboards)
   const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
@@ -270,8 +335,6 @@ function adminDashboard(c: Ctx): string {
   const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
   const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
 
-  const oldestText = queued.oldestHours === null ? "—" : queued.oldestHours < 24 ? `${queued.oldestHours} h` : `${Math.floor(queued.oldestHours/24)} d`;
-  const heroGaugeHtml = `<div class="hero-gc" id="hero-g"><div class="gh"><span>Unsent drafts</span><span class="tag"><i class="dotk" style="background:${queued.total>0? "#29A2C6":"#e9ecf0"}"></i>${queued.total>0? "Needs review":"All clear"}</span></div>${gauge({n: queued.total || stage.pending, label: "Unsent drafts", href: "/queue", tone: "blue", caption: queued.total? "awaiting approval" : "in review"})}<div class="gfoot"><div><b>${oldestText}</b><span>Oldest waiting</span></div><div><b>${queued.greenReady}</b><span>Ready, Green</span></div><div><b>${queued.needsEdit}</b><span>Need an edit</span></div></div></div>`;
 
   // attention / today / queue etc for officer parity
   const attention = [
@@ -288,11 +351,12 @@ function adminDashboard(c: Ctx): string {
     }).join("");
   const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
 
-  const weeklyBars = weekly.map((n)=>{
-    const max = Math.max(...weekly,1);
-    const h = Math.round(n/max*100);
-    // distribute triage colors inside stacked bar
-    return `<div style="height:${Math.max(h,6)}%"><span>${n}</span><i style="flex:2;background:var(--orange)"></i><i style="flex:2;background:var(--yellow)"></i><i style="flex:4;background:var(--green)"></i></div>`;
+  const weeklyLabels = weeklyDayLabels(weekly.length);
+  const weeklyBarDescription = weekly.map((n, index) => `${weeklyLabels[index].full}: ${n}`).join("; ");
+  const weeklyBars = weekly.map((n) => {
+    const max = Math.max(...weekly, 1);
+    const height = Math.round(n / max * 100);
+    return `<div style="height:${Math.max(height, 6)}%"><span>${n}</span><i style="flex:1;background:var(--plum-mid)"></i></div>`;
   }).join("");
 
   return head(
@@ -300,30 +364,19 @@ function adminDashboard(c: Ctx): string {
     `Overview — ${c.institution}`,
     "dashboard",
     `
-<div class="band"><div class="wrap" style="padding:0 32px"><section class="hero-v3">
-    <div>
-      <span class="pill"><i></i>${globalMode==="draft"?"Draft-only mode":"Auto mode"} · ${esc(c.institution)}</span>
-      <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""} —<br>Your inbox, sorted. <span>Nothing sent without you.</span></h1>
-      <p class="lede">${queued.total} replies are drafted and waiting for your approval. ${triage.red + triage.orange} cases need a person to look at them.</p>
-      <div class="cta"><a class="btn yel" href="/queue">Review ${queued.total} drafts</a><a class="btn ghost-light" href="/cases">Open the queue</a></div>
-      <div class="facts"><div><b>${weeklyTotal}</b><span>cases handled this week</span></div><div><b>${activeCount}</b><span>active cases</span></div><div><b>0</b><span>sent without approval</span></div></div>
-      <p class="small" style="color:rgba(255,255,255,.7);margin-top:10px">all times East Africa · ${heroClock()} <span class="mast-live" style="margin-left:8px"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--yellow);margin-right:6px"></i>SYSTEM IN OPERATION</span></p>
-    </div>
-    ${heroGaugeHtml}
-  </section></div></div>
-<main class="wrap" style="padding-top:24px">
+${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+<div class="dashboard-content">
 ${setupCard}
 
-<section class="sec" style="padding-top:20px">
-    <div class="sh"><div><h2>At a glance</h2><p>Live counts from your mailbox.</p></div><a class="btn small ghost" href="/config">Customise</a></div>
-    <div class="row3">${[
-      { n: stage.finished, label: "Finished", tone: "green" as const, href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
-      { n: stage.unfinished, label: "In progress", tone: "orange" as const, href: "/cases?stage=unfinished", caption: "gathering documents" },
-      { n: stage.pending, label: "Awaiting review", tone: "blue" as const, href: "/cases?stage=pending", caption: "waiting on staff" },
-      { n: stage.enquiries, label: "Enquiries today", tone: "blue" as const, href: "/cases?stage=enquiries", caption: "across the team" },
-    ].map(g=> `<div class="gc ${g.tone==="green"?"t-g":g.tone==="orange"?"t-o":g.tone==="blue"?"":"t-y"}"><div class="gh"><span>${esc(g.label)}</span><span class="tag"><i class="dotk" style="background:${g.tone==="green"?"#73B66B":g.tone==="orange"?"#FF6D31":"#29A2C6"}"></i>${g.n>0?"Needs review":"All clear"}</span></div>${gauge(g)}<p class="cap">${esc(g.caption||"")}</p></div>`).join("")}
-    </div>
-  </section>
+<section class="card overview-counts" aria-labelledby="overview-counts-title">
+  <div class="section-heading"><div><h2 id="overview-counts-title">Case activity</h2><p>Current counts from saved workspace records.</p></div>${c.user.role === "admin" ? `<a class="btn small ghost" href="/config">Review configuration</a>` : ""}</div>
+  <div class="overview-count-grid">${[
+    { n: stage.finished, label: "Completed", detail: completion === null ? "No case records yet" : `${completion}% of recorded cases`, href: "/cases?stage=completed" },
+    { n: stage.unfinished, label: "In progress", detail: "Active cases", href: "/cases?stage=unfinished" },
+    { n: stage.pending, label: "Awaiting review", detail: "Waiting for staff review", href: "/cases?stage=pending" },
+    { n: stage.enquiries, label: "Enquiries today", detail: "Recorded today", href: "/cases?stage=enquiries" },
+  ].map((g) => `<a class="overview-count" href="${g.href}"><span>${esc(g.label)}</span><strong>${g.n}</strong><small>${esc(g.detail)}</small></a>`).join("")}</div>
+</section>
 
 <section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
     { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
@@ -348,13 +401,13 @@ ${triageTile(triage)}
 <section class="cols-v3">
     <div class="card-v3 tbl-v3">
       <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
-      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>All clear</p></div>`}
+      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>No cases currently require human review.</p></div>`}
     </div>
     <div style="display:grid;gap:20px;align-content:start">
-      <div class="card-v3"><div class="ch"><h3>Handled this week</h3></div>
-        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>+ vs last week</span></div>
-        <div class="bars" role="img" aria-label="Cases handled per day">${weeklyBars}<div style="height:0"></div></div>
-        <div class="days"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></div>
+      <div class="card-v3"><div class="ch"><h3>Cases handled · last 7 days</h3></div>
+        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>Recorded cases</span></div>
+        <div class="bars" role="img" aria-label="Cases handled per day for the last seven days: ${esc(weeklyBarDescription)}">${weeklyBars}</div>
+        <div class="days">${weeklyLabels.map((day) => `<span title="${esc(day.full)}">${esc(day.short)}</span>`).join("")}</div></div></div>
       <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
         <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
         <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
@@ -420,7 +473,7 @@ ${triageTile(triage)}
 <section class="card">
   <h2>Workspace</h2>
   <div class="kv">
-    <div><span>Gmail</span><b>${gmailConnected ? `connected${lastSync ? ` · synced ${esc(fmtDate(lastSync))}` : ""}` : "not connected"} <a class="small" href="/settings#connections">manage</a></b></div>
+    <div><span>Gmail</span><b>${esc(gmailLabel)}${lastSync ? ` · last sync ${esc(fmtDate(lastSync))}` : ""} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key") ? "key saved · live" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Automation</span><b>${globalMode === "draft" ? "draft first" : "auto"} · <a class="small" href="/settings#automation">change</a></b></div>
     <div><span>Team</span><b>${team.filter((t) => t.active).length}/${team.length} active · <a class="small" href="/staff">Staff configuration</a></b></div>
@@ -428,10 +481,9 @@ ${triageTile(triage)}
   </div>
 </section>
 
-<div class="safe"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.500-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
-    <p><b>Auto-send is off.</b> Releasing a category to send automatically is a separate decision, made per category, and only Green cases ever qualify.</p><a class="btn small" href="/settings#automation">Review automation</a></div>
+${automationSummary(globalMode, c.mailDelivers, c.user.role === "admin")}
 
-</main>
+</div>
 `
   );
 }
@@ -480,11 +532,11 @@ function officerDashboard(c: Ctx): string {
   const weekly = repo.weeklyHandled(realm, scope);
   const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
   const queue = repo.queueView(realm, scope);
-  const unanswered = repo.unansweredCases(scope);
+  const unanswered = repo.unansweredCases(scope, realm);
   const target = envInt(repo.getSetting("unanswered_target_hours", "4"), 4);
   const today = repo.todayStats(realm, scope);
   const accuracy = repo.accuracyStats(realm, scope);
-  const categories = repo.categoryCounts(scope);
+  const categories = repo.categoryCounts(scope, realm);
   const activeCount = Number(s.applications) - Number(s.completed);
 
 
@@ -494,7 +546,7 @@ function officerDashboard(c: Ctx): string {
     .join("");
 
   const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
-  const setupCard = !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
+  const setupCard = c.user.role === "admin" && !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
 
   // shared lower sections (used by both dashboards)
   const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
@@ -504,8 +556,6 @@ function officerDashboard(c: Ctx): string {
   const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
   const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
 
-  const oldestText = queued.oldestHours === null ? "—" : queued.oldestHours < 24 ? `${queued.oldestHours} h` : `${Math.floor(queued.oldestHours/24)} d`;
-  const heroGaugeHtml = `<div class="hero-gc" id="hero-g"><div class="gh"><span>Unsent drafts</span><span class="tag"><i class="dotk" style="background:${queued.total>0? "#29A2C6":"#e9ecf0"}"></i>${queued.total>0? "Needs review":"All clear"}</span></div>${gauge({n: queued.total || stage.pending, label: "Unsent drafts", href: "/queue", tone: "blue", caption: queued.total? "awaiting approval" : "in review"})}<div class="gfoot"><div><b>${oldestText}</b><span>Oldest waiting</span></div><div><b>${queued.greenReady}</b><span>Ready, Green</span></div><div><b>${queued.needsEdit}</b><span>Need an edit</span></div></div></div>`;
 
   // attention / today / queue etc for officer parity
   const attention = [
@@ -522,11 +572,12 @@ function officerDashboard(c: Ctx): string {
     }).join("");
   const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
 
-  const weeklyBars = weekly.map((n)=>{
-    const max = Math.max(...weekly,1);
-    const h = Math.round(n/max*100);
-    // distribute triage colors inside stacked bar
-    return `<div style="height:${Math.max(h,6)}%"><span>${n}</span><i style="flex:2;background:var(--orange)"></i><i style="flex:2;background:var(--yellow)"></i><i style="flex:4;background:var(--green)"></i></div>`;
+  const weeklyLabels = weeklyDayLabels(weekly.length);
+  const weeklyBarDescription = weekly.map((n, index) => `${weeklyLabels[index].full}: ${n}`).join("; ");
+  const weeklyBars = weekly.map((n) => {
+    const max = Math.max(...weekly, 1);
+    const height = Math.round(n / max * 100);
+    return `<div style="height:${Math.max(height, 6)}%"><span>${n}</span><i style="flex:1;background:var(--plum-mid)"></i></div>`;
   }).join("");
 
   return head(
@@ -534,30 +585,19 @@ function officerDashboard(c: Ctx): string {
     `Overview — ${c.institution}`,
     "dashboard",
     `
-<div class="band"><div class="wrap" style="padding:0 32px"><section class="hero-v3">
-    <div>
-      <span class="pill"><i></i>${globalMode==="draft"?"Draft-only mode":"Auto mode"} · ${esc(c.institution)}</span>
-      <h1>${greeting()}${firstName(c.user.display_name) ? ", " + esc(firstName(c.user.display_name)) : ""} —<br>Your inbox, sorted. <span>Nothing sent without you.</span></h1>
-      <p class="lede">${queued.total} replies are drafted and waiting for your approval. ${triage.red + triage.orange} cases need a person to look at them.</p>
-      <div class="cta"><a class="btn yel" href="/queue">Review ${queued.total} drafts</a><a class="btn ghost-light" href="/cases">Open the queue</a></div>
-      <div class="facts"><div><b>${weeklyTotal}</b><span>cases handled this week</span></div><div><b>${activeCount}</b><span>active cases</span></div><div><b>0</b><span>sent without approval</span></div></div>
-      <p class="small" style="color:rgba(255,255,255,.7);margin-top:10px">all times East Africa · ${heroClock()} <span class="mast-live" style="margin-left:8px"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--yellow);margin-right:6px"></i>SYSTEM IN OPERATION</span></p>
-    </div>
-    ${heroGaugeHtml}
-  </section></div></div>
-<main class="wrap" style="padding-top:24px">
+${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+<div class="dashboard-content">
 ${setupCard}
 
-<section class="sec" style="padding-top:20px">
-    <div class="sh"><div><h2>At a glance</h2><p>Live counts from your mailbox.</p></div><a class="btn small ghost" href="/config">Customise</a></div>
-    <div class="row3">${[
-      { n: stage.finished, label: "Finished", tone: "green" as const, href: "/cases?stage=completed", caption: `${completion ?? 0}% of all files` },
-      { n: stage.unfinished, label: "In progress", tone: "orange" as const, href: "/cases?stage=unfinished", caption: "gathering documents" },
-      { n: stage.pending, label: "Awaiting review", tone: "blue" as const, href: "/cases?stage=pending", caption: "waiting on staff" },
-      { n: stage.enquiries, label: "Enquiries today", tone: "blue" as const, href: "/cases?stage=enquiries", caption: "across the team" },
-    ].map(g=> `<div class="gc ${g.tone==="green"?"t-g":g.tone==="orange"?"t-o":g.tone==="blue"?"":"t-y"}"><div class="gh"><span>${esc(g.label)}</span><span class="tag"><i class="dotk" style="background:${g.tone==="green"?"#73B66B":g.tone==="orange"?"#FF6D31":"#29A2C6"}"></i>${g.n>0?"Needs review":"All clear"}</span></div>${gauge(g)}<p class="cap">${esc(g.caption||"")}</p></div>`).join("")}
-    </div>
-  </section>
+<section class="card overview-counts" aria-labelledby="overview-counts-title">
+  <div class="section-heading"><div><h2 id="overview-counts-title">Case activity</h2><p>Current counts from saved workspace records.</p></div>${c.user.role === "admin" ? `<a class="btn small ghost" href="/config">Review configuration</a>` : ""}</div>
+  <div class="overview-count-grid">${[
+    { n: stage.finished, label: "Completed", detail: completion === null ? "No case records yet" : `${completion}% of recorded cases`, href: "/cases?stage=completed" },
+    { n: stage.unfinished, label: "In progress", detail: "Active cases", href: "/cases?stage=unfinished" },
+    { n: stage.pending, label: "Awaiting review", detail: "Waiting for staff review", href: "/cases?stage=pending" },
+    { n: stage.enquiries, label: "Enquiries today", detail: "Recorded today", href: "/cases?stage=enquiries" },
+  ].map((g) => `<a class="overview-count" href="${g.href}"><span>${esc(g.label)}</span><strong>${g.n}</strong><small>${esc(g.detail)}</small></a>`).join("")}</div>
+</section>
 
 <section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
     { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
@@ -582,13 +622,13 @@ ${triageTile(triage)}
 <section class="cols-v3">
     <div class="card-v3 tbl-v3">
       <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
-      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>All clear</p></div>`}
+      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>No cases currently require human review.</p></div>`}
     </div>
     <div style="display:grid;gap:20px;align-content:start">
-      <div class="card-v3"><div class="ch"><h3>Handled this week</h3></div>
-        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>+ vs last week</span></div>
-        <div class="bars" role="img" aria-label="Cases handled per day">${weeklyBars}<div style="height:0"></div></div>
-        <div class="days"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></div>
+      <div class="card-v3"><div class="ch"><h3>Cases handled · last 7 days</h3></div>
+        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>Recorded cases</span></div>
+        <div class="bars" role="img" aria-label="Cases handled per day for the last seven days: ${esc(weeklyBarDescription)}">${weeklyBars}</div>
+        <div class="days">${weeklyLabels.map((day) => `<span title="${esc(day.full)}">${esc(day.short)}</span>`).join("")}</div></div></div>
       <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
         <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
         <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
@@ -641,10 +681,9 @@ ${triageTile(triage)}
   <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
 </section>
 
-<div class="safe"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.500-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
-    <p><b>Auto-send is off.</b> Releasing a category to send automatically is a separate decision, made per category, and only Green cases ever qualify.</p><a class="btn small" href="/settings#automation">Review automation</a></div>
+${automationSummary(globalMode, c.mailDelivers, c.user.role === "admin")}
 
-</main>
+</div>
 `
   );
 }
@@ -671,7 +710,7 @@ export function casesPage(c: Ctx, stage: string): string {
   const counts = repo.stageCounts(realm, scope);
   const start = new Date(); start.setHours(0, 0, 0, 0);
   // ONE query for today's enquiry applicants — never one per applicant.
-  const enquiryIds = repo.enquiryApplicantIdsToday(start.toISOString(), scope);
+  const enquiryIds = repo.enquiryApplicantIdsToday(start.toISOString(), scope, realm);
   const all = repo.allApplicants(realm, scope);
   const enquiriesToday = all.filter((a) => enquiryIds.has(a.id));
 
@@ -744,7 +783,7 @@ export function casesPage(c: Ctx, stage: string): string {
         <tr><th>Ref</th><th>Correspondent</th><th>Received for</th><th>Level</th><th>Received</th><th>Attended by</th><th></th></tr>
         ${tableRows}
       </table>`
-    : `<div class="empty">${flowLine(150, 26)}<p>There are no matters at this stage.</p><p class="small muted">New applications begin at <b>Received</b> and progress as the team attends to them.</p></div>`}
+    : `<div class="empty"><p>There are no matters at this stage.</p><p class="small muted">New applications begin at <b>Received</b> and progress as the team attends to them.</p></div>`}
 </section>`
   );
 }
@@ -2203,126 +2242,103 @@ async function submitToCaseOffice(fields) {
 
 
 /**
- * OR-4: Gmail + Gemini connection setup — ONE home, in Settings.
- * Step-by-step Google Cloud guide (exact scope, redirect URI,
- * OAuth-Playground fallback) plus live status and test buttons.
+ * Connections — PER INSTITUTION.
+ *
+ * The mailbox is the institution's own: its address, its OAuth credentials, its
+ * refresh token, its sync state, its sender. Disconnecting here stops only this
+ * institution. The OAuth *client* may be supplied installation-wide by the
+ * platform operator (GOOGLE_CLIENT_ID/SECRET), and the public origin is a
+ * platform setting because the redirect URI must match one hosted name.
  */
 export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   const { repo } = c;
-  const settings = repo.allSettings();
-  const gAddress = settings["gmail_address"] || c.gmailAddress || "";
-  const gClientId = settings["gmail_client_id"] ?? "";
-  // PPR P0-1: secrets are presence-only here — a settings page can never
-  // read the stored credential value back out.
-  const gClientSecret = repo.hasSecret("gmail_client_secret") ? "saved" : "";
-  const gRefresh = repo.hasSecret("gmail_refresh_token") ? "saved" : "";
+  const organizationId = c.user.organization_id ?? 1;
+  const resolved = resolveGmailConnection(repo, organizationId);
+  const status = resolved?.status ?? null;
+  const connected = Boolean(resolved?.config);
+  const disabled = status?.disabled === true;
+  const envClient = Boolean(process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim());
+  const publicOriginSetting = repo.getSetting("gmail_public_base_url", "").trim();
+  // A plain-http redirect URI on a public host cannot be registered for a web
+  // OAuth client. Say so here, where the URI is shown — not in a support call.
+  const loopback = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(gmailRedirectUri ?? "");
+  const insecurePublicRedirect = Boolean(gmailRedirectUri && /^http:\/\//i.test(gmailRedirectUri) && !loopback);
   const geminiKeySaved = repo.hasSecret("gemini_api_key");
-  // Settings-backed OAuth is the primary source of truth. Runtime env
-  // credentials are also valid, but must not hide a disabled connection.
-  const connected = repo.getSetting("gmail_disabled", "") !== "1" &&
-    (Boolean(gAddress && gClientId && gClientSecret && gRefresh) || Boolean(c.gmailConfigured));
-  // AUX-2: a plain-`http://` redirect URI on a NON-LOOPBACK host can never
-  // be registered with a Google OAuth web client — the classic
-  // behind-a-proxy trap (the app sees the plain HTTP hop to the proxy,
-  // not the public https address). Instead of letting the admin hit
-  // Google's opaque 400, name it and point at the Public base URL field.
-  let proxyUriWarning = "";
-  if (gmailRedirectUri) {
-    try {
-      const u = new URL(gmailRedirectUri);
-      const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(u.hostname);
-      if (u.protocol === "http:" && !loopback && !(settings["gmail_public_base_url"] ?? "").trim()) {
-        proxyUriWarning = `<p class="small" style="color:var(--red);margin-top:10px"><b>You're behind a proxy | set the <i>Public base URL</i> below before connecting.</b><br>The app currently hands Google <span class="mono">http://${esc(u.host)}/settings/gmail/callback</span>, and Google's OAuth console refuses plain HTTP (non local host) redirect addresses for web clients. Enter your public address (e.g. <span class="mono">https://cases.example.ac.ke</span>), save, and step&nbsp;4 below will show the correct https URI to register.</p>`;
-      }
-    } catch {
-      /* unparseable URI — nothing to warn about */
-    }
-  }
+  const platformOperator = c.user.is_platform_admin === true;
+
   return `
 <div id="connections">
 <h1 style="margin-top:34px">Connections</h1>
-<div class="sub">Gmail inbox and Gemini document AI — set up once, live immediately, no restarts.</div>
+<div class="sub">This institution's mailbox, document AI and inbound channels.</div>
 
+${insecurePublicRedirect ? `<div class="card" role="alert" style="border-color:#f0b4ae">
+  <b>This looks like it is behind a proxy.</b>
+  <p class="small" style="margin:6px 0 0">The redirect URI below is plain <span class="mono">http://</span> on a public host, which Google will not let you register for a web client. Set the canonical <b>Public base URL</b> in the platform console (or reach the console over https) so the address shown here is the one Google sees.</p>
+</div>` : ""}
 <div class="card" id="gmail">
-  <h2>Gmail connection ${connected
-    ? `<span class="badge b-green">connected — live sorting on</span>`
-    : `<span class="badge b-orange">not connected</span>`}</h2>
-  <p class="small muted" style="margin-top:-6px">Connect the case intake mailbox so incoming mail is fetched, triaged and sorted automatically every minute.</p>
-  ${proxyUriWarning}
-  ${!connected && (gAddress || gClientId || gClientSecret || gRefresh)
-    ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingGmailCredentials(repo).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
-    : ""}
-  <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
-    <li><b>EASY:</b> if your admin set <span class="mono">GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET</span> in the environment, just press <b>Connect with Google…</b> — sign in as the intake Gmail and approve. No console steps needed. Otherwise:</li>
-  <div class="card" style="background:#f0fdf4;border-color:#bbf7d0;margin-bottom:14px;padding:16px 18px">
-    <b style="color:#166534">✓ One-click connect ready</b> — type the Gmail address below, press <b>Connect with Google</b>, sign in as that Gmail and approve <span class="mono">gmail.readonly</span>+<span class="mono">gmail.send</span>. That's it — no Cloud project per user.
-  </div>
-  <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
-    <li>Type the intake Gmail address below and save.</li>
-    <li>Press <b>Connect with Google…</b> → pick that Gmail → <b>Allow</b>. The app requests only <span class="mono">gmail.readonly</span> (read) + <span class="mono">gmail.send</span> (send as you) — never delete/label.</li>
-    <li>Done — mail syncs every minute. Test with “Test connection”.</li>
-  </ol>
-  <details class="small muted" style="margin-bottom:14px"><summary>First-time deploy setup (operator only, once)</summary>
-  <ol class="small" style="margin:8px 0 0 18px;line-height:1.7">
-    <li>In <b>Google Cloud Console</b> (console.cloud.google.com) create or pick ONE project for this deploy.</li>
-    <li><b>APIs &amp; Services → Library</b>: enable the <b>Gmail API</b>.</li>
-    <li><b>APIs &amp; Services → Credentials → Create credentials → OAuth client ID</b>, application type <b>Web application</b>.</li>
-    <li>Under <b>Authorised redirect URIs</b> add exactly this address (copy it — Google rejects placeholders such as <span class="mono">0.0.0.0</span>):<br><input class="mono" style="width:100%;margin-top:4px" readonly value="${esc(gmailRedirectUri ?? "")}" onclick="this.select()"></li>
-    <li>Paste the <b>Client ID</b> and <b>Client secret</b> below, save, then press <b>Connect with Google…</b> and approve. Exactly two scopes are requested — <span class="mono">gmail.readonly</span> (read this mailbox) and <span class="mono">gmail.send</span> (send as it). Nothing else: the app cannot delete, label, move or mark mail as read, and it never asks for the broader <span class="mono">gmail.modify</span>.</li>
-    <li>Prefer manual? Paste a refresh token from OAuth Playground into Advanced → Refresh token.</li>
-  </ol></details>
+  <h2>Gmail mailbox ${connected
+    ? `<span class="badge b-green">connected</span>`
+    : disabled
+      ? `<span class="badge b-orange">disconnected</span>`
+      : `<span class="badge b-orange">not connected</span>`}</h2>
+  <p class="small muted" style="margin-top:-6px">Mail sent to this institution's mailbox is fetched and triaged automatically. Nothing you save here affects any other institution.</p>
+
+  ${resolved?.problem ? `<p class="small" style="color:var(--orange,#b45309)">${esc(resolved.problem)}</p>` : ""}
+  ${connected ? `<p class="small muted">Fetches mail from the last ${resolveLookbackDays(repo, 14)} days on every sync; the window is set for this installation.</p>` : ""}
+  ${status ? `<dl class="kv" style="margin:10px 0 16px">
+    <div><dt>Mailbox</dt><dd class="mono">${esc(status.address || "—")}</dd></div>
+    <div><dt>OAuth client</dt><dd>${status.clientIdPresent ? "stored for this institution" : envClient ? "installation-wide (environment)" : "not configured"}</dd></div>
+    <div><dt>Refresh token</dt><dd>${status.refreshTokenStored ? "stored (encrypted)" : "missing — connect with Google"}</dd></div>
+    <div><dt>Last sync</dt><dd>${status.lastSyncAt ? esc(fmtDate(status.lastSyncAt)) : "never"}</dd></div>
+    ${status.lastError ? `<div><dt>Last error</dt><dd style="color:var(--red)">${esc(status.lastError)}</dd></div>` : ""}
+  </dl>` : ""}
+
   <form method="post" action="/settings/gmail/credentials">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div class="formrow">
-      <div style="flex:1.5"><label>Gmail address to connect</label><input type="email" name="gmail_address" value="${esc(gAddress)}" placeholder="intake@yourcompany.com" required></div>
+      <div style="flex:1.5"><label>Mailbox address</label><input type="email" name="gmail_address" value="${esc(status?.address ?? "")}" placeholder="intake@yourinstitution.org" required></div>
       <div style="flex:0;align-self:flex-end"><button class="btn ghost">Save</button></div>
       <div style="flex:0;align-self:flex-end"><a class="btn" href="/settings/gmail/connect" style="background:#1a73e8;color:#fff;border-color:#1a73e8">Connect with Google…</a></div>
     </div>
-    <p class="small muted" style="margin:6px 0 0">Just enter the Gmail, save, then Connect — you'll sign into Google as that address and approve. No client ID to paste.</p>
-    <details class="small muted" style="margin-top:10px"><summary>Advanced: manual OAuth / custom redirect</summary>
-    <div class="formrow" style="margin-top:8px">
-      <div><label>OAuth client ID (only if not using env GOOGLE_CLIENT_ID)</label><input type="text" name="gmail_client_id" value="${esc(gClientId)}" placeholder="…apps.googleusercontent.com"></div>
-      <div><label>OAuth client secret</label><input type="password" name="gmail_client_secret" value="" placeholder="${gClientSecret ? "saved — enter a new value to replace" : "GOCSPX-…"}" autocomplete="new-password"></div>
-    </div>
-    <div class="formrow" style="margin-top:8px">
-      <div style="flex:2"><label>Public base URL (reverse proxy only)</label><input type="text" name="gmail_public_base_url" value="${esc(settings["gmail_public_base_url"] ?? "")}" placeholder="https://cases.example.ac.ke"></div>
-      <div style="flex:2"><label>Refresh token (manual)</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
-    </div>
+    <p class="small muted" style="margin:6px 0 0">${envClient
+      ? "This installation has an OAuth client configured: save the address, then press Connect and approve as that mailbox."
+      : "No OAuth client is configured for the installation yet — ask the platform operator, or paste your own below."}</p>
+    <details class="small muted" style="margin-top:10px"><summary>How to set up Gmail (step by step)</summary>
+      <ol class="small" style="margin:8px 0 0 18px;line-height:1.7">
+        <li>In <b>Google Cloud Console</b> create (or choose) a project and enable the <b>Gmail API</b>.</li>
+        <li>Configure the OAuth consent screen; add the mailbox as a test user while the app is unverified.</li>
+        <li>Create an <b>OAuth client</b> of type <i>Web application</i> and register this redirect URI exactly:<br><span class="mono">${esc(gmailRedirectUri ?? "")}</span></li>
+        <li>Grant the two scopes this product asks for — <span class="mono">gmail.readonly</span> and <span class="mono">gmail.send</span> — and nothing broader.</li>
+        <li>Save the address above, press <b>Connect with Google…</b>, and approve as the mailbox. The refresh token is stored encrypted for this institution only.</li>
+      </ol>
+      <p class="small" style="margin:8px 0 0">Prefer a manual token? Use the <b>OAuth Playground</b> (<span class="mono">developers.google.com/oauthplayground</span>) with the same two scopes and paste the refresh token below. The callback path is <span class="mono">/settings/gmail/callback</span>.</p>
+    </details>
+    <details class="small muted" style="margin-top:10px"><summary>Advanced: own OAuth client or manual refresh token</summary>
+      <div class="formrow" style="margin-top:8px">
+        <div><label>OAuth client ID</label><input type="text" name="gmail_client_id" value="" placeholder="${status?.clientIdPresent ? "saved — blank keeps it" : "…apps.googleusercontent.com"}"></div>
+        <div><label>OAuth client secret</label><input type="password" name="gmail_client_secret" value="" placeholder="${status?.clientSecretStored ? "saved — enter a new value to replace" : "GOCSPX-…"}" autocomplete="new-password"></div>
+      </div>
+      <div class="formrow" style="margin-top:8px">
+        <div style="flex:2"><label>Refresh token (manual, optional)</label><input type="password" name="gmail_refresh_token_manual" value="" placeholder="1//…" autocomplete="new-password"></div>
+      </div>
+      <p class="small" style="margin-top:6px">Redirect URI to register with your own client:<br><input class="mono" style="width:100%" readonly value="${esc(gmailRedirectUri ?? "")}" onclick="this.select()"></p>
     </details>
   </form>
+
   ${connected ? `
-  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
     <form method="post" action="/settings/gmail/test" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost">Test connection</button></form>
     <form method="post" action="/settings/gmail/sync" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost">Sync now</button></form>
     <form method="post" action="/settings/gmail/backfill" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><select name="days" class="small"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">365 days</option></select> <button class="btn ghost">Pull older mail</button></form>
-    <form method="post" action="/settings/gmail/disconnect" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger">Disconnect</button></form>
+    <form method="post" action="/settings/gmail/disconnect" style="margin:0" onsubmit="return confirm('Disconnect this institution\'s mailbox? Fetching and sending stop for this institution only.')"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger">Disconnect</button></form>
   </div>` : ""}
-  <p class="small muted" style="margin-top:10px">${connected
-    ? `Signed in as <b>${esc(gAddress)}</b>. New incoming mail is fetched automatically every minute from <b>All Mail</b> (excluding sent, spam and trash), covering the last ${resolveLookbackDays(repo, undefined)} days — older mail is brought in with “Pull older mail”.${settings["gmail_last_sync_at"] ? ` Last successful sync: <b>${esc(fmtDate(settings["gmail_last_sync_at"]))}</b>.` : " First sync pending (runs every minute)."}`
-    : "Mail is not being fetched yet — the console still works; process mail manually or connect when ready."}</p>
-  ${settings["gmail_last_error"] ? `<p class="small" style="color:var(--red)">Last sync failed: ${esc(settings["gmail_last_error"])}<br><span class="muted">If this says <span class="mono">invalid_grant</span>, the refresh token expired — press “Connect with Google…” again (or paste a fresh refresh token). If new mail still doesn’t appear after a good sync, check that it is in <b>All Mail</b> for ${esc(gAddress || "the connected address")} and within the lookback window.</span></p>` : ""}
+  <p class="small muted" style="margin-top:10px">Public address used for OAuth callbacks: <span class="mono">${esc(publicOriginSetting || "derived from the request host — the platform operator should pin it")}</span>. ${platformOperator ? `Change it in the <a href="/platform">platform console</a>.` : "Managed by the platform operator."}</p>
 </div>
 
 <div class="card" id="gemini">
-  <h2>Document AI (Gemini) ${geminiKeySaved
-    ? `<span class="badge b-green">key saved — AI reads what OCR can't</span>`
-    : `<span class="badge b-gray">optional</span>`}</h2>
-  <p class="small muted" style="margin-top:-6px">When a document beats text extraction and OCR (bad scans, photos, handwriting), Gemini reads it as a vision model. Get a free key at <b>aistudio.google.com/apikey</b> (Google account → “Get API key”). The key is tested with one real call on save and goes live <b>immediately</b>, no restart. Without a key the console still works; unreadable files simply land in the review queue.</p>
-  <form method="post" action="/settings/gemini">
-    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
-    <div class="formrow">
-      <div style="flex:2"><label>Gemini API key ${geminiKeySaved ? "(saved — paste a new value to replace)" : ""}</label><input type="password" name="gemini_api_key" value="" placeholder="AIza…" autocomplete="new-password"></div>
-      ${(() => {
-    const storedModel = settings["gemini_model"] ?? "";
-    const dead = DEAD_GEMINI_MODELS.has(storedModel);
-    return `<div><label>Model</label><input type="text" name="gemini_model" value="${esc(storedModel || DEFAULT_GEMINI_MODEL)}" placeholder="${esc(DEFAULT_GEMINI_MODEL)}"></div>
-    ${dead ? `<p class="small" style="color:var(--red)">Please note: <span class="mono">${esc(storedModel)}</span> no longer exists in the Gemini API | that is the 404 you are seeing. The current Flash model is <span class="mono">${esc(DEFAULT_GEMINI_MODEL)}</span> (GA 2026-09-02) | put it in the field and test again.</p>` : ""}`;
-  })()}
-      <div style="flex:0"><label>&nbsp;</label><button class="btn">Save &amp; test key</button></div>
-    </div>
-  </form>
-  ${geminiKeySaved ? `<form method="post" action="/settings/gemini" style="margin-top:8px"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost danger small" name="clear" value="1">Remove key</button></form>` : ""}
-  ${settings["gemini_last_error"] ? `<p class="small" style="color:var(--red)">Last test failed: ${esc(settings["gemini_last_error"])}</p>` : ""}
+  <h2>Document reading (Gemini) ${geminiKeySaved ? `<span class="badge b-green">configured</span>` : `<span class="badge b-gray">OCR only</span>`}</h2>
+  <p class="small muted">Document AI is an installation-wide credential (a key from <span class="mono">aistudio.google.com</span>): one key serves every institution, so it is managed in the platform console — never by an individual institution.${platformOperator ? "" : " Ask the platform operator to change it."}</p>
+  ${platformOperator ? `<p><a class="btn ghost" href="/platform#installation">Manage in the platform console</a></p>` : ""}
 </div>
 </div>`;
 }
@@ -2690,11 +2706,11 @@ function caseTypesTab(c: Ctx, selectedOrganizationId?: number): string {
       <h2>Organizations &amp; CaseTypes</h2>
       <p class="small muted">Organizations own their CaseTypes, document definitions, rule trees and reference prefixes. A new organization starts empty — nothing is copied from another tenant, and no configuration is bundled with the product.</p>
       ${orgPicker}
-      <form method="post" action="/config/organizations/create" class="formrow">
+      ${c.user.is_platform_admin === true ? `<form method="post" action="/config/organizations/create" class="formrow">
         ${csrf}<div style="flex:2"><label>New organization</label><input name="name" placeholder="People Operations" required></div>
         <div><label>Reference prefix</label><input name="ref_prefix" placeholder="HR" pattern="[A-Za-z]{1,8}" required></div>
         <div style="flex:0"><label>&nbsp;</label><button class="btn">Create organization</button></div>
-      </form>
+      </form>` : ""}
       <form method="post" action="/config/case-types/create" class="formrow" style="border-top:1px solid var(--line2);padding-top:14px;margin-top:14px">
         ${csrf}<input type="hidden" name="organization_id" value="${organizationId}">
         <div><label>CaseType code</label><input name="code" placeholder="HR_ONBOARDING" required></div>
@@ -3699,8 +3715,8 @@ function configurationChecklist(c: Ctx): string {
   const docs = types.reduce((n, type) => n + c.repo.listDocumentDefinitions(type.id).length, 0);
   const rules = types.filter((type) => c.repo.caseTypeRules(type).length > 0).length;
   const templates = c.repo.listTemplates(orgId).length;
-  const hasGmail = c.repo.getSetting("gmail_disabled", "") !== "1" &&
-    Boolean(c.repo.getSetting("gmail_address", "").trim() && c.repo.getSetting("gmail_client_id", "").trim() && c.repo.hasSecret("gmail_client_secret") && c.repo.hasSecret("gmail_refresh_token"));
+  // This institution's own mailbox — never a shared `gmail_*` setting.
+  const hasGmail = Boolean(c.gmailConfigured);
   const hasGemini = c.repo.hasSecret("gemini_api_key");
   const checks: Array<{ label: string; detail: string; href: string; done: boolean }> = [
     { label: "Name the organization", detail: "Give the workspace its identity", href: "/settings#organization", done: Boolean(c.institution && c.institution !== "Organization") },
@@ -4207,7 +4223,16 @@ export function staffPage(c: Ctx, flash?: string, resetCode?: string): string {
           <input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${st.id}">
           <input name="display_name" value="${esc(st.display_name)}" required maxlength="80" aria-label="Display name for ${esc(st.username)}" style="width:190px">
           <button class="btn small ghost">Rename</button></form></td>
-        <td><span class="badge b-gray">${esc(capFirst(st.role))}</span></td>
+        <td><span class="badge b-gray">${esc(capFirst(st.role))}</span>
+          ${st.is_platform_admin ? `<span class="badge b-purple" title="Installation operator — a tenant administrator cannot change this account">platform</span>` : ""}
+          ${st.id !== c.user.id && (c.user.is_platform_admin === true || !st.is_platform_admin)
+            ? `<form method="post" action="/staff/role" style="margin:6px 0 0">${`<input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${st.id}">`}
+                 <select name="role" class="small" aria-label="Role for ${esc(st.username)}">
+                   <option value="admin" ${st.role === "admin" ? "selected" : ""}>admin</option>
+                   <option value="user" ${st.role === "user" ? "selected" : ""}>user</option>
+                 </select><button class="btn small ghost">Set role</button></form>`
+            : ""}
+        </td>
         <td>${st.active ? `<span class="badge b-green">active</span>` : `<span class="badge b-red">disabled</span>`}</td>
         <td>
           <form method="post" action="/staff/toggle" style="display:inline"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${st.id}"><button class="btn small ghost">${st.active ? "Disable" : "Enable"}</button></form>
@@ -4309,16 +4334,13 @@ export function securityConsolePage(c: Ctx): string {
   const demo = c.user.demo === 1 ? 1 : 0;
   const snapshot = repo.securityConsoleSnapshot(organizationId, demo);
 
-  // Gmail and Gemini are shared runtime integrations in the current server
-  // architecture. Display configuration/last-recorded health only; this page
-  // never calls either provider and never exposes stored credentials.
-  const gmailPaused = repo.getSetting("gmail_disabled", "") === "1";
-  const gmailStored = Boolean(repo.getSetting("gmail_client_id", "").trim())
-    && repo.hasSecret("gmail_client_secret")
-    && repo.hasSecret("gmail_refresh_token");
-  const gmailConfigured = !gmailPaused && (Boolean(c.gmailConfigured) || gmailStored);
-  const gmailLastSync = repo.getSetting("gmail_last_sync_at", "");
-  const gmailLastError = repo.getSetting("gmail_last_error", "").trim();
+  // This institution's own mailbox connection. Configuration/last-recorded
+  // health only; this page never calls the provider and never exposes stored
+  // credentials — nor another institution's state.
+  const connectionStatus = repo.gmailConnectionStatus(organizationId);
+  const gmailConfigured = Boolean(c.gmailConfigured);
+  const gmailLastSync = connectionStatus?.lastSyncAt ?? "";
+  const gmailLastError = (connectionStatus?.lastError ?? "").trim();
   const geminiConfigured = Boolean(c.geminiAvailable) || repo.hasSecret("gemini_api_key");
   const geminiLastError = repo.getSetting("gemini_last_error", "").trim();
 
@@ -4367,7 +4389,8 @@ export function securityConsolePage(c: Ctx): string {
   </tr>`).join("");
 
   const metric = (value: number, label: string, detail: string) => `<div class="stat"><div class="n">${value}</div><div class="l">${esc(label)}</div><div class="context">${esc(detail)}</div></div>`;
-  const gmailStatus = gmailPaused ? "Paused" : gmailConfigured ? "Configured" : "Not configured";
+  const gmailPaused = connectionStatus?.disabled === true;
+  const gmailStatus = gmailPaused ? "Disconnected" : gmailConfigured ? "Connected" : "Not configured";
   const geminiStatus = geminiConfigured ? "Configured" : "Not configured";
 
   return head(c, "Security Console", "security", `
@@ -4392,7 +4415,7 @@ export function securityConsolePage(c: Ctx): string {
 
   <section class="card nopad">
     <div class="card-head"><h2>Gemini &amp; Gmail service health</h2><a class="small" href="/settings#connections">Settings → Connections</a></div>
-    <p class="small muted" style="padding:0 24px">These integrations are shared across the installation in the current runtime. Status uses saved configuration and the latest recorded result; it is not a live connectivity test.</p>
+    <p class="small muted" style="padding:0 24px">Gmail is this institution's own mailbox; Gemini is the installation's document-reading key. Status uses saved configuration and the latest recorded result — it is not a live connectivity test, and no other institution's state is shown here.</p>
     <div class="kv" style="padding:0 24px 20px">
       <div><span>Gmail</span><b><span class="badge ${gmailPaused ? "b-orange" : gmailConfigured ? "b-green" : "b-gray"}">${gmailStatus}</span></b></div>
       <div><span>Last successful sync</span><b>${gmailLastSync ? esc(fmtDate(gmailLastSync)) : "Not recorded"}</b></div>

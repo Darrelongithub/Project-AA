@@ -15,6 +15,9 @@ import { ocrImage } from "../extraction/ocr";
 
 /** Optional extras on an outgoing email: the changeable banner and PDF packs. */
 export interface SendExtras {
+  /** Which tenant this message is sent FOR. Required for per-tenant mailbox
+   *  routing: without it a router cannot know whose sender to use. */
+  organizationId?: number;
   /** Optional HTML signature block appended under the body when a banner/HTML path is used. */
   signatureHtml?: string;
   /** Optional plain-text signature appended to the body. */
@@ -28,6 +31,12 @@ export interface SendExtras {
 }
 
 export interface EmailSender {
+  /**
+   * Per-tenant delivery capability. A router resolves this per organization;
+   * a plain sender either implements it or falls back to `delivers`. Callers
+   * must use `senderDelivers()` rather than reading `delivers` directly.
+   */
+  deliversFor?(organizationId?: number | null): boolean;
   send(to: string, subject: string, body: string, threadId: string, extras?: SendExtras): Promise<void>;
   /**
    * Does this sender put mail on the wire? Required, and read as
@@ -54,6 +63,14 @@ export class MockSender implements EmailSender {
       replyTo: extras?.replyTo ?? null,
     });
   }
+}
+
+/** The one place "can this sender deliver for this tenant?" is answered. */
+export function senderDelivers(sender: EmailSender | undefined, organizationId?: number | null): boolean {
+  if (!sender) return false;
+  return typeof sender.deliversFor === "function"
+    ? sender.deliversFor(organizationId) === true
+    : sender.delivers === true;
 }
 
 export interface Adapters {

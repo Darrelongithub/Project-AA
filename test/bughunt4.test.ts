@@ -67,6 +67,9 @@ async function startServer(): Promise<{ csrf: string }> {
   const app = createApp({ repo, ctx });
   server = app.listen(0);
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  // The model credential is a platform capability now, so the operator flag is
+  // what the settings route checks — not "organization 1".
+  repo.setPlatformAdmin(repo.getStaffByUsername("admin")!.id, true);
   const { cookie: c, csrf } = await webLogin(base, "admin", "admin123");
   cookie = c;
   return { csrf };
@@ -144,7 +147,7 @@ describe("AUX-1 — the OAuth callback must surface Google's error_description",
     await startServer();
     const state = "a".repeat(64);
     const browserToken = "b".repeat(64);
-    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, organizationId: 1, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
     const res = await fetch(
       `${base}/settings/gmail/callback?state=${state}&error=access_denied&error_description=${encodeURIComponent("User denied the request")}`,
@@ -162,7 +165,7 @@ describe("AUX-1 — the OAuth callback must surface Google's error_description",
     await startServer();
     const state = "c".repeat(64);
     const browserToken = "d".repeat(64);
-    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    repo.createOAuthTransaction({ state, browserToken, purpose: "gmail_connect", staffId: repo.getStaffByUsername("admin")!.id, organizationId: 1, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
     const res = await fetch(`${base}/settings/gmail/callback?state=${state}&error=redirect_uri_mismatch`, {
       headers: { cookie: `${cookie}; oauth_browser=${browserToken}` },

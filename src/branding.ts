@@ -44,13 +44,15 @@ export function organizationLogo(repo: Repo, organizationId = 1): string | null 
 
 /** PPR P1-5: sender identity applied to every outgoing message. */
 export function organizationSender(
-  repo: Pick<Repo, "getOrganization" | "getSetting">,
+  repo: Pick<Repo, "getOrganization" | "gmailConnectionStatus">,
   organizationId = 1
 ): { fromName: string | null; fromAddress: string | null; replyTo: string | null } {
   const org = repo.getOrganization(organizationId);
   return {
     fromName: org?.from_name?.trim() || null,
-    fromAddress: repo.getSetting("gmail_address", "").trim() || null,
+    // THIS institution's mailbox. A shared setting would send one tenant's
+    // replies As another tenant — the exact cross-tenant leak this work removes.
+    fromAddress: repo.gmailConnectionStatus(organizationId)?.address?.trim() || null,
     replyTo: org?.reply_to?.trim() || null,
   };
 }

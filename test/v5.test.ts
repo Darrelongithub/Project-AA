@@ -192,19 +192,33 @@ describe("web: cases, compose, settings slots", () => {
     expect(repo.emailsForApplicant(a.id).some((email) => email.direction === "out" && email.subject === "Hello")).toBe(true);
   });
 
-  it("the Gemini slot lives in Settings and rejects an empty key politely", async () => {
+  it("the Gemini status lives in Settings, but the key is a platform capability", async () => {
     const settings = await (await fetch(`${base}/settings`, { headers: { cookie: auth.cookie } })).text();
     expect(settings).toContain('id="gemini"');
-    expect(settings).toContain('action="/settings/gemini"');
+    // A tenant admin sees the state and is pointed at the operator — no form.
+    expect(settings).not.toContain('action="/settings/gemini"');
+    expect(settings).toContain("platform console");
 
-    const res = await fetch(`${base}/settings/gemini`, {
+    const refused = await fetch(`${base}/settings/gemini`, {
       method: "POST",
       headers: { cookie: auth.cookie, "content-type": "application/x-www-form-urlencoded" },
-      body: `_csrf=${auth.csrf}&gemini_api_key=&gemini_model=gemini-1.5-flash`,
+      body: `_csrf=${auth.csrf}&gemini_api_key=AIza-nope&gemini_model=gemini-1.5-flash`,
+      redirect: "manual",
+    });
+    expect(refused.status).toBe(404);
+
+    const operator = repo.getStaffByUsername("admin")!;
+    repo.setPlatformAdmin(operator.id, true);
+    const promoted = await webLogin(base, "admin", "admin123");
+    const res = await fetch(`${base}/settings/gemini`, {
+      method: "POST",
+      headers: { cookie: promoted.cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: `_csrf=${promoted.csrf}&gemini_api_key=&gemini_model=gemini-1.5-flash`,
       redirect: "manual",
     });
     expect(res.status).toBe(302);
     expect(decodeURIComponent(res.headers.get("location") || "")).toContain("Paste a Gemini API key");
+    repo.setPlatformAdmin(operator.id, false);
   });
 
   it("removed requirement endpoints stay closed while case-type configuration is open", async () => {

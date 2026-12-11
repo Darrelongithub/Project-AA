@@ -71,6 +71,7 @@ describe("backfill route + settings card", () => {
 
   function boot(): void {
     backfillCalls = [];
+    repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
     repo.createStaff("admin", "Sync Admin", hashPassword("admin123"), "admin");
     const sender = new MockSender();
     const ctx: PipelineContext = { repo, adapters: { vision: null as never, watcher: null as never, sender } };
@@ -119,10 +120,7 @@ describe("backfill route + settings card", () => {
 
   it("the settings card shows the fetch window and a backfill control when connected", async () => {
     admin = await webLogin(base, "admin", "admin123");
-    repo.setSetting("gmail_address", "office@example.org");
-    repo.setSetting("gmail_client_id", "x");
-    repo.setSecret("gmail_client_secret", "y");
-    repo.setSecret("gmail_refresh_token", "z");
+    repo.saveGmailConnection(1, { address: "office@example.org", clientId: "x", clientSecret: "y", refreshToken: "z" });
     const html = await (await fetch(`${base}/settings`, { headers: { cookie: admin.cookie } })).text();
     expect(html).toMatch(/last 14 days/i);
     expect(html).toMatch(/Pull older mail/i);
@@ -131,8 +129,7 @@ describe("backfill route + settings card", () => {
 
   it("a token-only connect warns about the exact missing credentials", async () => {
     admin = await webLogin(base, "admin", "admin123");
-    repo.setSetting("gmail_address", "office@example.org");
-    repo.setSecret("gmail_refresh_token", "z");
+    repo.saveGmailConnection(1, { address: "office@example.org", clientId: "", refreshToken: "z" });
     const html = await (await fetch(`${base}/settings`, { headers: { cookie: admin.cookie } })).text();
     expect(html).toMatch(/missing/i);
     expect(html).toMatch(/client id/i);

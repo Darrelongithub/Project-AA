@@ -142,6 +142,9 @@ export interface StaffUser {
   /** DEMO: installation-owner admins (home = Organization #1) may switch the
    *  active organization from the sidebar; tenant admins never see it. */
   can_switch_org?: boolean;
+  /** INSTALLATION OPERATOR: may provision and suspend institutions. Never
+   *  granted by a tenant admin, and never implied by the `admin` role. */
+  is_platform_admin?: boolean;
 }
 
 export interface RequirementSetEntry {
@@ -565,7 +568,13 @@ export interface ProcessedCommon {
  * from an FK crash, and the type system now makes that access impossible.
  */
 export type ProcessResult = ProcessedCommon &
-  ({ skipped?: false; applicantId: number; refNumber?: string } | { skipped: true; applicantId: null; refNumber?: string; skipReason?: "already_processed" | "billing_restricted" });
+  ({ skipped?: false; applicantId: number; refNumber?: string }
+    | {
+        skipped: true;
+        applicantId: null;
+        refNumber?: string;
+        skipReason?: "already_processed" | "billing_restricted" | "organization_unattributed" | "organization_suspended";
+      });
 
 export interface DecisionLogEntry {
   id?: number;

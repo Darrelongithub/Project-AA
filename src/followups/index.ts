@@ -24,6 +24,7 @@ import { LIFECYCLE_LABELS } from "../types";
 import { log } from "../util/log";
 import { organizationName, organizationSender, emailBanner } from "../branding";
 import { BillingRepository } from "../db/billing";
+import { senderDelivers } from "../pipeline/adapters";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
 const nowIso = () => new Date().toISOString();
@@ -45,7 +46,13 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
   const billing = new BillingRepository(repo.db);
   const enforcement = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   for (const a of due) {
-    const organizationId = a.organization_id ?? 1;
+    if (a.organization_id === undefined || a.organization_id === null) continue;
+    const organizationId = a.organization_id;
+    // A suspended institution gets no follow-up mail and no automation.
+    if (repo.isOrganizationSuspended(organizationId)) {
+      repo.audit(a.id, "system", "followup_skipped_suspended", `organization ${organizationId}: ladder paused while suspended`);
+      continue;
+    }
     const entitlement = billingAccess(billing.get(organizationId), new Date());
     if (enforcement === "enforce" && entitlement.decision !== "full_access") {
       repo.audit(a.id, "system", "billing_followup_blocked", `organization ${organizationId}: scheduled reminder skipped while billing is unresolved`);
@@ -114,13 +121,13 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
         if (rungAction === "send" && !gateOn && globalAuto && a.triage === "Green") {
           // Explicit rule action + un-gated case type + the global switch
           // released + a Green case: only then may the reminder go out.
-          if (ctx.adapters.sender.delivers !== true) {
+          if (!senderDelivers(ctx.adapters.sender, organizationId)) {
             repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "queued", template_key: "missing_documents" });
             repo.audit(a.id, "system", "email_not_delivered", `no mail connection is configured, so "${subject}" was NOT delivered to ${a.email_address}; reminder kept as a draft`);
             repo.notify("review_needed", `${a.ref_number}: reminder could not be delivered — mail is not connected`, a.id);
             log(`followups: ${a.ref_number} rung ${rung} held; mail is not connected`, "warn");
           } else {
-            const extras: SendExtras = { banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
+            const extras: SendExtras = { organizationId, banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
             try {
               await ctx.adapters.sender.send(a.email_address, subject, rendered.body, "", extras);
               repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });

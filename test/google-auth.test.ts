@@ -111,7 +111,7 @@ describe("Google identity OAuth security and behavior", () => {
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
     expect(repo.consumeOAuthTransaction({ state, browserToken: "0".repeat(64), staffId: null })).toBeNull();
-    expect(repo.consumeOAuthTransaction({ state, browserToken: browser, staffId: null })).toEqual({ purpose: "google_login", staffId: null });
+    expect(repo.consumeOAuthTransaction({ state, browserToken: browser, staffId: null })).toEqual({ purpose: "google_login", staffId: null, organizationId: null });
     expect(repo.consumeOAuthTransaction({ state, browserToken: browser, staffId: null })).toBeNull();
 
     const expired = "1".repeat(64);
@@ -220,8 +220,9 @@ describe("Google identity OAuth security and behavior", () => {
   });
 
   it("stores Gmail refresh credentials only through the admin-bound Gmail authorization callback", async () => {
-    repo.setSetting("gmail_client_id", "gmail-client-id");
-    repo.setSecret("gmail_client_secret", "gmail-client-secret");
+    repo.saveGmailConnection(1, {
+      address: "intake@example.org", clientId: "gmail-client-id", clientSecret: "gmail-client-secret",
+    });
     const start = await httpFetch(`${base}/settings/gmail/connect`, {
       headers: { cookie: cookie(admin.token) }, redirect: "manual",
     });
@@ -236,14 +237,16 @@ describe("Google identity OAuth security and behavior", () => {
       headers: { cookie: cookie(staff.token, browser) }, redirect: "manual",
     });
     expect(wrongSession.status).toBe(403);
-    expect(repo.getSecret("gmail_refresh_token")).toBe("");
+    expect(repo.getGmailConnection(1)?.refreshToken ?? "").toBe("");
     expect(fetchMock).not.toHaveBeenCalled();
 
     const callback = await httpFetch(`${base}/settings/gmail/callback?state=${authorize.searchParams.get("state")}&code=mock-code`, {
       headers: { cookie: cookie(admin.token, browser) }, redirect: "manual",
     });
     expect(callback.status).toBe(302);
-    expect(repo.getSecret("gmail_refresh_token")).toBe("verified-mailbox-token");
+    // Stored on THIS institution's connection row, encrypted — never in a
+    // shared `gmail_refresh_token` secret.
+    expect(repo.getGmailConnection(1)?.refreshToken).toBe("verified-mailbox-token");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

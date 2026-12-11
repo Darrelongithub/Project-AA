@@ -394,7 +394,7 @@ describe("settings controls that posted into the wrong form", () => {
     expect(msg(res.location)).toMatch(/saved/i);
     expect(repo.getOrganization(orgId)!.inbound_address).toBe("intake@sweep.example");
     // Lower-cased and matched back to this organization, not just stored.
-    expect(repo.organizationForInboundAddress("intake@SWEEP.example")).toMatchObject({ organizationId: orgId, matched: true });
+    expect(repo.organizationForInboundAddress("intake@SWEEP.example")).toMatchObject({ kind: "matched", organizationId: orgId });
   });
 
   it("refuses an inbound address another organization already answers to", async () => {

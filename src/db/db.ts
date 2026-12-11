@@ -411,6 +411,51 @@ CREATE TABLE IF NOT EXISTS secrets (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (organization_id, key)
 );
+-- ── Per-organization integrations (Gmail) ────────────────────────────────
+-- The mailbox a tenant fetches from and sends as belongs to THAT tenant. The
+-- credential columns hold versioned ciphertext (src/util/secretbox.ts); the key
+-- lives in the environment, never in this file.
+CREATE TABLE IF NOT EXISTS organization_integrations (
+  organization_id   INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  provider          TEXT NOT NULL,
+  address           TEXT NOT NULL DEFAULT '',
+  client_id         TEXT NOT NULL DEFAULT '',
+  client_secret     TEXT,
+  refresh_token     TEXT,
+  disabled_at       TEXT,
+  last_sync_at      TEXT,
+  last_error        TEXT NOT NULL DEFAULT '',
+  last_backfill_at  TEXT,
+  created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (organization_id, provider)
+);
+CREATE INDEX IF NOT EXISTS idx_org_integrations_provider ON organization_integrations(provider);
+
+-- ── Intake holds (attribution the product refuses to guess) ─────────────────
+-- Mail whose organization cannot be established unambiguously is held here.
+-- It is NOT filed into any tenant and NOT disclosed to customers; only a
+-- platform operator sees it and decides where it belongs.
+CREATE TABLE IF NOT EXISTS intake_holds (
+  id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider                  TEXT NOT NULL DEFAULT 'gmail',
+  message_id                TEXT NOT NULL,
+  connection_organization_id INTEGER,
+  delivered_to              TEXT NOT NULL DEFAULT '',
+  envelope_from             TEXT NOT NULL DEFAULT '',
+  subject                   TEXT NOT NULL DEFAULT '',
+  reason                    TEXT NOT NULL,
+  detail                    TEXT NOT NULL DEFAULT '',
+  held_at                   TEXT NOT NULL DEFAULT (datetime('now')),
+  released_at               TEXT,
+  released_by               TEXT,
+  released_organization_id  INTEGER,
+  completed_at              TEXT,
+  discarded_at              TEXT,
+  UNIQUE (provider, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_intake_holds_open ON intake_holds(discarded_at, completed_at, id);
+
 CREATE TABLE IF NOT EXISTS workflow_rules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -620,7 +665,18 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["document_definitions", "axis_values", "TEXT"],
   ["applicants", "axis_selections", "TEXT"],
   ["staff_users", "google_email", "TEXT"],
-  ["staff_users", "google_sub", "TEXT"]];
+  ["staff_users", "google_sub", "TEXT"],
+  // PLATFORM: a platform administrator runs the installation (provisioning,
+  // suspension, integration health) and is distinct from an institution's own
+  // administrator. Ordinary tenant admins never carry this flag.
+  ["staff_users", "is_platform_admin", "INTEGER NOT NULL DEFAULT 0"],
+  // Which tenant a Gmail connect transaction belongs to. NULL covers the
+  // identity purposes (google_login/google_link), which are not tenant-bound.
+  ["oauth_transactions", "organization_id", "INTEGER"],
+  // SUSPENSION: an institution can be stopped (non-payment, abuse, contract
+  // end) without deleting its data. NULL = active.
+  ["organizations", "suspended_at", "TEXT"],
+  ["organizations", "suspended_reason", "TEXT"]];
 
 /**
  * SCHEMA carries tables and indexes in one string, and an index may reference

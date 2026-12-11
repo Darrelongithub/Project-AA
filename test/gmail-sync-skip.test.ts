@@ -90,7 +90,7 @@ describe("Sync now vs an in-flight pass", () => {
     releasePass();
     const first = await inFlight;
     expect(first.status).toBe(302);
-    expect(first.headers.get("location") || "").toContain(encodeURIComponent("Inbox synced"));
+    expect(first.headers.get("location") || "").toContain(encodeURIComponent("Mailbox synced"));
   });
 
   it("a backfill during a running pass is skipped with the same honesty — then works once free", async () => {
@@ -104,7 +104,7 @@ describe("Sync now vs an in-flight pass", () => {
 
     releasePass();
     const first = await inFlight;
-    expect(first.headers.get("location") || "").toContain(encodeURIComponent("Inbox synced"));
+    expect(first.headers.get("location") || "").toContain(encodeURIComponent("Mailbox synced"));
 
     // Once the guard is free, the backfill runs for real.
     const ok = await post("/settings/gmail/backfill", { days: "30" });

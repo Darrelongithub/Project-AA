@@ -37,6 +37,7 @@ import { readBackText, documentIssuesText, internalNote } from "../extraction/fe
 import { decide, docLabel, normalizeName } from "../rules";
 import { evaluateCaseTypeRules } from "../rules/caseType";
 import { caseTypeGate, gate } from "../gate";
+import { senderDelivers } from "../pipeline/adapters";
 import { fillSlots } from "../documents/matrix";
 import { categorizeEmail, classifyWithConfiguredCategories, priorityForCategory, CLASSIFIER_MIN_CONFIDENCE, type CategoryClassificationTrace } from "../categorize";
 import { emailTargetsKnownApplicant } from "../matching";
@@ -101,9 +102,47 @@ async function processEmailInner(
   opts: PipelineOptions
 ): Promise<ProcessResult> {
   const { repo, adapters } = ctx;
+  // WHICH tenant? No implicit organization 1. A message that arrives without
+  // a resolved owner (or names several) is not processed at all: callers hold
+  // it for an operator instead of inventing a destination.
+  const attribution = email.organizationId === undefined
+    ? repo.organizationForInboundAddress(email.to)
+    : null;
   const tenantId = email.organizationId
-    ?? repo.organizationForInboundAddress(email.to)?.organizationId
-    ?? 1;
+    ?? (attribution?.kind === "matched" ? attribution.organizationId : null)
+    ?? repo.onlyOrganizationId();
+  if (tenantId === null) {
+    repo.unmarkProcessed(email.id);
+    return {
+      skipped: true,
+      skipReason: "organization_unattributed",
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "message has no unambiguous owning organization; held for operator review",
+      flags: [],
+      missing: [],
+    };
+  }
+  if (repo.isOrganizationSuspended(tenantId)) {
+    repo.unmarkProcessed(email.id);
+    return {
+      skipped: true,
+      skipReason: "organization_suspended",
+      applicantId: null,
+      finalStatus: "Red",
+      lifecycle: "application_received",
+      autoSent: false,
+      autoKind: null,
+      category: "other",
+      reasoning: "this workspace is suspended; intake is paused",
+      flags: [],
+      missing: [],
+    };
+  }
   const billingRepo = new BillingRepository(repo.db);
   const tenantBilling = billingRepo.get(tenantId);
   const entitlement = billingAccess(tenantBilling, new Date());
@@ -1040,6 +1079,7 @@ async function processEmailInner(
       const resolved = repo.attachmentSetFiles(organizationId, setRef);
       const pack = resolved.files.length || resolved.issues.length ? resolved : null;
       const extras: SendExtras = {
+        organizationId,
         banner: tplRow?.include_banner === 0 ? null : emailBanner(repo, organizationId),
         attachments: pack ? pack.files : [],
         ...organizationSender(repo, organizationId),
@@ -1050,7 +1090,7 @@ async function processEmailInner(
         repo.audit(applicant.id, "system", "pack_incomplete", pack.issues.join("; "));
         repo.notify("review_needed", `${applicantNow.ref_number}: outgoing pack is incomplete — ${pack.issues[0]}`, applicant.id);
       }
-      if (adapters.sender.delivers !== true) {
+      if (!senderDelivers(adapters.sender, organizationId)) {
         // An offline/mock sender is not a successful send. Keep the prepared
         // reply in the human queue, and do not write an outbound email, an
         // automatic-send outbox row, or an auto_sent decision record.

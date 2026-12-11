@@ -17,6 +17,7 @@ import { mountBillingRoutes } from "./billing-routes";
 import { DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import type { PipelineContext } from "../pipeline/adapters";
 import type { Adapters } from "../pipeline/adapters";
+import { senderDelivers } from "../pipeline/adapters";
 import type { ApplicantRow, LifecycleStage, Permission } from "../types";
 import { EMAIL_CATEGORIES, EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, PERMISSIONS, PERMISSION_LABELS, type EmailCategory } from "../types";
 import { checklistText, inspectTemplate, renderTemplate } from "../drafting";
@@ -36,8 +37,9 @@ import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_T
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
 import { avatar, layout } from "./views";
-import { authMiddleware, clearSessionCookie, csrfCheck, loginAttempt, parseCookies, requireLogin, requireRole, sessionCookie } from "./auth";
+import { authMiddleware, clearSessionCookie, csrfCheck, loginAttempt, parseCookies, requireLogin, requirePlatformAdmin, requireRole, sessionCookie } from "./auth";
 import { GmailClient } from "../ingestion/gmailClient";
+import { resolveGmailConnection } from "../ingestion/connections";
 import { BudgetedVisionAdapter, GeminiVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
 import { GeminiWatcher, makeHeuristicWatcher } from "../watcher";
 import { log } from "../util/log";
@@ -45,6 +47,7 @@ import type { OnceResult } from "../util/once";
 import { hashPassword, verifyPassword } from "../util/password";
 import { normalizeUsername, USERNAME_RE } from "../util/username";
 import { gmailRedirectUri, publicOrigin } from "./oauth";
+import { platformPage, suspendedPage } from "./platform";
 import { LoginThrottle, RateWindow, SendGuard } from "./throttle";
 import { WEBHOOK_PATH_PREFIX, ingestWebhook, redactIngestKey } from "./webhook";
 import { envInt } from "../util/envnum";
@@ -52,8 +55,8 @@ import { emailBanner, organizationName, organizationSender, organizationTheme, o
 import type { PackFile } from "../pack";
 
 class MailDeliveryUnavailableError extends Error {
-  constructor() {
-    super("Mail is not connected.");
+  constructor(message = "Mail is not connected.") {
+    super(message);
     this.name = "MailDeliveryUnavailableError";
   }
 }
@@ -62,18 +65,18 @@ export interface WebDeps {
   repo: Repo;
   ctx: PipelineContext; // reuse the pipeline's sender/vision adapters
   /** Manual "Sync now" hook — one live ingest pass; `ran:false` = a pass was already in flight. */
-  gmailSync?: () => Promise<OnceResult<Error | null>>;
+  gmailSync?: (organizationId?: number) => Promise<OnceResult<Error | null>>;
   /** One-off backfill hook — one pass over a deeper window (30/90/365 days). */
-  gmailBackfill?: (days: number) => Promise<OnceResult<Error | null>>;
+  gmailBackfill?: (days: number, organizationId?: number) => Promise<OnceResult<Error | null>>;
   /** True when the running process has live environment Gmail credentials. */
   gmailConfigured?: boolean;
   gmailAddress?: string;
   /** Test the active Gmail client, including env-only deployments. */
-  gmailTest?: () => Promise<Error | null>;
+  gmailTest?: (organizationId?: number) => Promise<Error | null>;
 }
 
 export function createApp(deps: WebDeps): Express {
-  const { repo, ctx, gmailSync, gmailBackfill, gmailConfigured } = deps;
+  const { repo, ctx, gmailSync, gmailBackfill } = deps;
   const app = express();
   const organizationId = (req?: Request): number => req?.staff?.organization_id ?? 1;
   /** The acting staff member's own tenant — the only one configuration writes may touch. */
@@ -87,8 +90,12 @@ export function createApp(deps: WebDeps): Express {
     body: string,
     extras: { banner?: { mime: string; base64: string } | null; attachments?: Array<{ filename: string; mimeType: string; content: Buffer }> }
   ): Promise<void> => {
-    if (ctx.adapters.sender.delivers !== true) throw new MailDeliveryUnavailableError();
-    const orgId = a.organization_id ?? 1;
+    const orgId = a.organization_id;
+    if (orgId === undefined || orgId === null) throw new MailDeliveryUnavailableError();
+    if (repo.isOrganizationSuspended(orgId)) {
+      throw new MailDeliveryUnavailableError("This workspace is suspended — no mail can be sent.");
+    }
+    if (!senderDelivers(ctx.adapters.sender, orgId)) throw new MailDeliveryUnavailableError();
     const sig = organizationSignature(repo, orgId);
     const inst = organizationName(repo, orgId);
     const signatureText = formatSignatureText(sig, inst);
@@ -102,6 +109,7 @@ export function createApp(deps: WebDeps): Express {
     const useHtmlBanner = extras.banner != null && extras.banner !== undefined;
     const bodyWithSig = signatureText && !alreadySigned && !useHtmlBanner ? body + signatureText : body;
     return ctx.adapters.sender.send(a.email_address, subject, bodyWithSig, a.thread_id, {
+      organizationId: orgId,
       ...organizationSender(repo, orgId),
       ...extras,
       ...(signatureHtml && !alreadySigned ? { signatureHtml } : {}),
@@ -135,6 +143,48 @@ export function createApp(deps: WebDeps): Express {
   app.use(skipIngestBody(express.urlencoded({ extended: true, limit: "2mb" })));
   app.use(skipIngestBody(express.json({ limit: "1mb" })));
   app.use(authMiddleware(repo));
+
+  // SECURITY HEADERS: cheap, safe defaults. No CSP yet — the console uses
+  // inline styles and the deployment may be embedded in a preview frame.
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "same-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    next();
+  });
+
+  /**
+   * SUSPENSION: a suspended institution keeps its data and its administrator
+   * can still sign in to see why, but the product itself is closed. Sessions
+   * are purged when the operator suspends; this guard covers a browser that
+   * was already open. Platform operators are exempt so they can investigate.
+   */
+  app.use((req, res, next) => {
+    const staff = req.staff;
+    if (!staff || staff.is_platform_admin === true) return next();
+    const organizationIdForStaff = staff.organization_id;
+    if (!organizationIdForStaff) return next();
+    const path = req.path.toLowerCase();
+    const exempt = path === "/logout" || path === "/login" || path === "/reset-password"
+      || path === "/healthz" || path === "/theme" || path === "/billing"
+      || path === "/billing/paystack/callback" || path.startsWith("/assets/");
+    if (exempt) return next();
+    let suspension: { suspendedAt: string | null; reason: string | null };
+    try {
+      suspension = repo.organizationSuspension(organizationIdForStaff);
+    } catch {
+      return next(); // a database problem must not masquerade as a suspension
+    }
+    if (!suspension.suspendedAt) return next();
+    res.setHeader("Cache-Control", "no-store");
+    res.status(403).type("html").send(suspendedPage(
+      organizationName(repo, organizationIdForStaff),
+      suspension.reason,
+      req.theme,
+      req.csrfToken ?? "",
+    ));
+  });
+
   mountBillingRoutes(app, repo);
 
   const c = (req: Request) => ({
@@ -149,18 +199,18 @@ export function createApp(deps: WebDeps): Express {
       logo: repo.getOrganization(organizationId(req))!.logo,
       tagline: organizationId(req) === 1 ? repo.getSetting("splash_tagline", "") : "",
     } : undefined,
-    // Reflect the same settings-backed connection that the sync loop uses.
-    // Previously this only exposed env credentials, so a Gmail account saved
-    // in Settings appeared disconnected everywhere in the console.
-    gmailConfigured: repo.getSetting("gmail_disabled", "") !== "1" && (
-      Boolean(gmailConfigured) ||
-      Boolean(repo.getSetting("gmail_address", "").trim() && repo.getSetting("gmail_client_id", "").trim() && repo.hasSecret("gmail_client_secret") && repo.hasSecret("gmail_refresh_token"))
-    ),
-    gmailAddress: repo.getSetting("gmail_address", "").trim() || deps.gmailAddress,
-    // Honesty about delivery: MockSender records, GmailSender sends. Anything
-    // that cannot state it delivers raises the banner, exactly like the send
-    // paths that refuse to record a delivery.
-    mailDelivers: ctx.adapters?.sender?.delivers === true,
+    // This institution's own connection — never another tenant's, never a
+    // settings-global mailbox.
+    gmailConfigured: (() => {
+      const resolved = resolveGmailConnection(repo, organizationId(req));
+      return resolved ? resolved.config !== null : deps.gmailConfigured === true;
+    })(),
+    gmailAddress: (() => {
+      const resolved = resolveGmailConnection(repo, organizationId(req));
+      return resolved?.status.address || deps.gmailAddress || "";
+    })(),
+    // Honesty about delivery for THIS tenant: the router answers per org.
+    mailDelivers: senderDelivers(ctx.adapters?.sender, organizationId(req)),
     // Is a stored Gemini credential reachable for this installation?
     geminiAvailable: geminiCredentials() !== null,
     googleEmail: repo.getGoogleEmailForStaff(req.staff!.id),
@@ -367,6 +417,9 @@ export function createApp(deps: WebDeps): Express {
       seedStarterTemplates(repo, organization.id);
       repo.createStaff(username, displayName, hashPassword(password), "admin", false, organization.id);
       const created = repo.getStaffByUsername(username)!;
+      // The person who installs the product runs the installation: they get
+      // the platform console. Later accounts never inherit this automatically.
+      repo.setPlatformAdmin(created.id, true);
       repo.audit(null, username, "first_run_setup", "Blank organization and administrator created together (starter reply templates included)");
       return repo.createSession(created.id);
     })();
@@ -509,6 +562,15 @@ export function createApp(deps: WebDeps): Express {
       res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
       return;
     }
+    const signedIn = repo.getStaff(staff.id);
+    const suspension = repo.organizationSuspension(signedIn?.organization_id ?? 1);
+    if (suspension.suspendedAt) {
+      setNoStore(res);
+      res.status(403).send(loginPage(
+        "This workspace is suspended. Contact your platform operator to restore access.",
+        req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
+      return;
+    }
     const session = repo.createSession(staff.id);
     repo.audit(null, staff.username, "staff_login", "");
     res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
@@ -590,6 +652,10 @@ export function createApp(deps: WebDeps): Express {
       if (staff.google_email?.toLowerCase() !== email) {
         try { repo.linkGoogleAccount(staff.id, email, sub); }
         catch { return res.redirect("/login?msg=" + encodeURIComponent("Google account details could not be verified against your staff account.")); }
+      }
+      const suspension = repo.organizationSuspension(staff.organization_id ?? 1);
+      if (suspension.suspendedAt) {
+        return res.redirect("/login?msg=" + encodeURIComponent("This workspace is suspended. Contact your platform operator to restore access."));
       }
       const session = repo.createSession(staff.id);
       repo.audit(null, staff.username, "google_login", "verified Google identity");
@@ -986,6 +1052,9 @@ export function createApp(deps: WebDeps): Express {
     const id = Number(req.params.id);
     const a = repo.getApplicant(id);
     if (!a) return res.status(404).send("Case not found.");
+    if (a.organization_id && repo.isOrganizationSuspended(a.organization_id)) {
+      return res.redirect(backToCase(id, "This workspace is suspended — nothing was sent."));
+    }
     const tpl = repo.getTemplate(String(req.body.template ?? ""), organizationId(req));
     if (!tpl) return res.redirect(backToCase(id, "Unknown template."));
     if (req.body.preview === undefined && !sendGuardOk(`${req.staff!.id}:${id}:${tpl.key}`)) {
@@ -1618,6 +1687,215 @@ export function createApp(deps: WebDeps): Express {
     return res.send(securityConsolePage(c(req)));
   });
 
+  // ── Platform console (installation owner) ────────────────────────────────
+  //
+  // A distinct capability from the tenant `admin` role: provision institutions,
+  // suspend/reactivate them, inspect connection health, and hand out one-time
+  // reset codes. Counts and status only — applicant content stays inside the
+  // tenant, reachable through the audited tenant switcher for support.
+  const platformView = (
+    req: Request,
+    message?: string,
+    issued?: { username: string; code: string },
+    geminiMessage?: string,
+  ): string => platformPage({
+    repo,
+    user: req.staff!,
+    csrf: req.csrfToken ?? "",
+    theme: req.theme,
+    message,
+    issued,
+    geminiMessage,
+  });
+
+  app.get("/platform", requireLogin, requirePlatformAdmin, (req, res) => {
+    setNoStore(res);
+    res.send(platformView(req, req.query.msg ? String(req.query.msg) : undefined));
+  });
+
+
+  // ── Platform: installation-level integrations and held mail ──────────────
+  //
+  // These are the ONLY places a credential or address shared by every tenant
+  // is changed, and all of them require the platform capability. No tenant
+  // admin reaches them by being organization 1.
+
+  app.post("/platform/gemini", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const key = String(req.body.gemini_api_key ?? "").trim();
+    if (!key) return res.send(platformView(req, undefined, undefined, "No key entered — the existing key was kept."));
+    repo.setSecret("gemini_api_key", key);
+    repo.audit(null, req.staff!.username, "platform_gemini_key_changed", "installation-wide document AI credential updated");
+    res.redirect("/platform?msg=" + encodeURIComponent("Document AI key saved for the whole installation.") + "#installation");
+  });
+
+  app.post("/platform/public-origin", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const raw = String(req.body.public_origin ?? "").trim();
+    if (!raw) {
+      repo.setSetting("gmail_public_base_url", "");
+      repo.audit(null, req.staff!.username, "platform_public_origin_cleared", "public origin now derived from the request host");
+      return res.redirect("/platform?msg=" + encodeURIComponent("Public origin cleared — it will be derived from the request host.") + "#installation");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return res.send(platformView(req, undefined, undefined, "That is not a valid URL."));
+    }
+    if (parsed.protocol !== "https:" && process.env.ALLOW_INSECURE_PUBLIC_URL !== "1") {
+      return res.send(platformView(req, undefined, undefined, "The public origin must be https:// (set ALLOW_INSECURE_PUBLIC_URL=1 only for local testing)."));
+    }
+    if (parsed.pathname !== "/" && parsed.pathname !== "") {
+      return res.send(platformView(req, undefined, undefined, "Use just the origin, e.g. https://console.example.org — no path."));
+    }
+    repo.setSetting("gmail_public_base_url", parsed.origin);
+    repo.audit(null, req.staff!.username, "platform_public_origin_changed", parsed.origin);
+    res.redirect("/platform?msg=" + encodeURIComponent(`Public origin pinned to ${parsed.origin}.`) + "#installation");
+  });
+
+  app.post("/platform/held/release", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const holdId = Number(req.body.hold_id);
+    const target = Number(req.body.organization_id);
+    const hold = repo.listIntakeHolds(200).find((row) => row.id === holdId);
+    if (!hold) return res.send(platformView(req, "That held message no longer exists."));
+    if (!Number.isInteger(target) || !repo.getOrganization(target)) {
+      return res.send(platformView(req, "Choose an institution to release the message to."));
+    }
+    repo.releaseIntakeHold(holdId, target, req.staff!.username);
+    repo.audit(null, req.staff!.username, "platform_intake_hold_released",
+      `${hold.provider} ${hold.messageId} → organization #${target}`);
+    res.redirect("/platform?msg=" + encodeURIComponent("Released. The message is processed on that institution's next sync; it was never visible before now.") + "#held");
+  });
+
+  app.post("/platform/held/discard", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const holdId = Number(req.body.hold_id);
+    const hold = repo.listIntakeHolds(200).find((row) => row.id === holdId);
+    if (!hold) return res.send(platformView(req, "That held message no longer exists."));
+    repo.discardIntakeHold(holdId, req.staff!.username);
+    repo.audit(null, req.staff!.username, "platform_intake_hold_discarded", `${hold.provider} ${hold.messageId}`);
+    res.redirect("/platform?msg=" + encodeURIComponent("Held message discarded — it was never processed.") + "#held");
+  });
+
+  app.post("/platform/organizations/create", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const name = String(req.body.name ?? "").trim();
+    const refPrefix = String(req.body.ref_prefix ?? "").trim().toUpperCase();
+    const adminUsername = normalizeUsername(String(req.body.admin_username ?? ""));
+    const adminDisplayName = String(req.body.admin_display_name ?? "").trim();
+    const refuse = (m: string) => res.status(400).send(platformView(req, m));
+    if (name.length < 2 || name.length > 120) return refuse("Institution name must be 2–120 characters.");
+    if (!/^[A-Z]{1,8}$/.test(refPrefix)) return refuse("Reference prefix must be 1–8 letters.");
+    if (!USERNAME_RE.test(adminUsername)) return refuse("Administrator username: 2–32 characters — letters, digits, dots, dashes, underscores.");
+    if (adminDisplayName.length < 2 || adminDisplayName.length > 80) return refuse("Administrator name must be 2–80 characters.");
+    if (repo.getStaffByUsername(adminUsername)) return refuse(`Username “${adminUsername}” is already taken.`);
+    try {
+      const created = repo.db.transaction(() => {
+        const organization = repo.createOrganization({ name, refPrefix });
+        seedStarterTemplates(repo, organization.id);
+        // The operator never chooses the customer's password: an unguessable
+        // placeholder is set and the administrator replaces it with a one-time
+        // code the operator hands over out of band.
+        repo.createStaff(
+          adminUsername,
+          adminDisplayName,
+          hashPassword(crypto.randomBytes(32).toString("hex")),
+          "admin",
+          false,
+          organization.id,
+        );
+        const admin = repo.getStaffByUsername(adminUsername)!;
+        const code = repo.issueResetCode(admin.id, req.staff!.username);
+        repo.audit(null, req.staff!.username, "platform_organization_created",
+          `${organization.name} (#${organization.id}) with administrator ${adminUsername}`);
+        return { organization, code };
+      })();
+      return res.send(platformView(
+        req,
+        `Institution “${created.organization.name}” created. Hand the code below to its administrator.`,
+        { username: adminUsername, code: created.code },
+      ));
+    } catch (e) {
+      return refuse(`Institution was not created: ${(e as Error).message}`);
+    }
+  });
+
+  app.post("/platform/organizations/suspend", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const id = Number(req.body.organization_id);
+    const organization = Number.isSafeInteger(id) ? repo.getOrganization(id) : undefined;
+    if (!organization) return res.status(404).send(platformView(req, "Unknown institution."));
+    const reason = String(req.body.reason ?? "").trim().slice(0, 200) || "Suspended by the platform operator";
+    repo.setOrganizationSuspended(id, reason);
+    // An already-open browser must stop working too, not just new logins.
+    const ended = repo.purgeOrganizationSessions(id);
+    // BILLING POLICY (explicit): suspension stops future renewal charges as
+    // well as product access. Charging a suspended customer is indefensible,
+    // so the subscription is scheduled to cancel at period end in the same
+    // operation. Reactivation does NOT silently restart billing — the customer
+    // re-enables it from Billing, which keeps consent unambiguous.
+    let billingNote = "billing: nothing scheduled (no active subscription)";
+    try {
+      const billing = new BillingRepository(repo.db);
+      const before = billing.get(id);
+      if (before && !["canceled", "expired", "card_required"].includes(before.status)) {
+        const after = billing.requestCancelAtPeriodEnd(id, `platform:${req.staff!.username}`, new Date().toISOString());
+        billingNote = `billing: future renewal canceled (${after.status})`;
+      }
+    } catch (error) {
+      billingNote = `billing: cancellation not applied (${(error as Error).message})`;
+      log(`platform: suspension billing cancel failed for organization #${id}`, "warn");
+    }
+    repo.audit(null, req.staff!.username, "platform_organization_suspended",
+      `${organization.name} (#${id}): ${reason}; ${ended} session(s) ended; ${billingNote}`);
+    return res.redirect(`/platform?msg=${encodeURIComponent(`${organization.name} is suspended. ${ended} open session(s) ended; data retained.`)}`);
+  });
+
+  app.post("/platform/organizations/reactivate", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const id = Number(req.body.organization_id);
+    const organization = Number.isSafeInteger(id) ? repo.getOrganization(id) : undefined;
+    if (!organization) return res.status(404).send(platformView(req, "Unknown institution."));
+    repo.setOrganizationSuspended(id, null);
+    repo.audit(null, req.staff!.username, "platform_organization_reactivated", `${organization.name} (#${id})`);
+    return res.redirect(`/platform?msg=${encodeURIComponent(`${organization.name} is active again.`)}`);
+  });
+
+  app.post("/platform/admins/grant", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const username = normalizeUsername(String(req.body.username ?? ""));
+    const member = username ? repo.getStaffByUsername(username) : undefined;
+    const refuse = (m: string) => res.status(400).send(platformView(req, m));
+    if (!member) return refuse("No such account.");
+    if (member.role !== "admin") return refuse("Platform administration is limited to administrator accounts.");
+    if (Boolean(member.is_platform_admin)) return refuse(`${member.username} is already a platform administrator.`);
+    repo.setPlatformAdmin(member.id, true);
+    repo.audit(null, req.staff!.username, "platform_admin_granted", member.username);
+    return res.redirect(`/platform?msg=${encodeURIComponent(`${member.username} can now administer the installation.`)}`);
+  });
+
+  app.post("/platform/admins/revoke", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const id = Number(req.body.staff_id);
+    const member = Number.isSafeInteger(id) ? repo.getStaff(id) : undefined;
+    const refuse = (m: string) => res.status(400).send(platformView(req, m));
+    if (!member || !Boolean(member.is_platform_admin)) return refuse("Not a platform administrator.");
+    if (member.id === req.staff!.id) return refuse("You cannot revoke your own platform access.");
+    if (repo.platformAdminCount() <= 1) return refuse("At least one platform administrator must remain.");
+    repo.setPlatformAdmin(member.id, false);
+    repo.audit(null, req.staff!.username, "platform_admin_revoked", member.username);
+    return res.redirect(`/platform?msg=${encodeURIComponent(`${member.username} is no longer a platform administrator.`)}`);
+  });
+
+  app.post("/platform/reset-code", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const id = Number(req.body.organization_id);
+    const organization = Number.isSafeInteger(id) ? repo.getOrganization(id) : undefined;
+    if (!organization) return res.status(404).send(platformView(req, "Unknown institution."));
+    const admin = repo.listStaff(id).find((member) => member.role === "admin" && member.active === 1);
+    if (!admin) return res.status(400).send(platformView(req, `${organization.name} has no active administrator to reset.`));
+    const code = repo.issueResetCode(admin.id, req.staff!.username);
+    repo.audit(null, req.staff!.username, "platform_reset_code_issued", `${organization.name}: ${admin.username}`);
+    return res.send(platformView(req, `Reset code issued for ${organization.name}.`, { username: admin.username, code }));
+  });
+
   // ── Settings (manager+) ──────────────────────────────────────────────────
 
   // 'it' role: cases + configuration, but not staff management.
@@ -1654,7 +1932,11 @@ export function createApp(deps: WebDeps): Express {
 
   // Generic CaseType administration. These routes are organization-scoped;
   // no academic catalogue or global settings are touched.
-  app.post("/config/organizations/create", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+  // Creating an institution is an installation-owner action. Previously any
+  // tenant admin could create organisations they could not administer (and
+  // hand out extra ingest keys), leaving orphan tenants only head office could
+  // see. Tenant admins keep every other configuration surface.
+  app.post("/config/organizations/create", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
     const name = String(req.body.name ?? "").trim();
     const refPrefix = String(req.body.ref_prefix ?? "").trim().toUpperCase();
     if (!name || !/^[A-Z]{1,8}$/.test(refPrefix)) return res.redirect(`/config?tab=case-types&msg=${encodeURIComponent("Organization name and a 1–8 letter reference prefix are required.")}`);
@@ -2183,29 +2465,48 @@ export function createApp(deps: WebDeps): Express {
     res.send(slot.content);
   });
 
+  // ── Gmail connection — PER ORGANISATION ─────────────────────────────────
+  //
+  // Every route here acts on the signed-in admin's OWN tenant. There is no
+  // installation-wide mailbox and no route that can read or write another
+  // tenant's credentials. The OAuth *client* may be shared from the
+  // environment; the refresh token never is.
   app.post("/settings/gmail/credentials", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
-    // Saving credentials is an explicit reconnect/enable action.
-    repo.setSetting("gmail_disabled", "");
-    repo.setSetting("gmail_address", String(req.body.gmail_address ?? "").trim());
-    repo.setSetting("gmail_client_id", String(req.body.gmail_client_id ?? "").trim());
-    // The watcher reads incoming All Mail (the same region for everyone).
-    // Pin the OAuth origin only for reverse-proxy / HTTPS deployments — advanced field.
-    repo.setSetting("gmail_public_base_url", String(req.body.gmail_public_base_url ?? "").trim());
-    // Secret is write-only in the UI: kept if the field is left blank.
-    // PPR P0-1: credentials live in the secrets store, never in settings.
-    const secret = String(req.body.gmail_client_secret ?? "").trim();
-    if (secret) repo.setSecret("gmail_client_secret", secret);
-    // Manual / OAuth-Playground refresh token path (advanced field).
-    const manualToken = String(req.body.gmail_refresh_token_manual ?? "").trim();
-    if (manualToken) repo.setSecret("gmail_refresh_token", manualToken);
-    repo.audit(null, req.staff!.username, "gmail_credentials_saved", "stored OAuth credentials in the secret store");
-    res.redirect(settingsBack("Gmail credentials saved — now press “Connect with Google”."));
+    const orgId = organizationId(req);
+    const address = String(req.body.gmail_address ?? "").trim();
+    if (!address || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) {
+      return res.redirect(settingsBack("Enter the mailbox address for this institution."));
+    }
+    try {
+      repo.saveGmailConnection(orgId, {
+        address,
+        clientId: String(req.body.gmail_client_id ?? "").trim(),
+        clientSecret: String(req.body.gmail_client_secret ?? "").trim(),
+        refreshToken: String(req.body.gmail_refresh_token_manual ?? "").trim(),
+      });
+      repo.audit(null, req.staff!.username, "gmail_credentials_saved", `organization ${orgId}: mailbox address and credentials saved (encrypted)`);
+      return res.redirect(settingsBack("Mailbox saved — press “Connect with Google” to authorise it."));
+    } catch (e) {
+      const message = (e as Error).message;
+      repo.audit(null, req.staff!.username, "gmail_credentials_rejected", message.slice(0, 160));
+      return res.redirect(settingsBack(`Mailbox was not saved: ${message}`));
+    }
   });
 
   app.get("/settings/gmail/connect", requireLogin, requireRole("admin"), (req, res) => {
-    const envCid = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
-    const clientId = envCid || repo.getSetting("gmail_client_id", "");
-    if (!clientId) return res.redirect(settingsBack("Save the OAuth client ID and secret first, or set GOOGLE_CLIENT_ID in the environment for one-click connect."));
+    const orgId = organizationId(req);
+    const resolved = resolveGmailConnection(repo, orgId);
+    if (!resolved) {
+      return res.redirect(settingsBack("Save this institution's mailbox address first."));
+    }
+    const stored = repo.getGmailConnection(orgId);
+    const clientId = stored?.clientId
+      || process.env.GOOGLE_CLIENT_ID?.trim()
+      || process.env.GMAIL_OAUTH_CLIENT_ID?.trim()
+      || "";
+    if (!clientId) {
+      return res.redirect(settingsBack("No OAuth client is configured for this installation — ask the platform operator to set GOOGLE_CLIENT_ID, or paste a client ID below."));
+    }
     const state = crypto.randomBytes(32).toString("hex");
     const browserToken = oauthBrowserToken(req, res);
     repo.createOAuthTransaction({
@@ -2213,6 +2514,8 @@ export function createApp(deps: WebDeps): Express {
       browserToken,
       purpose: "gmail_connect",
       staffId: req.staff!.id,
+      // The callback writes ONLY to this tenant's connection.
+      organizationId: orgId,
       expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
     });
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
@@ -2220,13 +2523,7 @@ export function createApp(deps: WebDeps): Express {
     url.searchParams.set("client_id", clientId);
     url.searchParams.set("redirect_uri", redirectUri);
     url.searchParams.set("response_type", "code");
-    // The narrowest scope set that covers every call this product makes:
-    //   gmail.readonly -> users.messages.list / .get / .attachments.get
-    //   gmail.send     -> users.messages.send (including the stale-thread retry)
-    // gmail.modify is deliberately NOT requested: it would also grant delete,
-    // label and read/unread writes on the mailbox, and nothing here performs
-    // them. If archiving or labelling processed mail is ever added, that is a
-    // deliberate re-widening — not a default.
+    // The narrowest scope set that covers every call this product makes.
     url.searchParams.set(
       "scope",
       "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
@@ -2238,31 +2535,43 @@ export function createApp(deps: WebDeps): Express {
   });
 
   app.get("/settings/gmail/callback", requireLogin, requireRole("admin"), async (req, res) => {
+    const orgId = organizationId(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const browserToken = parseCookies(req.headers.cookie)[OAUTH_BROWSER_COOKIE] ?? "";
     const transaction = repo.consumeOAuthTransaction({ state, browserToken, staffId: req.staff!.id });
     if (!transaction || transaction.purpose !== "gmail_connect" || transaction.staffId !== req.staff!.id) {
       return res.redirect(settingsBack("OAuth state could not be verified for this browser and administrator session. Start connecting again."));
     }
+    if (transaction.organizationId !== orgId) {
+      // A connect started in one institution can never land in another.
+      repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
+      return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
+    }
     if (req.query.error) {
-      // AUX-1: a bare code ("access_denied") is not actionable — surface
-      // Google's description and point at the usual causes.
       const err = String(req.query.error);
       const desc = req.query.error_description ? ` — ${String(req.query.error_description)}` : "";
       const hint =
         err === "redirect_uri_mismatch"
-          ? " The redirect URI must match step 4 above byte-for-byte (scheme, host, port — http vs https counts)."
+          ? " The redirect URI must match the Google console byte-for-byte (scheme, host, port — http vs https counts)."
           : err === "access_denied"
-            ? " While the consent screen is “In testing”, only the listed test users can approve — and the client type must be “Web application”, not Desktop."
+            ? " While the consent screen is “In testing”, only listed test users can approve, and the client type must be “Web application”."
             : "";
       return res.redirect(settingsBack(`Google returned an error: ${err}${desc}${hint}`));
     }
     const code = typeof req.query.code === "string" ? req.query.code : "";
     if (!code || code.length > 2048) return res.redirect(settingsBack("Google did not return a valid authorization code."));
-    const envCid2 = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
-    const envSec2 = (process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || "");
-    const clientId = envCid2 || repo.getSetting("gmail_client_id", "");
-    const clientSecret = envSec2 || repo.getSecret("gmail_client_secret");
+    const stored = repo.getGmailConnection(orgId);
+    const clientId = stored?.clientId
+      || process.env.GOOGLE_CLIENT_ID?.trim()
+      || process.env.GMAIL_OAUTH_CLIENT_ID?.trim()
+      || "";
+    const clientSecret = stored?.clientSecret
+      || process.env.GOOGLE_CLIENT_SECRET?.trim()
+      || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim()
+      || "";
+    if (!clientId || !clientSecret) {
+      return res.redirect(settingsBack("This installation has no OAuth client configured. Save a client ID and secret first."));
+    }
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
     try {
       const resp = await fetch("https://oauth2.googleapis.com/token", {
@@ -2276,95 +2585,81 @@ export function createApp(deps: WebDeps): Express {
       });
       const json = (await resp.json()) as { refresh_token?: string; error_description?: string };
       if (!resp.ok || !json.refresh_token) {
+        await resp.text?.().catch?.(() => undefined);
         return res.redirect(settingsBack(
           `Google did not return a refresh token${json.error_description ? ` (${json.error_description})` : ""}. Press “Connect with Google” again and approve access.`
         ));
       }
-      repo.setSecret("gmail_refresh_token", json.refresh_token);
-      repo.setSetting("gmail_disabled", "");
-      repo.audit(null, req.staff!.username, "gmail_connected", repo.getSetting("gmail_address", ""));
-      res.redirect(settingsBack("Gmail connected — live sorting starts within a minute."));
+      repo.saveGmailConnection(orgId, {
+        address: stored?.address ?? "",
+        clientId: stored?.clientId ?? "",
+        refreshToken: json.refresh_token,
+      });
+      repo.audit(null, req.staff!.username, "gmail_connected", `organization ${orgId}: ${stored?.address ?? ""}`);
+      res.redirect(settingsBack("Mailbox connected for this institution — live sorting starts within a minute."));
     } catch (error) {
       const errorName = error instanceof Error ? error.name : "unknown";
-      repo.audit(null, req.staff!.username, "gmail_connect_failed", errorName.slice(0, 80));
-      log(`gmail_oauth_exchange_failed staffId=${req.staff!.id} error=${errorName}`, "error");
+      repo.audit(null, req.staff!.username, "gmail_connect_failed", `organization ${orgId}: ${errorName}`);
+      log(`gmail_oauth_exchange_failed organizationId=${orgId} staffId=${req.staff!.id} error=${errorName}`, "error");
       res.redirect(settingsBack("Google token exchange failed. Check the OAuth client and redirect URI, then try again."));
     }
   });
 
-  // OR-4: one real, lightweight call against the mailbox — success or a
-  // helpful plain-words error, never silence.
+  // One real, lightweight call against THIS institution's mailbox.
   app.post("/settings/gmail/test", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
-    const cfg = {
-      address: repo.getSetting("gmail_address", ""),
-      clientId: repo.getSetting("gmail_client_id", ""),
-      clientSecret: repo.getSecret("gmail_client_secret"),
-      refreshToken: repo.getSecret("gmail_refresh_token"),
-    };
-    if (!cfg.address || !cfg.clientId || !cfg.clientSecret || !cfg.refreshToken) {
-      if (deps.gmailTest && gmailConfigured && repo.getSetting("gmail_disabled", "") !== "1") {
-        const envError = await deps.gmailTest();
-        if (!envError) {
-          repo.setSetting("gmail_last_error", "");
-          repo.audit(null, req.staff!.username, "gmail_tested", "environment-configured Gmail connection succeeded");
-          return res.redirect(settingsBack("Gmail test connection succeeded — the environment-configured mailbox is reachable."));
-        }
-        repo.setSetting("gmail_last_error", envError.message.slice(0, 300));
-        repo.audit(null, req.staff!.username, "gmail_test_failed", envError.message.slice(0, 200));
-        return res.redirect(settingsBack(`Gmail test connection failed: ${envError.message}`));
-      }
-      return res.redirect(settingsBack("Gmail is not fully configured yet — save credentials (and connect, or paste a refresh token) first."));
+    const orgId = organizationId(req);
+    const resolved = resolveGmailConnection(repo, orgId);
+    if (!resolved?.config) {
+      return res.redirect(settingsBack(resolved?.problem || "This institution has no mailbox connection yet."));
     }
     try {
-      const client = new GmailClient(cfg);
+      const client = new GmailClient(resolved.config);
       const ids = await client.listRecentMessageIds(1, { perPage: 1, maxPages: 1 });
-      repo.setSetting("gmail_last_error", "");
-      repo.audit(null, req.staff!.username, "gmail_tested", "test connection succeeded");
+      repo.recordGmailSync(orgId, new Date().toISOString());
+      repo.audit(null, req.staff!.username, "gmail_tested", `organization ${orgId}: test connection succeeded`);
       return res.redirect(settingsBack(
         ids.length
-          ? "Gmail test connection succeeded — mailbox reachable, recent mail found."
-          : "Gmail test connection succeeded — mailbox reachable (no mail in the last day, which is fine)."
+          ? "Test connection succeeded — your mailbox is reachable and recent mail was found."
+          : "Test connection succeeded — your mailbox is reachable (no mail in the last day, which is fine)."
       ));
     } catch (e) {
       const msg = (e as Error).message;
-      repo.setSetting("gmail_last_error", msg.slice(0, 300));
-      repo.audit(null, req.staff!.username, "gmail_test_failed", msg.slice(0, 200));
-      return res.redirect(settingsBack(`Gmail test connection failed: ${msg}`));
+      repo.recordGmailError(orgId, msg);
+      repo.audit(null, req.staff!.username, "gmail_test_failed", `organization ${orgId}: ${msg.slice(0, 160)}`);
+      return res.redirect(settingsBack(`Test connection failed: ${msg}`));
     }
   });
 
   app.post("/settings/gmail/disconnect", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
-    // Pause an environment-managed client without deleting its env secret.
-    repo.setSetting("gmail_disabled", "1");
-    repo.deleteSecret("gmail_refresh_token");
-    repo.audit(null, req.staff!.username, "gmail_disconnected", "");
-    res.redirect(settingsBack("Gmail disconnected — live fetching stopped."));
+    const orgId = organizationId(req);
+    repo.clearGmailConnection(orgId);
+    repo.audit(null, req.staff!.username, "gmail_disconnected", `organization ${orgId}: credentials removed; fetching and sending stopped for this institution only`);
+    res.redirect(settingsBack("Mailbox disconnected for this institution. Other institutions are unaffected."));
   });
 
-  // Manual "Sync now": pull incoming All Mail immediately instead of waiting for the
-  // next 60s poll. Errors are surfaced verbatim on the config page — a broken
-  // connection is never silently ignored.
   app.post("/settings/gmail/sync", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
+    const orgId = organizationId(req);
     if (!gmailSync) {
-      return res.redirect(settingsBack("No live mailbox — connect Gmail first."));
+      return res.redirect(settingsBack("No live mailbox — connect this institution's Gmail first."));
     }
-    const pass = await gmailSync();
+    const pass = await gmailSync(orgId);
     if (!pass.ran) {
       return res.redirect(settingsBack("A sync is already running — give it a few seconds, then try again."));
     }
     const err = pass.result;
     if (err) {
-      repo.setSetting("gmail_last_error", err.message.slice(0, 300));
-      repo.audit(null, req.staff!.username, "gmail_sync_failed", err.message.slice(0, 200));
+      repo.recordGmailError(orgId, err.message);
+      repo.audit(null, req.staff!.username, "gmail_sync_failed", `organization ${orgId}: ${err.message.slice(0, 160)}`);
       return res.redirect(settingsBack(`Sync failed: ${err.message}`));
     }
-    repo.setSetting("gmail_last_sync_at", new Date().toISOString());
-    repo.setSetting("gmail_last_error", "");
-    repo.audit(null, req.staff!.username, "gmail_synced", "manual sync from Settings");
-    res.redirect(settingsBack("Inbox synced — new mail has been triaged."));
+    repo.recordGmailSync(orgId, new Date().toISOString());
+    repo.audit(null, req.staff!.username, "gmail_synced", `organization ${orgId}: manual sync`);
+    res.redirect(settingsBack("Mailbox synced — new mail has been triaged."));
   });
-  // Round 11: one-off backfill — pull mail older than the normal window.
+
+  // One-off backfill — pull mail older than the normal window for THIS tenant.
   app.post("/settings/gmail/backfill", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
+    const orgId = organizationId(req);
     const { BACKFILL_WINDOWS } = await import("../ingestion/sync");
     const days = Number(req.body.days);
     if (!BACKFILL_WINDOWS.includes(days)) {
@@ -2373,17 +2668,16 @@ export function createApp(deps: WebDeps): Express {
     if (!gmailBackfill) {
       return res.redirect(`/settings?msg=${encodeURIComponent("Backfill is unavailable — the server was started without live Gmail sync.")}#connections`);
     }
-    const pass = await gmailBackfill(days);
+    const pass = await gmailBackfill(days, orgId);
     if (!pass.ran) {
       return res.redirect(`/settings?msg=${encodeURIComponent("A sync or backfill is already running — wait for it to finish, then try again.")}#connections`);
     }
     if (pass.result) {
       return res.redirect(`/settings?msg=${encodeURIComponent(`Backfill failed: ${pass.result.message}`)}#connections`);
     }
-    repo.audit(null, req.staff!.username, "gmail_backfill", `Pulled mail from the last ${days} days into the console`);
-    res.redirect(`/settings?msg=${encodeURIComponent(`History pulled — mail from the last ${days} days is now in All Mail.`)}#connections`);
+    repo.audit(null, req.staff!.username, "gmail_backfill", `organization ${orgId}: last ${days} days`);
+    res.redirect(`/settings?msg=${encodeURIComponent(`History pulled — mail from the last ${days} days for this institution is now in All Mail.`)}#connections`);
   });
-
 
   // ── Gemini (document-reading AI) — a first-class settings field ───────────
   // The key is stored in the secret store (PPR P0-1), used by the extraction
@@ -2436,15 +2730,12 @@ export function createApp(deps: WebDeps): Express {
   // Boot with a key that was saved earlier (server restarts keep it working).
   rebuildAdapters();
 
-  app.post("/settings/gemini", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
+  app.post("/settings/gemini", requireLogin, requirePlatformAdmin, csrfCheck, async (req, res) => {
     const back = (m: string) => `/settings?msg=${encodeURIComponent(m)}#connections`;
     // The model credential is installation-wide (one key powers document
-    // reading, the watcher and classification for every tenant), and it is
-    // stored on organization 1. A second tenant's administrator must not
-    // silently rewrite — or believe they own — the whole installation's key.
-    if (ownOrganizationId(req) !== 1) {
-      return res.redirect(back("Gemini credentials are installation-wide and can only be changed from the head-office tenant."));
-    }
+    // reading, the watcher and classification for every tenant). Managing it is
+    // a PLATFORM capability — not something the head-office tenant's admin gets
+    // by virtue of being organization 1. Tenant admins cannot see this form.
     const key = String(req.body.gemini_api_key ?? "").trim();
     const model = String(req.body.gemini_model ?? DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
     if (req.body.clear !== undefined) {
@@ -2500,7 +2791,7 @@ export function createApp(deps: WebDeps): Express {
     // organization is which — the whole identity save is withheld, not just
     // the address, so a half-applied identity can never exist.
     const claimant = inboundAddress ? repo.organizationForInboundAddress(inboundAddress) : null;
-    if (claimant?.matched && claimant.organizationId !== organizationId(req)) {
+    if (claimant?.kind === "matched" && claimant.organizationId !== organizationId(req)) {
       return res.redirect(`/settings?msg=${encodeURIComponent(`That inbound address already belongs to another organization — nothing was saved.`)}#letters`);
     }
     repo.updateOrganization(organizationId(req), {
@@ -2889,14 +3180,51 @@ export function createApp(deps: WebDeps): Express {
     res.redirect(staffMsg(`Staff account “${username}” created (${role}).`));
   });
 
+  /** Platform operators are not an institution's to disable, demote or reset. */
+  const protectedFromTenant = (actor: Request["staff"], target: { is_platform_admin?: boolean; username: string }): string | null => {
+    // SQLite returns 0/1 here; compare by truthiness, never `=== true`.
+    if (Boolean(target.is_platform_admin) && actor?.is_platform_admin !== true) {
+      return `${target.username} is a platform operator — a tenant administrator cannot change that account.`;
+    }
+    return null;
+  };
+
   app.post("/staff/toggle", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
     const s = repo.staffInOrganization(Number(req.body.id), organizationId(req));
     const staffMsg = (m: string) => `/staff?msg=${encodeURIComponent(m)}`;
     if (!s) return res.redirect("/staff");
     if (s.id === req.staff!.id) return res.redirect(staffMsg("You cannot disable your own account."));
+    const refused = protectedFromTenant(req.staff, s);
+    if (refused) return res.redirect(staffMsg(refused));
+    // An institution that disables its last administrator locks itself out and
+    // needs the platform operator to recover it. Refuse, and say why.
+    if (s.active === 1 && s.role === "admin" && repo.activeAdminCount(organizationId(req)) <= 1) {
+      return res.redirect(staffMsg("This is the only active administrator — create or promote another administrator first."));
+    }
     repo.setStaffActive(s.id, s.active !== 1);
+    if (s.active === 1) repo.purgeStaffSessions(s.id);
     repo.audit(null, req.staff!.username, "staff_toggled", `${s.username} → ${s.active !== 1 ? "active" : "disabled"}`);
     res.redirect(staffMsg(`${s.display_name} is now ${s.active !== 1 ? "active" : "disabled"}.`));
+  });
+
+  // Ownership transfer / role change. Without this an institution can never
+  // promote a successor or demote a departed administrator — only disable
+  // accounts, which leaves a "who owns this tenant?" hole.
+  app.post("/staff/role", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const staffMsg = (m: string) => `/staff?msg=${encodeURIComponent(m)}`;
+    const target = repo.staffInOrganization(Number(req.body.id), organizationId(req));
+    if (!target) return res.redirect(staffMsg("Unknown staff member — nothing changed."));
+    if (target.id === req.staff!.id) return res.redirect(staffMsg("You cannot change your own role — ask another administrator."));
+    const refused = protectedFromTenant(req.staff, target);
+    if (refused) return res.redirect(staffMsg(refused));
+    const nextRole = String(req.body.role) === "admin" ? "admin" : "user";
+    if (target.role === nextRole) return res.redirect(staffMsg(`${target.display_name} is already ${nextRole === "admin" ? "an administrator" : "a staff member"}.`));
+    if (nextRole === "user" && target.role === "admin" && repo.activeAdminCount(organizationId(req)) <= 1) {
+      return res.redirect(staffMsg("This is the only active administrator — promote someone else first."));
+    }
+    repo.setStaffRole(target.id, nextRole);
+    repo.audit(null, req.staff!.username, "staff_role_changed", `${target.username}: ${target.role} → ${nextRole}`);
+    res.redirect(staffMsg(`${target.display_name} is now ${nextRole === "admin" ? "an administrator" : "a staff member"}.`));
   });
 
   app.post("/staff/display-name", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
@@ -2919,6 +3247,8 @@ export function createApp(deps: WebDeps): Express {
     const confirm = String(req.body.confirm ?? "");
     const target = repo.staffInOrganization(id, organizationId(req));
     if (!target) return res.redirect(staffMsg("Unknown staff member."));
+    const refusedTarget = protectedFromTenant(req.staff, target);
+    if (refusedTarget) return res.redirect(staffMsg(refusedTarget));
     // Same rules as first-run setup — one rulebook for every password write.
     if (password.length < 8) return res.redirect(staffMsg(`Password for “${target.username}” must be at least 8 characters.`));
     if (password !== confirm) return res.redirect(staffMsg(`The passwords do not match — nothing changed.`));
@@ -2937,6 +3267,8 @@ export function createApp(deps: WebDeps): Express {
   app.post("/staff/reset-code", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
     const target = repo.staffInOrganization(Number(req.body.id), organizationId(req));
     if (!target) return res.send(staffPage(c(req), "Unknown staff member — no code issued."));
+    const refusedTarget = protectedFromTenant(req.staff, target);
+    if (refusedTarget) return res.send(staffPage(c(req), refusedTarget));
     const code = repo.issueResetCode(target.id, req.staff!.username);
     repo.audit(null, req.staff!.username, "password_reset_code_issued", `for ${target.username}`);
     res.send(staffPage(c(req), `Reset code issued for “${target.username}”.`, code));
@@ -3047,7 +3379,23 @@ export function createApp(deps: WebDeps): Express {
   });
 
 
-  app.get("/healthz", (_req, res) => res.json({ ok: true }));
+  // A readiness probe that only proves the event loop is alive is worse than
+  // none: a locked, corrupted or read-only database still reports healthy and
+  // no supervisor or uptime monitor ever notices. Probe the database for real,
+  // and answer 503 so orchestrators can act on it.
+  app.get("/healthz", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const started = process.uptime();
+    try {
+      const probe = repo.db.prepare("SELECT 1 AS ok").get() as { ok?: number } | undefined;
+      if (probe?.ok !== 1) throw new Error("database probe returned no row");
+      res.json({ ok: true, database: "ok", uptimeSeconds: Math.round(started) });
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "Error";
+      // Name only: health endpoints are usually unauthenticated.
+      res.status(503).json({ ok: false, database: "unavailable", error: name, uptimeSeconds: Math.round(started) });
+    }
+  });
 
   // ── Public webhook ingest (Phase 18) ─────────────────────────────────────
   // Unauthenticated by design — the permanent per-organization key in the path
@@ -3228,6 +3576,10 @@ export function runEscalationSweep(repo: Repo, escalationHours: number): number 
   const now = new Date();
   let n = 0;
   for (const a of overdue) {
+    if (a.organization_id && repo.isOrganizationSuspended(a.organization_id)) {
+      log(`escalation: organization #${a.organization_id} is suspended — sweep skipped for ${a.ref_number}`);
+      continue;
+    }
     if (billing) {
       const tenantId = a.organization_id ?? 1;
       const entitlement = billingAccess(billing.get(tenantId), now);

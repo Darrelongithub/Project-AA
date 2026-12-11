@@ -181,16 +181,24 @@ describe("the allow-list is tenant data, edited through real routes", () => {
     expect(repo.listEmailCategories(other.id).find((row) => row.key === "general_enquiry")).toBeUndefined();
   });
 
-  it("treats the model credential as installation-wide (head office only)", async () => {
+  it("treats the model credential as a PLATFORM capability, not a tenant one", async () => {
     const other = repo.createOrganization({ name: "Hillcrest Cooperative", refPrefix: "HLC" });
     repo.createStaff("admin2", "Hillcrest Admin", hashPassword("admin2pass99"), "admin", false, other.id);
     boot();
     const other2 = await webLogin(base, "admin2", "admin2pass99");
+    // Not even the head-office admin may change it: this is not an org-1 right.
     const res = await post("/settings/gemini", { gemini_api_key: "AIza-tenant-two", gemini_model: "gemini-test" }, other2);
-    expect(res.status).toBe(302);
-    expect(decodeURIComponent(res.headers.get("location") ?? "")).toMatch(/installation-wide/);
+    expect(res.status).toBe(404);
     expect(repo.hasSecret("gemini_api_key", 1)).toBe(false);
     expect(repo.hasSecret("gemini_api_key", other.id)).toBe(false);
+    // A platform operator can, through the platform console.
+    const operator = repo.getStaffByUsername("admin")!;
+    repo.setPlatformAdmin(operator.id, true);
+    const promoted = await webLogin(base, "admin", "admin123");
+    const ok = await post("/settings/gemini", { gemini_api_key: "AIza-platform-key", gemini_model: "gemini-test" }, promoted);
+    expect(ok.status).toBe(302);
+    expect(repo.hasSecret("gemini_api_key")).toBe(true);
+    repo.setPlatformAdmin(operator.id, false);
   });
 });
 

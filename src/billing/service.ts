@@ -38,6 +38,12 @@ export async function beginBillingCheckout(input: {
   email: string;
   consented: boolean;
 }): Promise<string> {
+  if (process.env.RESTORE_DRILL === "1") {
+    throw new PaystackError("Restore drill: billing is disabled in this environment", "restore_drill");
+  }
+  if (input.repo.isOrganizationSuspended(input.organizationId)) {
+    throw new PaystackError("This workspace is suspended; billing cannot start until the platform operator reactivates it", "workspace_suspended");
+  }
   if (!input.consented) throw new PaystackError("Recurring billing consent is required", "consent_required");
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(input.email.trim())) throw new PaystackError("Enter a valid billing email", "invalid_email");
   const provider = new PaystackClient();
@@ -569,6 +575,8 @@ async function settlePendingRenewal(
 }
 
 export async function runBillingSweep(repo: Repo, now = new Date()): Promise<void> {
+  // A restored environment must never initiate a charge.
+  if (process.env.RESTORE_DRILL === "1") return;
   if (!process.env.PAYSTACK_SECRET_KEY || !process.env.BILLING_ENCRYPTION_KEY) return;
   const provider = new PaystackClient();
   const billing = new BillingRepository(repo.db);
@@ -587,6 +595,14 @@ export async function runBillingSweep(repo: Repo, now = new Date()): Promise<voi
   }
   const deferUntil = new Date(now.getTime() + 5 * 60_000).toISOString();
   for (const due of billing.dueSubscriptions(now.toISOString())) {
+    // Suspension stops renewal charges as well as product access. This is a
+    // deliberate policy (see docs/tenant-isolation-and-operations.md), not an
+    // accident of the schedule: a suspended customer is never billed again
+    // until the operator reactivates AND the customer restarts billing.
+    if (repo.isOrganizationSuspended(due.organization_id)) {
+      log(`billing: renewal skipped — organization #${due.organization_id} is suspended`);
+      continue;
+    }
     const claim = billing.claimDueCharge({ organizationId: due.organization_id, reference: `pa_${randomUUID().replace(/-/g, "")}`, dueAt: now.toISOString() });
     if (!claim?.claimed) continue;
     const pending = billing.chargeDetails(claim.provider, claim.reference);

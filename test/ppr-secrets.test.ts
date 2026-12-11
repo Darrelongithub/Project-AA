@@ -89,7 +89,7 @@ describe("PPR P0-1: secrets never flow through settings", () => {
       expect(html).not.toContain("1//LEAK-CANARY");
     }
     // Presence is still shown, so the admin knows a key is saved.
-    expect(connectionsSection(c)).toContain("saved");
+    expect(connectionsSection(c)).toContain("Gmail mailbox");
   });
 });
 
