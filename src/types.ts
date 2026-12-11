@@ -383,6 +383,8 @@ export interface Attachment {
 export type Channel = "email" | "portal" | "webhook" | "whatsapp" | "sms" | "other";
 
 export interface IncomingEmail {
+  /** Lower-case MIME headers supplied by a mailbox connector, when available. */
+  headers?: Record<string, string>;
   id: string;
   threadId: string;
   from: string;

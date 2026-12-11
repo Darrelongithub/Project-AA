@@ -1,0 +1,66 @@
+# Activation and email integration contract — current status
+
+**Status: incomplete; do not treat this as production-ready.** This document
+is the Agent 1 → Agent 2 integration note. The newer tenant work merged into
+`main` is the authoritative mailbox implementation; see
+[tenant isolation and operations](tenant-isolation-and-operations.md). No
+separate mailbox table, credential system or delivery dispatcher from the
+previous WIP branch is integrated.
+
+## Identity and signup
+
+| Route | Method | Access | Behavior |
+| --- | --- | --- | --- |
+| `/signup` | GET | public | Redirects to `/auth/google/signup` when Google is configured; otherwise returns 503. |
+| `/auth/google/signup` | GET | public | Starts browser-bound, expiring, single-use Google identity authorization with `openid email profile` scopes. |
+| `/auth/google` | GET | public | Starts sign-in for an existing linked identity. |
+| `/auth/google/callback` | GET | public, state-bound | Exchanges the authorization code; verifies Google userinfo and verified email. Signup uses Google's subject as the identity boundary and creates the workspace, customer admin, subscription and session in one transaction. Returning subjects use their existing workspace. No domain-based joining. |
+| `/auth/google/link` | POST | signed in + CSRF | Links the verified identity to the acting staff member. |
+| `/setup` | GET/POST | first-run only | Existing owner setup, distinct from signup. |
+
+Staff passwords continue to use the existing scrypt verifier and sessions.
+Signup generates an unknown random password, does not grant platform privileges,
+and refuses a signup that would claim the configured platform-owner workspace.
+Inactive accounts and suspended workspaces cannot be reactivated by signup.
+A same-email conflict is refused, not linked automatically. The Google identity
+is obtained from Google's userinfo endpoint over TLS; no live-provider test has
+been performed.
+
+## Existing connection surfaces
+
+The existing `/settings/gmail/credentials`, `/settings/gmail/connect`,
+`/settings/gmail/callback`, `/settings/gmail/test`, `/settings/gmail/sync`,
+`/settings/gmail/backfill` and `/settings/gmail/disconnect` routes operate on
+the authenticated organization's existing `organization_mail_connections`
+record. Mutation routes require administrator access and CSRF; OAuth state is
+bound to browser, session, user and organization. Consult the route handlers
+and `docs/tenant-isolation-and-operations.md` for the current view models and
+limitations. This branch does **not** add the proposed
+`/settings/connections/*` routes; Agent 2 must not target them as implemented.
+
+There is not yet a verified replacement for the legacy customer-entered OAuth
+client configuration, provider profile and granted-scope verification, durable
+cross-process sync leases/checkpoints, delivery-intent/attempt ledger or the
+uncertain-send review workflow. The former WIP implementation conflicted with
+the newer shared-tenant architecture and has been removed from the candidate,
+not silently treated as complete. The existing local outbox is not an
+exactly-once delivery mechanism. A provider acceptance does not prove recipient
+delivery; mock output is not live-provider evidence.
+
+## Migration and rollback
+
+Schema version 3 widens the OAuth purpose constraint to include signup; the
+migration copies existing transactions including browser, organization and
+session bindings. Before deployment, back up the database and its external
+secrets key. To roll back, restore the pre-upgrade backup with its matching
+application version; decrementing `user_version` does not reverse a migration.
+No production migration was performed.
+
+## Remaining verification
+
+Mock/unit tests do not replace a browser journey or live Google validation.
+Gmail's restricted-scope verification and potential security assessment,
+consent audience, Testing-mode refresh-token expiry, canonical callback URL,
+cookies and key recovery must be assessed privately by the operator before any
+live deployment. Live validation remains **BLOCKED** without privately
+configured credentials and authorized controlled recipients.

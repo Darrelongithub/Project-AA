@@ -277,7 +277,7 @@ CREATE TABLE IF NOT EXISTS organization_settings (
 CREATE TABLE IF NOT EXISTS oauth_transactions (
   state_hash TEXT PRIMARY KEY,
   browser_hash TEXT NOT NULL,
-  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
   staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
   -- The tenant the flow was STARTED for, and the server-side session that
   -- started it. A callback is accepted only for the same organization and the
@@ -1037,6 +1037,20 @@ function migrate(db: Database.Database): void {
   const suspendedViews = suspendViews(db);
   db.exec(SCHEMA_TABLES);
   for (const [table, name, definition] of ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
+  // Widen the legacy CHECK without losing existing, session-bound transactions.
+  const oauthSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='oauth_transactions'").get() as { sql: string }).sql;
+  if (!oauthSql.includes("'google_signup'")) {
+    db.exec(`CREATE TABLE oauth_transactions_v3 (
+      state_hash TEXT PRIMARY KEY, browser_hash TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
+      staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
+      organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+      session_hash TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    INSERT INTO oauth_transactions_v3 SELECT state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, expires_at, created_at FROM oauth_transactions;
+    DROP TABLE oauth_transactions;
+    ALTER TABLE oauth_transactions_v3 RENAME TO oauth_transactions;`);
+  }
   db.exec(SCHEMA_INDEXES);
   db.exec("UPDATE emails SET organization_id = (SELECT COALESCE(organization_id,1) FROM applicants WHERE id = emails.applicant_id) WHERE applicant_id IS NOT NULL");
   dropObsolete(db);
@@ -1084,7 +1098,7 @@ function migrate(db: Database.Database): void {
   // so operations can track trials/locks without waiting for a tenant visit.
   db.exec("INSERT OR IGNORE INTO billing_subscriptions (organization_id, status) SELECT id, 'card_required' FROM organizations");
   resumeViews(db, suspendedViews);
-  db.pragma("user_version = 2");
+  db.pragma("user_version = 3");
 }
 export function openDb(file: string): Database.Database {
   if (file !== ":memory:") fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
@@ -1113,7 +1127,7 @@ export function openDb(file: string): Database.Database {
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = OFF");
     db.pragma("busy_timeout = 5000");
-    if (Number(db.pragma("user_version", { simple: true })) > 2) throw new Error("Database was created by a newer version of the application");
+    if (Number(db.pragma("user_version", { simple: true })) > 3) throw new Error("Database was created by a newer version of the application");
     const existingViolations = new Set((db.pragma("foreign_key_check") as unknown[]).map((row) => JSON.stringify(row)));
     db.transaction(() => {
       migrate(db);

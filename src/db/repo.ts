@@ -41,11 +41,13 @@ import type { VisionCacheStore } from "../extraction/gemini";
 import { isValidCachedVision } from "../extraction/gemini";
 import type { VisionExtraction } from "../types";
 import { retentionDue } from "./retention";
+import { seedStarterTemplates } from "./seed";
+import { normalizeUsername } from "../util/username";
 import { decryptSecret, encryptSecret, isEncryptedSecret, secretsEncryptionAvailable } from "../util/secretbox";
 
 const nowIso = () => new Date().toISOString();
 
-export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect";
+export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect" | "google_signup";
 
 /**
  * Mailbox credentials are stored as versioned authenticated ciphertext. These
@@ -4522,6 +4524,35 @@ export class Repo {
     return this.db.prepare(`SELECT id, username, display_name, password_hash, role, active, demo,
       organization_id, google_email, google_sub FROM staff_users WHERE google_sub = ? AND active = 1`)
       .get(sub) as (StaffUser & { password_hash: string; google_email: string | null; google_sub: string | null }) | undefined;
+  }
+
+  /** Create a customer workspace, first admin and session in one transaction.
+   * An inactive linked identity is not eligible to create a new account. */
+  createGoogleSignup(input: { sub: string; email: string; displayName: string; passwordHash: string }): { token: string; csrf: string; expiresAt: string } {
+    const sub = input.sub.trim();
+    const email = input.email.trim().toLowerCase();
+    if (!sub || !email) throw new Error("Verified Google identity is incomplete");
+    return this.db.transaction(() => {
+      const existing = this.db.prepare("SELECT id, active, organization_id FROM staff_users WHERE google_sub = ?").get(sub) as { id: number; active: number; organization_id: number | null } | undefined;
+      if (existing) {
+        if (existing.active !== 1 || !existing.organization_id || this.organizationSuspension(existing.organization_id).suspendedAt) throw new Error("Account unavailable");
+        return this.createSession(existing.id);
+      }
+      const base = (normalizeUsername(email.split("@")[0]).replace(/[^a-z0-9._-]/g, "").slice(0, 24) || "user").padEnd(2, "0");
+      let username = base;
+      for (let suffix = 2; this.getStaffByUsername(username); suffix++) username = `${base.slice(0, 20)}${suffix}`;
+      const displayName = (input.displayName.trim() || username).slice(0, 100);
+      const org = this.createOrganization({ name: `${displayName}'s workspace`.slice(0, 120) });
+      seedStarterTemplates(this, org.id);
+      this.createStaff(username, displayName, input.passwordHash, "admin", false, org.id);
+      const staff = this.getStaffByUsername(username)!;
+      // A preconfigured platform-owner tenant must never be claimed through
+      // public signup, even if its numeric id happens to be the next one.
+      if (this.isPlatformOwner(staff)) throw new Error("Workspace id reserved for platform owner");
+      this.linkGoogleAccount(staff.id, email, sub);
+      this.audit(null, username, "customer_signup", `Workspace ${org.id} created`);
+      return this.createSession(staff.id);
+    })();
   }
 
   linkGoogleAccount(staffId: number, email: string, sub: string): void {

@@ -361,7 +361,8 @@ export function createApp(deps: WebDeps): Express {
   };
 
   app.use((req, res, next) => {
-    if (repo.staffCount() === 0 && req.path !== "/setup" && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
+    const publicSignup = ["/signup", "/auth/google/signup", "/auth/google/callback"].includes(req.path);
+    if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
       res.redirect("/setup");
       return;
     }
@@ -470,7 +471,7 @@ export function createApp(deps: WebDeps): Express {
   const startGoogleIdentityFlow = (
     req: Request,
     res: Response,
-    purpose: "google_login" | "google_link",
+    purpose: "google_login" | "google_link" | "google_signup",
   ): void => {
     if (!googleConfigured()) {
       res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
@@ -585,6 +586,12 @@ export function createApp(deps: WebDeps): Express {
 
   // Google identity login is deliberately separate from Gmail authorization.
   // Sign-in requests only OpenID profile scopes and never touches Gmail secrets.
+  app.get("/signup", (_req, res) => {
+    setNoStore(res);
+    if (!googleConfigured()) return res.status(503).send("Customer signup is unavailable until the operator configures Google sign-in.");
+    return res.redirect("/auth/google/signup");
+  });
+  app.get("/auth/google/signup", (req, res) => startGoogleIdentityFlow(req, res, "google_signup"));
   app.get("/auth/google", (req, res) => startGoogleIdentityFlow(req, res, "google_login"));
 
   app.get("/auth/google/callback", async (req, res) => {
@@ -595,7 +602,7 @@ export function createApp(deps: WebDeps): Express {
       browserToken,
       staffId: req.staff?.id ?? null,
     });
-    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link")) {
+    if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link" && transaction.purpose !== "google_signup")) {
       return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be verified. Please start again."));
     }
     if (transaction.purpose === "google_link" && (!req.staff || transaction.staffId !== req.staff.id)) {
@@ -653,6 +660,14 @@ export function createApp(deps: WebDeps): Express {
         return res.redirect("/account?msg=" + encodeURIComponent("Google account linked successfully."));
       }
 
+      if (transaction.purpose === "google_signup") {
+        const session = repo.createGoogleSignup({
+          sub, email, displayName: identity.name ?? "",
+          passwordHash: hashPassword(crypto.randomBytes(32).toString("hex")),
+        });
+        res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
+        return res.redirect("/");
+      }
       const staff = repo.getStaffByGoogleSub(sub);
       if (!staff) return res.redirect("/login?msg=" + encodeURIComponent("No staff account is linked to this Google identity. Ask your administrator to link it."));
       if (staff.google_email?.toLowerCase() !== email) {

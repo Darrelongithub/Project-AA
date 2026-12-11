@@ -69,7 +69,7 @@ describe("fresh file-based database boot", () => {
     const db = openDb(file);
     try {
       expect(db.name).toBe(file);
-      expect(db.pragma("user_version", { simple: true })).toBe(2);
+      expect(db.pragma("user_version", { simple: true })).toBe(3);
       expect(
         db.prepare("SELECT name, type FROM sqlite_master WHERE name IN (?, ?) ORDER BY name").all("applicants", "cases")
       ).toEqual([
