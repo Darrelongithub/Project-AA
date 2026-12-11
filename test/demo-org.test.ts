@@ -184,7 +184,7 @@ describe("DEMO — second organization", () => {
       const intakePage = await get("/intake/test?case_type=NEW_HIRE_ONBOARDING");
       expect(intakePage).toContain("Countersigned offer acceptance");
       const submit = await post("/intake/test", {
-        case_type: "NEW_HIRE_ONBOARDING", from_name: "Jordan Rivera", from: "jordan.rivera@example.test",
+        case_type: "NEW_HIRE_ONBOARDING", expected_queue: "human_review", from_name: "Jordan Rivera", from: "jordan.rivera@example.test",
         subject: "New Hire Onboarding — Jordan Rivera",
         body: "Hello,\n\nEmployment type: Full-time\nRight to work: yes\nBackground check: cleared\n\nThanks",
         doc: ["offer_acceptance", "photo_id", "tax_withholding", "payroll_banking"],

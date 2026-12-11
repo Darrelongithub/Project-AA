@@ -15,6 +15,7 @@ import { processEmail, type PipelineOptions } from "../pipeline";
 import type { PipelineContext } from "../pipeline/adapters";
 import { log, logField } from "../util/log";
 import { EmailTooLargeError, type GmailClient } from "./gmailClient";
+import { PlanLimitExceededError } from "../billing/plans";
 
 export async function ingestNewEmails(
   gmail: GmailClient,
@@ -87,8 +88,18 @@ export async function ingestNewEmails(
     try {
       results.push(await processEmail(email, ctx, opts));
       // Successful processing clears any earlier failure record.
-      repo.clearDeadLetterByMessage(email.id);
+      repo.clearDeadLetterByMessage(email.id, email.organizationId ?? 1);
     } catch (e) {
+      // A usage cap is not an accepted case. Keep it visible in the operator
+      // dead-letter queue with an immediate alert; the original Gmail remains
+      // untouched for explicit retry after the allowance is available.
+      if (e instanceof PlanLimitExceededError) {
+        const detail = `${e.message} Original message remains in Gmail; no case was created.`;
+        repo.parkDeadLetter({ message_id: email.id, subject: email.subject, from_addr: email.from, error: detail, organization_id: email.organizationId ?? 1, demo: 0 });
+        repo.notify("review_needed", `Inbound message parked at ${e.limitKey} allowance — no case was created; keep it in the inbox and retry after resolving usage.`, null, null, email.organizationId ?? 1, 0);
+        log(`ingestion: ${email.id} parked by ${e.limitKey} plan allowance`, "warn");
+        continue;
+      }
       // One poison email (constraint race, pathological PDF, DB hiccup) must
       // not kill the rest of the batch — and it must not vanish either.
       const msg = (e as Error).message || String(e);
@@ -97,12 +108,17 @@ export async function ingestNewEmails(
         subject: email.subject,
         from_addr: email.from,
         error: msg,
+        organization_id: email.organizationId ?? 1,
+        demo: 0,
       });
       if (dl.dead) {
         repo.notify(
           "review_needed",
           `Message "${email.subject}" from ${email.from} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`,
-          null
+          null,
+          null,
+          email.organizationId ?? 1,
+          0,
         );
         log(`ingestion: "${logField(email.subject)}" dead-lettered after ${dl.attempts} attempts`, "error");
       } else {

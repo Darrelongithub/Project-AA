@@ -73,7 +73,7 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   // v3
   unanswered_target_hours: "4", // unanswered-email panel threshold
   followup_ladder_days: "3,7,10", // Day 3 reminder, Day 7 final, Day 10 → human
-  retention_days: "730", // completed cases kept 2 years, then archived+removed
+  retention_days: "730", // completed cases and applicant-less Mail age 2 years before encrypted archive+removal
   automation_mode: "draft", // 'draft' holds EVERY automated reply for approval
   webhook_rate_limit_per_minute: "30", // public ingest: accepted calls per key
   intake_hotwords: DEFAULT_INTAKE_HOTWORDS, // round 9: which emails become cases

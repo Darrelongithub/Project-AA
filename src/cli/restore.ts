@@ -1,39 +1,62 @@
-/**
- * `npm run restore -- <backup-file>` — restore an idle database backup.
- * A live database requires the intentionally explicit --force-active-database override.
- */
-import * as fs from "fs";
-import * as path from "path";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { randomBytes } from "node:crypto";
+import Database from "better-sqlite3";
 import { loadConfig } from "../config";
-import { ActiveDatabaseRestoreRefusedError } from "../db/activity";
+import { decryptBackupFile, parseBackupEncryptionKey, type BackupFileManifest } from "../util/backupCrypto";
 import { restoreDatabaseFromBackup } from "../db/restore";
-import { FORCE_ACTIVE_DATABASE_FLAG, parseRestoreArgs } from "./restoreArgs";
+import { parseRestoreArgs, FORCE_ACTIVE_DATABASE_FLAG } from "./restoreArgs";
 
-function showUsage(error?: string): never {
-  if (error) console.error(`restore: ${error}`);
-  console.error(`Usage: npm run restore -- [${FORCE_ACTIVE_DATABASE_FLAG}] ./backups/email-sorter-<stamp>.sqlite`);
-  const dir = path.resolve("./backups");
-  if (fs.existsSync(dir)) {
-    console.error("Available backups:\n  " + fs.readdirSync(dir).join("\n  "));
+function removeSqliteFiles(file: string): void {
+  for (const candidate of [file, `${file}-wal`, `${file}-shm`]) {
+    try { fs.unlinkSync(candidate); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
-  process.exit(1);
 }
 
-let options: ReturnType<typeof parseRestoreArgs>;
-try { options = parseRestoreArgs(process.argv.slice(2)); }
-catch (error) { showUsage(error instanceof Error ? error.message : String(error)); }
+function readManifest(file: string): BackupFileManifest {
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as BackupFileManifest;
+  return parsed;
+}
 
-try {
+async function main(): Promise<void> {
   const cfg = loadConfig();
-  const result = restoreDatabaseFromBackup(options.backupFile, path.resolve(cfg.dbPath), {
-    forceActiveDatabase: options.forceActiveDatabase,
-  });
-  console.log(`restore: ${result.backupFile} → ${result.databaseFile}. Restart the server to pick it up.`);
-} catch (error) {
-  if (error instanceof ActiveDatabaseRestoreRefusedError) {
-    console.error(`restore: ${error.message}`);
-  } else {
-    console.error(`restore: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  process.exitCode = 1;
+  const options = parseRestoreArgs(process.argv.slice(2));
+  const source = path.resolve(options.backupFile);
+  const liveDb = path.resolve(cfg.dbPath);
+  const key = parseBackupEncryptionKey(process.env.BACKUP_ENCRYPTION_KEY);
+  const manifestPath = `${source}.manifest.json`;
+  const manifest = readManifest(manifestPath);
+  const tempRoot = path.resolve(process.env.RESTORE_TEMP_DIR || path.dirname(liveDb));
+  fs.mkdirSync(tempRoot, { recursive: true, mode: 0o700 });
+  const tempDb = path.join(tempRoot, `.restore-verified-${process.pid}-${randomBytes(12).toString("hex")}.sqlite`);
+  try {
+    await decryptBackupFile(source, tempDb, manifest, key);
+    // Inspect the decrypted SQLite snapshot using an unconfigured temporary
+    // connection. The application DB is not imported here, so restored data
+    // cannot trigger mail, webhooks, billing, or case automation.
+    const probe = new Database(tempDb, { readonly: true, fileMustExist: true });
+    try {
+      const result = probe.prepare("PRAGMA integrity_check").get() as { integrity_check?: string };
+      if (result.integrity_check !== "ok") throw new Error("SQLite integrity check failed.");
+      const tables = probe.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'").get() as { n: number };
+      if (!tables.n) throw new Error("Backup contains no schema.");
+    } finally { probe.close(); }
+
+    // Only after authentication and SQLite integrity checks does the restore
+    // replace the requested database. Explicit --force-active-database remains
+    // required when the target has a live lease.
+    const staged = `${liveDb}.restoring-${process.pid}-${randomBytes(8).toString("hex")}`;
+    try {
+      fs.copyFileSync(tempDb, staged, fs.constants.COPYFILE_EXCL);
+      restoreDatabaseFromBackup(staged, liveDb, { forceActiveDatabase: options.forceActiveDatabase });
+    } finally { removeSqliteFiles(staged); }
+    console.log(`restore: authenticated encrypted backup restored to ${liveDb}; application processes were not started.`);
+  } finally { removeSqliteFiles(tempDb); }
 }
+
+void main().catch(() => {
+  console.error(`restore: failed. No unverified backup was activated. Use ${FORCE_ACTIVE_DATABASE_FLAG} only for an intentional live-target restore and inspect private operator logs.`);
+  process.exitCode = 1;
+});

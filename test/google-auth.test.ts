@@ -221,6 +221,7 @@ describe("Google identity OAuth security and behavior", () => {
 
   it("stores Gmail refresh credentials only through the admin-bound Gmail authorization callback", async () => {
     repo.setSetting("gmail_client_id", "gmail-client-id");
+    repo.setSetting("gmail_address", "mailbox@example.test");
     repo.setSecret("gmail_client_secret", "gmail-client-secret");
     const start = await httpFetch(`${base}/settings/gmail/connect`, {
       headers: { cookie: cookie(admin.token) }, redirect: "manual",

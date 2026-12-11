@@ -38,6 +38,8 @@ import { log, logField } from "../util/log";
 
 export interface ExtractDeps {
   vision?: VisionAdapter;
+  /** Organization id threads tenant-scoped AI usage and cache entries. */
+  organizationId?: number;
   /** OCR tier; pass undefined to disable (e.g. DISABLE_OCR=1). */
   ocr?: (image: Buffer, ext?: "png" | "jpg") => Promise<string | null>;
   /** Set false to skip the rasterise tier (tests). Default on. */
@@ -249,7 +251,7 @@ export async function extractAttachment(
         ? ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "tif" || ext === "tiff" ? "image/tiff" : `image/${ext}`
         : att.mimeType;
       const visionAttachment = /^image\//i.test(att.mimeType) ? att : { ...att, mimeType: inferredMime };
-      v = await deps.vision.extractDocument(visionAttachment);
+      v = await deps.vision.extractDocument(visionAttachment, { organizationId: deps.organizationId ?? 1 });
     } catch (e) {
       if (e instanceof VisionUnavailableError) visionError = e;
       else throw e;

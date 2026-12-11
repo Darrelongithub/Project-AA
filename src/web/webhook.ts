@@ -26,6 +26,7 @@ import type { RateWindow } from "./throttle";
 import { log } from "../util/log";
 import type { IncomingEmail } from "../types";
 import * as crypto from "crypto";
+import { PlanLimitExceededError } from "../billing/plans";
 
 /** Path prefix the server mounts, and that the global body parsers skip. */
 export const WEBHOOK_PATH_PREFIX = "/api/v1/ingest/";
@@ -350,6 +351,13 @@ export async function ingestWebhook(deps: WebhookDeps, params: IngestParams): Pr
     result = await processEmail(email, ctx);
   } catch (error) {
     if (payload.externalId) repo.releaseWebhookClaim(organizationId, payload.externalId);
+    if (error instanceof PlanLimitExceededError) {
+      repo.audit(null, "webhook", "webhook_usage_limit_reached", `organization ${organizationId}: ${error.limitKey} allowance exhausted`);
+      return finish(
+        { status: 429, body: { ok: false, error: "usage_limit_reached", limit: error.limitKey, message: "No case was created. Keep this submission and retry after the workspace allowance is available." } },
+        "rejected", `${error.limitKey} allowance reached; submission not accepted`, null, ""
+      );
+    }
     const name = error instanceof Error ? error.constructor.name : "Error";
     log(`webhook: processing failed for organization ${organizationId} (${name})`, "error");
     repo.audit(null, "webhook", "webhook_failed", `organization ${organizationId}: processing failed (${name}); the submission was accepted for retry`);

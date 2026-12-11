@@ -55,6 +55,9 @@ import type { PipelineContext } from "./adapters";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
+import { assertPlanCapacity, enforcePlanLimits } from "../billing/usage";
+import { storeInboundAttachments, associateInboundAttachments } from "../intake/attachments";
+
 export interface PipelineOptions {
   autoMissingDocsEmails: boolean;
   autoStatusAnswers: boolean;
@@ -161,6 +164,7 @@ async function processEmailInner(
     const classifierPrompt = (orgSetting(repo, "classifier_prompt", intakeOrganizationId) || "").trim();
     const label = await classifyWithConfiguredCategories(
       {
+        organizationId: intakeOrganizationId,
         subject: email.subject,
         body: email.body,
         hasAttachments: email.attachments.length > 0,
@@ -200,6 +204,7 @@ async function processEmailInner(
   // Everything else is parked in the Mail window WITHOUT a case: kept,
   // visible, labelable — but no case number, no queue entry, no reply.
   const hotwords = intakeHotwordsFor(repo, intakeOrganizationId) || DEFAULT_INTAKE_HOTWORDS;
+  const knownContact = emailTargetsKnownApplicant(repo, email);
   const verdict = classifyIntakeEmail({
     subject: email.subject,
     body: email.body,
@@ -209,9 +214,9 @@ async function processEmailInner(
     // often as the full name, and a code is less ambiguous than a generic word.
     caseTypeNames: repo.listCaseTypes(intakeOrganizationId).flatMap((t) => [t.name, t.code]),
     customHotwords: intakeHotwordList(hotwords),
-    knownContact: emailTargetsKnownApplicant(repo, email),
+    knownContact,
   });
-  const senderState: "known" | "unknown" = emailTargetsKnownApplicant(repo, email) ? "known" : "unknown";
+  const senderState: "known" | "unknown" = knownContact ? "known" : "unknown";
   // Which profile this mail targets (declared on the connector/portal, or
   // the migrated legacy scope). Rule scope follows it exactly.
   // Which case type this message belongs to, in precedence order:
@@ -277,6 +282,7 @@ async function processEmailInner(
       auto: 0,
       channel: email.channel ?? "email",
       at: email.receivedAt,
+      attachments: (email.attachments ?? []).map((attachment) => attachment.filename),
     });
     const why =
       `score ${verdict.score}` +
@@ -329,11 +335,30 @@ async function processEmailInner(
   // New inbound mail enters the migrated tenant unless a known case already
   // identifies another organization; reference prefixes belong to that tenant.
   const refPrefix = repo.organizationRefPrefix(intakeOrganizationId);
-  const identity = resolveIdentity(repo, email, {
-    refPrefix,
-    organizationId: intakeOrganizationId,
-    caseTypeCode: effectiveCaseTypeCode,
-  });
+  const identity = repo.db.transaction(() => {
+    const resolved = resolveIdentity(repo, email, {
+      refPrefix,
+      organizationId: intakeOrganizationId,
+      caseTypeCode: effectiveCaseTypeCode,
+    });
+    // The lookup/create and quota read share one IMMEDIATE transaction. If a
+    // concurrent message wins the last slot, this applicant insert rolls back.
+    if (enforcePlanLimits() && resolved.isNew) {
+      assertPlanCapacity(repo.db, intakeOrganizationId, "monthlyCases", 1);
+    }
+    // Store and associate originals atomically with identity/quota resolution.
+    // Parked messages consume neither case storage nor attachment allowance;
+    // a quota refusal rolls back the applicant and every attachment row.
+    storeInboundAttachments({
+      db: repo.db,
+      organizationId: intakeOrganizationId,
+      messageId: email.id,
+      attachments: email.attachments ?? [],
+      receivedAt: email.receivedAt,
+    });
+    associateInboundAttachments(repo.db, intakeOrganizationId, email.id, resolved.applicant.id);
+    return resolved;
+  }).immediate();
   const applicant = identity.applicant;
   // Preserve the classifier's original pre-routing audit order on the case.
   repo.attachAuditRowsToApplicant(classifierAuditIds, applicant.id);
@@ -399,6 +424,7 @@ async function processEmailInner(
     auto: 0,
     channel: email.channel ?? "email",
     at: email.receivedAt,
+    attachments: (email.attachments ?? []).map((attachment) => attachment.filename),
   });
   repo.audit(applicant.id, "system", "email_received", `"${email.subject}" [${category}] via ${email.channel ?? "email"}`);
   if (categoryLabelDetail) repo.audit(applicant.id, "system", "email_labelled", categoryLabelDetail);
@@ -424,7 +450,7 @@ async function processEmailInner(
   const extractions = [];
   const duplicateFlags: DerivedFlag[] = [];
   for (const att of email.attachments) {
-    const res = await extractAttachment(att, { vision: adapters.vision, ocr: adapters.ocr });
+    const res = await extractAttachment(att, { vision: adapters.vision, ocr: adapters.ocr, organizationId: intakeOrganizationId });
     // Generic document slots are organization-owned. A configured key or
     // label in the supplied filename/text is a routing hint only; extraction
     // fields and the human gate still decide whether the evidence is usable.
@@ -630,6 +656,7 @@ async function processEmailInner(
 
   if (rulesOut.status === "Green") {
     const watcherInput: WatcherInput = {
+      organizationId: intakeOrganizationId,
       applicantEmail: applicantNow.email_address,
       subject: email.subject,
       docs: activeDocs.map((d) => ({

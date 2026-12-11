@@ -22,9 +22,11 @@ import { envInt } from "../util/envnum";
 import { TimeoutError, withTimeout } from "../util/withTimeout";
 import type { Attachment, DocType, VisionExtraction } from "../types";
 import { DOC_TYPES } from "../types";
+import { PlanLimitExceededError, SUBSCRIPTION_PLAN } from "../billing/plans";
+import { enforcePlanLimits } from "../billing/usage";
 
 export interface VisionAdapter {
-  extractDocument(att: Attachment): Promise<VisionExtraction | null>;
+  extractDocument(att: Attachment, context?: { organizationId?: number }): Promise<VisionExtraction | null>;
 }
 
 /** Cached stand-in for "the model read this and found nothing". */
@@ -66,11 +68,15 @@ export class VisionUnavailableError extends Error {
 
 /** Persistence behind the vision cache + daily budget (repo implements). */
 export interface VisionCacheStore {
-  get(sha256: string): VisionExtraction | null;
-  set(sha256: string, result: VisionExtraction): void;
-  /** Paid vision calls made today (UTC day). */
+  get(sha256: string, organizationId?: number): VisionExtraction | null;
+  set(sha256: string, result: VisionExtraction, organizationId?: number): void;
+  /** Paid vision calls made today (UTC day); remains an installation guardrail. */
   callsToday(): number;
   noteCall(): void;
+  /** Tenant-scoped provider calls this UTC month. Optional for older test adapters. */
+  callsThisMonth?(organizationId: number): number;
+  /** Cost/usage measurement by tenant and purpose, not a capacity claim. */
+  recordUsageCall?(input: { organizationId: number; purpose: string; model?: string; inputBytes: number }): void;
 }
 
 export function parseVisionJson(raw: string): VisionExtraction | null {
@@ -218,7 +224,8 @@ export class BudgetedVisionAdapter implements VisionAdapter {
     private store: VisionCacheStore,
     private dailyBudget: number = envInt(process.env.GEMINI_DAILY_BUDGET, 100),
     private circuitThreshold = 3,
-    private circuitCooldownMs = 5 * 60_000
+    private circuitCooldownMs = 5 * 60_000,
+    private modelName = "unknown"
   ) {}
 
   private consecutiveFailures = 0;
@@ -239,16 +246,24 @@ export class BudgetedVisionAdapter implements VisionAdapter {
     return true;
   }
 
-  async extractDocument(att: Attachment): Promise<VisionExtraction | null> {
+  async extractDocument(att: Attachment, context: { organizationId?: number } = {}): Promise<VisionExtraction | null> {
     const sha = crypto.createHash("sha256").update(att.content).digest("hex");
+    const organizationId = context.organizationId ?? 1;
 
-    // 1 — cache first: identical bytes were already read (or already read
-    //     as nothing). Zero cost, zero API risk. A cached NULL is replayed
-    //     as null — provenance must be identical on first read and replay.
-    const cached = this.store.get(sha);
+    // 1 — cache first: identical bytes within THIS organization were already
+    //     read (or already read as nothing). Cache entries never cross tenants.
+    const cached = this.store.get(sha, organizationId);
     if (cached) return isNullMarker(cached) ? null : cached;
 
-    // 2 — budget: refuse to overspend; the document goes to a human.
+    // 2 — plan allowance; exhausted AI goes to the existing human-review path.
+    if (enforcePlanLimits() && (this.store.callsThisMonth?.(organizationId) ?? 0) >= SUBSCRIPTION_PLAN.limits.monthlyAiCalls) {
+      throw new VisionUnavailableError(
+        "budget",
+        `Monthly AI allowance exhausted (${SUBSCRIPTION_PLAN.limits.monthlyAiCalls} requests) — document queued for manual review`
+      );
+    }
+
+    // 3 — global daily safety budget: refuse to overspend; the document goes to a human.
     if (this.store.callsToday() >= this.dailyBudget) {
       throw new VisionUnavailableError(
         "budget",
@@ -265,21 +280,27 @@ export class BudgetedVisionAdapter implements VisionAdapter {
     }
 
     try {
+      // Reserve tenant usage before network I/O; Repo's callback performs the
+      // enforced cap check and insert atomically. The daily vision guard is
+      // separate and remains installation-wide.
+      this.store.recordUsageCall?.({ organizationId, purpose: "vision_extraction", model: this.modelName, inputBytes: att.content.byteLength });
       this.store.noteCall();
-      const v = await this.inner.extractDocument(att);
+      const v = await this.inner.extractDocument(att, { organizationId });
       this.consecutiveFailures = 0;
-      // Cache BOTH outcomes: a reading, and a confirmed "read as nothing"
-      // (stored as a marker so the replay returns the same null).
-      this.store.set(sha, v ?? NULL_MARKER);
+      // Cache BOTH outcomes within the originating organization.
+      this.store.set(sha, v ?? NULL_MARKER, organizationId);
       return v;
     } catch (e) {
-      if (e instanceof VisionUnavailableError) {
+      const surfaced = e instanceof PlanLimitExceededError
+        ? new VisionUnavailableError("budget", "Monthly AI allowance exhausted — document queued for manual review")
+        : e;
+      if (surfaced instanceof VisionUnavailableError && surfaced.kind !== "budget" && surfaced.kind !== "circuit") {
         this.consecutiveFailures++;
         if (this.consecutiveFailures >= this.circuitThreshold && this.circuitOpenedAt === null) {
           this.circuitOpenedAt = Date.now();
         }
       }
-      throw e;
+      throw surfaced;
     }
   }
 }

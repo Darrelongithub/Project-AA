@@ -870,7 +870,7 @@ describe("QA audit regressions", () => {
   });
 
   it("admin Overview carries an alerts panel that can clear unread alerts", async () => {
-    repo.notify("escalation", "Case RU-ALERT escalation for admins", null);
+    repo.notify("escalation", "Case RU-ALERT escalation for admins", null, null, 1, 0);
     const { cookie: sessionCookie, csrf } = await login();
     const cookie = `${sessionCookie}; theme=light`;
     const home = await (await fetch(`${base}/`, { headers: { cookie } })).text();

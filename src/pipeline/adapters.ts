@@ -8,6 +8,7 @@ import { geminiCategoryLabeler, type CategoryLabeler } from "../categorize";
 import type { Watcher } from "../watcher";
 import type { AppConfig } from "../config";
 import { BudgetedVisionAdapter, GeminiVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
+import { recordAiUsageCall } from "../billing/usage";
 
 export { MockVisionAdapter };
 import { GeminiWatcher, makeHeuristicWatcher } from "../watcher";
@@ -76,6 +77,12 @@ export function resolveGeminiCredentials(cfg: AppConfig, repo?: Repo): { apiKey:
   return { apiKey, model };
 }
 
+function accountForGeminiCall(repo: Repo, input: { organizationId?: number; purpose: string; model: string; inputBytes: number }): void {
+  // recordAiUsageCall reserves atomically when enforcement is on, so two
+  // concurrent requests cannot both consume the final monthly slot.
+  recordAiUsageCall(repo.db, { ...input, organizationId: input.organizationId ?? 1 });
+}
+
 export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo): Adapters {
   const credentials = resolveGeminiCredentials(cfg, repo);
   const useGemini = cfg.mode === "live" && credentials !== null;
@@ -88,7 +95,7 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
     ? new GeminiVisionAdapter(credentials!.apiKey, geminiModel)
     : new MockVisionAdapter();
   if (useGemini && repo) {
-    vision = new BudgetedVisionAdapter(vision, repo.visionCacheStore());
+    vision = new BudgetedVisionAdapter(vision, repo.visionCacheStore(), undefined, undefined, undefined, geminiModel);
   }
 
   // Construct the Gemini watcher ONCE — the old lambda re-required the SDK
@@ -96,14 +103,33 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
   const watcher: Watcher = useGemini
     ? (() => {
         const w = new GeminiWatcher(credentials!.apiKey, geminiModel);
-        return (input) => w.watch(input);
+        return async (input) => {
+          try {
+            if (repo) accountForGeminiCall(repo, {
+              organizationId: input.organizationId, purpose: "watcher",
+              model: geminiModel, inputBytes: Buffer.byteLength(JSON.stringify(input)),
+            });
+            return await w.watch(input);
+          } catch (error) {
+            return { flagged: true, concerns: [`watcher was not run (${error instanceof Error ? error.message : "usage check failed"}) — failing closed to manual review`], source: "gemini" };
+          }
+        };
       })()
     : makeHeuristicWatcher();
 
   // Classification is a sensor, never a decision-maker: it only runs when the
   // tenant has defined its own category keys AND a stored secret is available.
-  const categorizer = credentials
+  const rawCategorizer = credentials
     ? geminiCategoryLabeler({ apiKey: credentials.apiKey, model: credentials.model })
+    : undefined;
+  const categorizer: CategoryLabeler | undefined = rawCategorizer
+    ? async (input, categories) => {
+        if (repo) accountForGeminiCall(repo, {
+          organizationId: input.organizationId, purpose: "message_classifier",
+          model: geminiModel, inputBytes: Buffer.byteLength(JSON.stringify({ input, categories })),
+        });
+        return rawCategorizer(input, categories);
+      }
     : undefined;
 
   return {

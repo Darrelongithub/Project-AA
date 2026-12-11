@@ -96,7 +96,9 @@ describe("B2 — CSV exports honour realm + school scope", () => {
       .prepare("UPDATE applicants SET lifecycle = 'awaiting_review' WHERE id IN (?, ?)").run(liveId, demoId);
     repo.audit(liveId, "admin", "test_event", "live-detail");
     repo.audit(demoId, "demo", "test_event", "demo-detail");
-    repo.audit(null, "admin", "system_event", "no applicant attached");
+    repo.createStaff("officer", "Live Officer", hashPassword("officer123"), "user");
+    repo.audit(null, "officer", "staff_event", "safe live staff action");
+    repo.audit(null, "admin", "switchable_admin_event", "unlinked admin action has no safe tenant attribution");
 
     const { cookie } = await webLogin(base, "admin", "admin123");
     const csv = async (p: string) => (await fetch(`${base}${p}`, { headers: { cookie } })).text();
@@ -108,7 +110,8 @@ describe("B2 — CSV exports honour realm + school scope", () => {
     expect(queue).not.toContain("exp-demo@example.ke");
     const audit = await csv("/export/audit.csv");
     expect(audit).toContain("live-detail");
-    expect(audit).toContain("system_event"); // unattached rows survive
+    expect(audit).toContain("safe live staff action");
+    expect(audit).not.toContain("unlinked admin action");
     expect(audit).not.toContain("demo-detail");
   });
 });
@@ -151,6 +154,71 @@ describe("B3+B5 — retention: archive dir locked, live realm by default", () =>
     expect(archive.applicant.id).toBe(live.id);
     expect(archive.applicant.email_address).toBe("old-live@example.ke");
     expect(fs.statSync(path.join(archiveDir, file)).mode & 0o777).toBe(0o600);
+  });
+
+  it("archives aged applicant-less Mail across organizations and leaves retry metadata intact", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retain-no-case-mail-"));
+    try {
+      const dbPath = path.join(dir, "t.sqlite");
+      const r = new Repo(openDb(dbPath));
+      seedDefaults(r);
+      const { organizationId } = configureTestOrganization(r, { name: "Mail retention tenant" });
+      const oldAt = new Date(Date.now() - 740 * 24 * 3600_000).toISOString();
+      const messageId = "parked-retention-message";
+      const parkedId = r.insertEmail({
+        applicant_id: null, organization_id: organizationId, message_id: messageId, thread_id: "parked-retention-thread",
+        direction: "in", from_addr: "parked-person@example.test", to_addr: "intake@example.test",
+        subject: "Private parked subject", body: "Private parked body", category: "other", auto: 0,
+        at: oldAt, attachments: ["private.pdf"],
+      });
+      const recentId = r.insertEmail({
+        applicant_id: null, organization_id: organizationId, message_id: "recent-parked-message", thread_id: "recent-thread",
+        direction: "in", from_addr: "recent@example.test", to_addr: "intake@example.test",
+        subject: "Recent parked subject", body: "Recent parked body", category: "other", auto: 0,
+        at: new Date().toISOString(),
+      });
+      r.recordDeadLetter({ message_id: messageId, subject: "retry subject", from_addr: "parked-person@example.test", error: "temporary failure" });
+      r.claimProcessed(messageId, "parked-retention-thread");
+      const deadBefore = r.db.prepare("SELECT * FROM dead_letters WHERE message_id=?").get(messageId);
+      r.db.close();
+
+      const archiveKey = "6c".repeat(32);
+      const run = spawnSync("./node_modules/.bin/tsx", ["src/cli/retain.ts"], {
+        cwd: path.resolve(__dirname, ".."),
+        env: { ...process.env, DB_PATH: dbPath, DISABLE_OCR: "1", ARCHIVE_ENCRYPTION_KEY: archiveKey },
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toContain("1 applicant-less email row(s) archived and removed");
+
+      const checkDb = openDb(dbPath);
+      try {
+        expect(checkDb.prepare("SELECT id FROM emails WHERE id=?").get(parkedId)).toBeUndefined();
+        expect(checkDb.prepare("SELECT id FROM emails WHERE id=?").get(recentId)).toEqual({ id: recentId });
+        expect(checkDb.prepare("SELECT * FROM dead_letters WHERE message_id=?").get(messageId)).toEqual(deadBefore);
+        expect(new Repo(checkDb).isProcessed(messageId)).toBe(true);
+      } finally {
+        checkDb.close();
+      }
+
+      const archiveDir = path.join(dir, "archive");
+      const archivePath = path.join(archiveDir, `parked-email-${parkedId}.json.enc`);
+      expect(fs.readdirSync(archiveDir)).toEqual([`parked-email-${parkedId}.json.enc`]);
+      const encrypted = fs.readFileSync(archivePath, "utf8");
+      expect(encrypted).not.toContain("Private parked body");
+      const archive = JSON.parse(decryptArchive(encrypted, parseArchiveEncryptionKey(archiveKey))) as {
+        archive_type: string; retention_days: number; email: { id: number; organization_id: number; body: string; attachments: string };
+      };
+      expect(archive).toMatchObject({
+        archive_type: "unlinked_email", retention_days: 730,
+        email: { id: parkedId, organization_id: organizationId, body: "Private parked body", attachments: '["private.pdf"]' },
+      });
+      expect(fs.statSync(archiveDir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(archivePath).mode & 0o777).toBe(0o600);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("rolls back the retention transaction if archive persistence fails", () => {

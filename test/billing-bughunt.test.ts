@@ -1106,10 +1106,22 @@ describe("I10 / I11 — tenant isolation, no secret leakage, and no-store covera
     expect(csvText).not.toContain("payment_failed");
     expect(csvText).not.toContain("billing_pipeline_blocked");
 
-    // Even a pre-existing legacy audit_log row for org 2 is excluded from org 1's export.
+    // Legacy unlinked service rows cannot be attributed from their free-form detail.
     repo.audit(null, "system", "billing_pipeline_blocked", `organization ${org2.id}: legacy blocked (payment_failed)`);
-    const csvLegacy = await (await fetch(`${base}/export/audit.csv`, { headers: { cookie: admin1.cookie } })).text();
-    expect(csvLegacy).not.toContain("legacy blocked");
+    // Pinned staff actions can be attributed to their tenant, but a primary-org
+    // admin can switch tenants, so their unlinked events are deliberately omitted.
+    repo.audit(null, "officer1", "local_staff_action", "local staff activity");
+    repo.audit(null, "admin2", "foreign_staff_action", "foreign staff activity");
+    repo.audit(null, "admin1", "switchable_admin_action", "primary admin activity has no safe tenant attribution");
+    const csvScoped = await (await fetch(`${base}/export/audit.csv`, { headers: { cookie: admin1.cookie } })).text();
+    expect(csvScoped).toContain("local staff activity");
+    expect(csvScoped).not.toContain("foreign staff activity");
+    expect(csvScoped).not.toContain("legacy blocked");
+    expect(csvScoped).not.toContain("primary admin activity");
+    const admin2 = await webLogin(base, "admin2", "admin2-pass-123");
+    const csvOrg2 = await (await fetch(`${base}/export/audit.csv`, { headers: { cookie: admin2.cookie } })).text();
+    expect(csvOrg2).toContain("foreign staff activity");
+    expect(csvOrg2).not.toContain("local staff activity");
 
     // Org 2's blocked intake IS recorded in tenant-scoped billing_audit_events.
     const org2Audit = repo.db.prepare("SELECT event FROM billing_audit_events WHERE organization_id = ? AND event = 'billing_pipeline_blocked'").all(org2.id);

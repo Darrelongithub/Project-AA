@@ -320,6 +320,8 @@ export interface DocumentRecord {
 /** A mail that kept failing ingestion; parked after the retry budget. */
 export interface DeadLetter {
   id: number;
+  organization_id: number | null;
+  demo: number;
   message_id: string;
   subject: string;
   from_addr: string;
@@ -444,6 +446,8 @@ export interface ExtractionResult {
 }
 
 export interface WatcherInput {
+  /** Tenant context for scoped provider usage measurement. */
+  organizationId?: number;
   applicantEmail: string;
   subject: string;
   docs: Array<{

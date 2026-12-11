@@ -5,12 +5,13 @@ import { decryptBillingSecret, encryptBillingSecret } from "./crypto";
 import { PaystackClient, PaystackError, type PaystackTransaction } from "./paystack";
 import { log } from "../util/log";
 import { billingAccess } from "./policy";
+import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN } from "./plans";
 
 export const BILLING_TERMS_VERSION = "kes7500-monthly-trial-v1";
 export function billingConsentText(purpose: "card_setup" | "manual_recovery", startingTrial: boolean): string {
-  if (purpose === "manual_recovery") return "I authorize an immediate KES 7,500 payment for one month of access and recurring KES 7,500 monthly charges thereafter until I cancel future renewals from Billing. Automatic renewal requires a reusable card authorization; if this card cannot be saved for renewals, I will need to add a reusable card before the next billing date.";
-  if (startingTrial) return "I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. My 7-day free trial starts after card verification. Unless I cancel, I authorize KES 7,500 monthly charges beginning when the trial ends. I can cancel future renewals from Billing.";
-  return "I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. This does not restart or extend my existing trial or paid period. I authorize KES 7,500 monthly renewals at the scheduled billing date until I cancel from Billing.";
+  if (purpose === "manual_recovery") return `I authorize an immediate ${PLAN_PRICE_LABEL} payment for one month of access and recurring ${PLAN_PRICE_LABEL} monthly charges thereafter until I cancel future renewals from Billing. Automatic renewal requires a reusable card authorization; if this card cannot be saved for renewals, I will need to add a reusable card before the next billing date.`;
+  if (startingTrial) return `I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. My 7-day free trial starts after card verification. Unless I cancel, I authorize ${PLAN_PRICE_LABEL} monthly charges beginning when the trial ends. I can cancel future renewals from Billing.`;
+  return `I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. This does not restart or extend my existing trial or paid period. I authorize ${PLAN_PRICE_LABEL} monthly renewals at the scheduled billing date until I cancel from Billing.`;
 }
 
 function consentVersion(purpose: "card_setup" | "manual_recovery", startingTrial: boolean): string {
@@ -18,7 +19,7 @@ function consentVersion(purpose: "card_setup" | "manual_recovery", startingTrial
   return startingTrial ? BILLING_TERMS_VERSION : "kes7500-monthly-card-update-v1";
 }
 const CARD_VERIFICATION_MINOR = 300;
-const MONTHLY_AMOUNT_MINOR = 750_000;
+const MONTHLY_AMOUNT_MINOR = SUBSCRIPTION_PLAN.monthlyPriceMinor;
 const BILLING_PROVIDER = "paystack";
 
 export function requirePublicAppUrl(): string {
