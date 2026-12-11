@@ -1,9 +1,9 @@
 # SaaS go-live checklist (operator copy)
 
-**Decision record / release:** ____________________  
-**Named business owner:** ____________________  
-**Billing/provider owner:** ____________________  
-**Privacy/security owner:** ____________________  
+**Decision record / release:** ____________________
+**Named business owner:** ____________________
+**Billing/provider owner:** ____________________
+**Privacy/security owner:** ____________________
 **Date and timezone:** ____________________
 
 > Keep `BILLING_ENFORCEMENT=off` until the Stage 0 decision record is complete, provisional allowances are approved against observed usage, and the restore/recovery drill passes. This checklist is not Kenyan legal or tax advice.
