@@ -1,8 +1,8 @@
 /**
  * Synthetic classifier evaluation harness.
  *
- * Generates a deterministic, synthetic 100-message corpus with known labels,
- * holds out 30 of those messages for evaluation, runs the product's
+ * Loads a frozen, synthetic 100-message corpus with known labels, holds out
+ * 30 of those messages for evaluation, and runs the product's
  * deterministic keyword classifier over them and reports:
  *
  *   - overall accuracy on the holdout (bar: >= 90%),
@@ -17,6 +17,7 @@
  * clears the bars in `scripts/eval-classifier.ts`.
  */
 import { categorizeEmail, CLASSIFIER_MIN_CONFIDENCE } from "../categorize";
+import syntheticFixture from "./fixtures/classifier-calibration-v1.json";
 import type { EmailCategory } from "../types";
 
 export const SYNTHETIC_TOTAL = 100;
@@ -59,100 +60,21 @@ export interface SyntheticPrediction {
   source: "deterministic" | "fallback";
 }
 
-// ── Corpus generators ───────────────────────────────────────────────────────
-// Each generator is written so the product's deterministic matcher returns the
-// intended label. The corpus is synthetic by construction; it is not a claim
-// about real-world accuracy.
+export const SYNTHETIC_FIXTURE_VERSION = "v1";
 
-const complaint = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Complaint about shipment ${n}`,
-  body: `This is unacceptable. The clearance for shipment ${n} was delayed and nobody replied.`,
-  trueCategory: "complaint",
-  hasAttachments: false,
-});
-
-const documentSubmission = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Documents for consignment ${n}`,
-  body: `Please find attached the documents for consignment ${n}: the commercial invoice and packing list.`,
-  trueCategory: "document_submission",
-  hasAttachments: true,
-});
-
-const feeEnquiry = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Invoice ${n} for handling fees`,
-  body: `Please note invoice ${n} for handling fees is due for payment.`,
-  trueCategory: "fee_enquiry",
-  hasAttachments: false,
-});
-
-const missingDocument = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Have you received my documents for ${n}?`,
-  body: `Have you received my documents for case ${n}? Please confirm receipt.`,
-  trueCategory: "missing_document",
-  hasAttachments: false,
-});
-
-const followUp = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Following up on case ${n}`,
-  body: `Just following up on my earlier message about case ${n}. Still waiting for your response.`,
-  trueCategory: "follow_up",
-  hasAttachments: false,
-});
-
-const application = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Application for import licence ${n}`,
-  body: `I would like to apply for an import licence for my consignment ${n}.`,
-  trueCategory: "application",
-  hasAttachments: false,
-});
-
-const generalEnquiry = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Question about shipment ${n}`,
-  body: `Could you advise on the status of shipment ${n}?`,
-  trueCategory: "general_enquiry",
-  hasAttachments: false,
-});
-
-const other = (n: number): SyntheticMessage => ({
-  id: `SYN-${String(n).padStart(3, "0")}`,
-  subject: `Weekly newsletter ${n}`,
-  body: `Here is this week's newsletter from the office.`,
-  trueCategory: "other",
-  hasAttachments: false,
-});
-
-const PLAN: Array<{ category: EmailCategory; count: number; make: (n: number) => SyntheticMessage }> = [
-  { category: "complaint", count: 13, make: complaint },
-  { category: "document_submission", count: 13, make: documentSubmission },
-  { category: "fee_enquiry", count: 12, make: feeEnquiry },
-  { category: "missing_document", count: 13, make: missingDocument },
-  { category: "follow_up", count: 12, make: followUp },
-  { category: "application", count: 13, make: application },
-  { category: "general_enquiry", count: 12, make: generalEnquiry },
-  { category: "other", count: 12, make: other },
-];
-
-/** Deterministic corpus: categories are round-robin interleaved so the
- *  modulo holdout contains a mix rather than one category. */
-export function generateSyntheticCorpus(): SyntheticMessage[] {
-  const rows: SyntheticMessage[] = [];
-  const remaining = PLAN.map((entry) => entry.count);
-  while (rows.length < SYNTHETIC_TOTAL) {
-    for (let index = 0; index < PLAN.length && rows.length < SYNTHETIC_TOTAL; index += 1) {
-      if (remaining[index] > 0) {
-        rows.push(PLAN[index].make(rows.length + 1));
-        remaining[index] -= 1;
-      }
-    }
+/** Load a committed, frozen synthetic corpus; never regenerate examples at run time. */
+export function loadFrozenSyntheticCorpus(): SyntheticMessage[] {
+  if (syntheticFixture.format !== "project-aa-synthetic-classifier" || syntheticFixture.version !== SYNTHETIC_FIXTURE_VERSION ||
+      !Array.isArray(syntheticFixture.rows) || syntheticFixture.rows.length !== SYNTHETIC_TOTAL) {
+    throw new Error("Frozen synthetic classifier fixture has an unsupported version or shape.");
   }
-  return rows;
+  return syntheticFixture.rows.map((row) => ({
+    id: row.id,
+    subject: row.subject,
+    body: row.body,
+    trueCategory: row.trueCategory as EmailCategory,
+    hasAttachments: row.hasAttachments,
+  }));
 }
 
 export interface SyntheticSplit {

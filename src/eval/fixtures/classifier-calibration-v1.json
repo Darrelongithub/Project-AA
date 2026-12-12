@@ -1,0 +1,707 @@
+{
+  "format": "project-aa-synthetic-classifier",
+  "version": "v1",
+  "purpose": "Frozen synthetic regression fixture; not representative of real mail.",
+  "rows": [
+    {
+      "id": "SYN-001",
+      "subject": "Complaint about shipment 1",
+      "body": "This is unacceptable. The clearance for shipment 1 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-002",
+      "subject": "Documents for consignment 2",
+      "body": "Please find attached the documents for consignment 2: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-003",
+      "subject": "Invoice 3 for handling fees",
+      "body": "Please note invoice 3 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-004",
+      "subject": "Have you received my documents for 4?",
+      "body": "Have you received my documents for case 4? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-005",
+      "subject": "Following up on case 5",
+      "body": "Just following up on my earlier message about case 5. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-006",
+      "subject": "Application for import licence 6",
+      "body": "I would like to apply for an import licence for my consignment 6.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-007",
+      "subject": "Question about shipment 7",
+      "body": "Could you advise on the status of shipment 7?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-008",
+      "subject": "Weekly newsletter 8",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-009",
+      "subject": "Complaint about shipment 9",
+      "body": "This is unacceptable. The clearance for shipment 9 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-010",
+      "subject": "Documents for consignment 10",
+      "body": "Please find attached the documents for consignment 10: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-011",
+      "subject": "Invoice 11 for handling fees",
+      "body": "Please note invoice 11 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-012",
+      "subject": "Have you received my documents for 12?",
+      "body": "Have you received my documents for case 12? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-013",
+      "subject": "Following up on case 13",
+      "body": "Just following up on my earlier message about case 13. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-014",
+      "subject": "Application for import licence 14",
+      "body": "I would like to apply for an import licence for my consignment 14.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-015",
+      "subject": "Question about shipment 15",
+      "body": "Could you advise on the status of shipment 15?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-016",
+      "subject": "Weekly newsletter 16",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-017",
+      "subject": "Complaint about shipment 17",
+      "body": "This is unacceptable. The clearance for shipment 17 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-018",
+      "subject": "Documents for consignment 18",
+      "body": "Please find attached the documents for consignment 18: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-019",
+      "subject": "Invoice 19 for handling fees",
+      "body": "Please note invoice 19 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-020",
+      "subject": "Have you received my documents for 20?",
+      "body": "Have you received my documents for case 20? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-021",
+      "subject": "Following up on case 21",
+      "body": "Just following up on my earlier message about case 21. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-022",
+      "subject": "Application for import licence 22",
+      "body": "I would like to apply for an import licence for my consignment 22.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-023",
+      "subject": "Question about shipment 23",
+      "body": "Could you advise on the status of shipment 23?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-024",
+      "subject": "Weekly newsletter 24",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-025",
+      "subject": "Complaint about shipment 25",
+      "body": "This is unacceptable. The clearance for shipment 25 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-026",
+      "subject": "Documents for consignment 26",
+      "body": "Please find attached the documents for consignment 26: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-027",
+      "subject": "Invoice 27 for handling fees",
+      "body": "Please note invoice 27 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-028",
+      "subject": "Have you received my documents for 28?",
+      "body": "Have you received my documents for case 28? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-029",
+      "subject": "Following up on case 29",
+      "body": "Just following up on my earlier message about case 29. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-030",
+      "subject": "Application for import licence 30",
+      "body": "I would like to apply for an import licence for my consignment 30.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-031",
+      "subject": "Question about shipment 31",
+      "body": "Could you advise on the status of shipment 31?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-032",
+      "subject": "Weekly newsletter 32",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-033",
+      "subject": "Complaint about shipment 33",
+      "body": "This is unacceptable. The clearance for shipment 33 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-034",
+      "subject": "Documents for consignment 34",
+      "body": "Please find attached the documents for consignment 34: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-035",
+      "subject": "Invoice 35 for handling fees",
+      "body": "Please note invoice 35 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-036",
+      "subject": "Have you received my documents for 36?",
+      "body": "Have you received my documents for case 36? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-037",
+      "subject": "Following up on case 37",
+      "body": "Just following up on my earlier message about case 37. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-038",
+      "subject": "Application for import licence 38",
+      "body": "I would like to apply for an import licence for my consignment 38.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-039",
+      "subject": "Question about shipment 39",
+      "body": "Could you advise on the status of shipment 39?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-040",
+      "subject": "Weekly newsletter 40",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-041",
+      "subject": "Complaint about shipment 41",
+      "body": "This is unacceptable. The clearance for shipment 41 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-042",
+      "subject": "Documents for consignment 42",
+      "body": "Please find attached the documents for consignment 42: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-043",
+      "subject": "Invoice 43 for handling fees",
+      "body": "Please note invoice 43 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-044",
+      "subject": "Have you received my documents for 44?",
+      "body": "Have you received my documents for case 44? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-045",
+      "subject": "Following up on case 45",
+      "body": "Just following up on my earlier message about case 45. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-046",
+      "subject": "Application for import licence 46",
+      "body": "I would like to apply for an import licence for my consignment 46.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-047",
+      "subject": "Question about shipment 47",
+      "body": "Could you advise on the status of shipment 47?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-048",
+      "subject": "Weekly newsletter 48",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-049",
+      "subject": "Complaint about shipment 49",
+      "body": "This is unacceptable. The clearance for shipment 49 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-050",
+      "subject": "Documents for consignment 50",
+      "body": "Please find attached the documents for consignment 50: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-051",
+      "subject": "Invoice 51 for handling fees",
+      "body": "Please note invoice 51 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-052",
+      "subject": "Have you received my documents for 52?",
+      "body": "Have you received my documents for case 52? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-053",
+      "subject": "Following up on case 53",
+      "body": "Just following up on my earlier message about case 53. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-054",
+      "subject": "Application for import licence 54",
+      "body": "I would like to apply for an import licence for my consignment 54.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-055",
+      "subject": "Question about shipment 55",
+      "body": "Could you advise on the status of shipment 55?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-056",
+      "subject": "Weekly newsletter 56",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-057",
+      "subject": "Complaint about shipment 57",
+      "body": "This is unacceptable. The clearance for shipment 57 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-058",
+      "subject": "Documents for consignment 58",
+      "body": "Please find attached the documents for consignment 58: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-059",
+      "subject": "Invoice 59 for handling fees",
+      "body": "Please note invoice 59 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-060",
+      "subject": "Have you received my documents for 60?",
+      "body": "Have you received my documents for case 60? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-061",
+      "subject": "Following up on case 61",
+      "body": "Just following up on my earlier message about case 61. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-062",
+      "subject": "Application for import licence 62",
+      "body": "I would like to apply for an import licence for my consignment 62.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-063",
+      "subject": "Question about shipment 63",
+      "body": "Could you advise on the status of shipment 63?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-064",
+      "subject": "Weekly newsletter 64",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-065",
+      "subject": "Complaint about shipment 65",
+      "body": "This is unacceptable. The clearance for shipment 65 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-066",
+      "subject": "Documents for consignment 66",
+      "body": "Please find attached the documents for consignment 66: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-067",
+      "subject": "Invoice 67 for handling fees",
+      "body": "Please note invoice 67 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-068",
+      "subject": "Have you received my documents for 68?",
+      "body": "Have you received my documents for case 68? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-069",
+      "subject": "Following up on case 69",
+      "body": "Just following up on my earlier message about case 69. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-070",
+      "subject": "Application for import licence 70",
+      "body": "I would like to apply for an import licence for my consignment 70.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-071",
+      "subject": "Question about shipment 71",
+      "body": "Could you advise on the status of shipment 71?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-072",
+      "subject": "Weekly newsletter 72",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-073",
+      "subject": "Complaint about shipment 73",
+      "body": "This is unacceptable. The clearance for shipment 73 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-074",
+      "subject": "Documents for consignment 74",
+      "body": "Please find attached the documents for consignment 74: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-075",
+      "subject": "Invoice 75 for handling fees",
+      "body": "Please note invoice 75 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-076",
+      "subject": "Have you received my documents for 76?",
+      "body": "Have you received my documents for case 76? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-077",
+      "subject": "Following up on case 77",
+      "body": "Just following up on my earlier message about case 77. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-078",
+      "subject": "Application for import licence 78",
+      "body": "I would like to apply for an import licence for my consignment 78.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-079",
+      "subject": "Question about shipment 79",
+      "body": "Could you advise on the status of shipment 79?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-080",
+      "subject": "Weekly newsletter 80",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-081",
+      "subject": "Complaint about shipment 81",
+      "body": "This is unacceptable. The clearance for shipment 81 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-082",
+      "subject": "Documents for consignment 82",
+      "body": "Please find attached the documents for consignment 82: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-083",
+      "subject": "Invoice 83 for handling fees",
+      "body": "Please note invoice 83 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-084",
+      "subject": "Have you received my documents for 84?",
+      "body": "Have you received my documents for case 84? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-085",
+      "subject": "Following up on case 85",
+      "body": "Just following up on my earlier message about case 85. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-086",
+      "subject": "Application for import licence 86",
+      "body": "I would like to apply for an import licence for my consignment 86.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-087",
+      "subject": "Question about shipment 87",
+      "body": "Could you advise on the status of shipment 87?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-088",
+      "subject": "Weekly newsletter 88",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-089",
+      "subject": "Complaint about shipment 89",
+      "body": "This is unacceptable. The clearance for shipment 89 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-090",
+      "subject": "Documents for consignment 90",
+      "body": "Please find attached the documents for consignment 90: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-091",
+      "subject": "Invoice 91 for handling fees",
+      "body": "Please note invoice 91 for handling fees is due for payment.",
+      "trueCategory": "fee_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-092",
+      "subject": "Have you received my documents for 92?",
+      "body": "Have you received my documents for case 92? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-093",
+      "subject": "Following up on case 93",
+      "body": "Just following up on my earlier message about case 93. Still waiting for your response.",
+      "trueCategory": "follow_up",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-094",
+      "subject": "Application for import licence 94",
+      "body": "I would like to apply for an import licence for my consignment 94.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-095",
+      "subject": "Question about shipment 95",
+      "body": "Could you advise on the status of shipment 95?",
+      "trueCategory": "general_enquiry",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-096",
+      "subject": "Weekly newsletter 96",
+      "body": "Here is this week's newsletter from the office.",
+      "trueCategory": "other",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-097",
+      "subject": "Complaint about shipment 97",
+      "body": "This is unacceptable. The clearance for shipment 97 was delayed and nobody replied.",
+      "trueCategory": "complaint",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-098",
+      "subject": "Documents for consignment 98",
+      "body": "Please find attached the documents for consignment 98: the commercial invoice and packing list.",
+      "trueCategory": "document_submission",
+      "hasAttachments": true
+    },
+    {
+      "id": "SYN-099",
+      "subject": "Have you received my documents for 99?",
+      "body": "Have you received my documents for case 99? Please confirm receipt.",
+      "trueCategory": "missing_document",
+      "hasAttachments": false
+    },
+    {
+      "id": "SYN-100",
+      "subject": "Application for import licence 100",
+      "body": "I would like to apply for an import licence for my consignment 100.",
+      "trueCategory": "application",
+      "hasAttachments": false
+    }
+  ]
+}

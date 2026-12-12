@@ -29,6 +29,7 @@
     "seed:demo-clearing": "tsx src/cli/seedDemoClearing.ts",
     "platform:grant": "tsx src/cli/platformGrant.ts",
     "eval:synthetic": "tsx scripts/eval-synthetic.ts",
+    "bench:ai-gateway": "tsx scripts/bench-ai-gateway.ts",
     "stress": "tsx src/cli/stress.ts",
     "setup:linux": "bash scripts/setup-linux.sh",
     "secrets:encrypt": "tsx src/cli/encryptSecrets.ts"

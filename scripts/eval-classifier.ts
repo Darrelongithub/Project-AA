@@ -14,19 +14,19 @@
  *   ... --classifier configured --categories general_enquiry,complaint \
  *       --auto-send general_enquiry --json report.json
  *
- * `--classifier configured` reads the Gemini key from the same local database
- * secret store used by the web console (DB_PATH or the default DB). It never
- * reads a key from the environment, prints it, or writes it to the report.
+ * `--classifier configured` builds the same gateway-backed classifier as the
+ * application from the local DB secret store and owner-approved runtime policy.
+ * It never reads a key from the environment, prints it, or writes it to the report.
  * This harness makes no decision about sending: it reports which
  * categories MEET the bar, and the allowlist in the product stays empty until
  * an administrator acts on that.
  */
 import * as fs from "node:fs";
-import { categorizeEmail, classifyWithConfiguredCategories, CLASSIFIER_MIN_CONFIDENCE, geminiCategoryLabeler, type CategoryLabeler } from "../src/categorize";
+import { categorizeEmail, classifyWithConfiguredCategories, CLASSIFIER_MIN_CONFIDENCE, type CategoryLabeler } from "../src/categorize";
 import { loadConfig } from "../src/config";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
-import { resolveGeminiCredentials } from "../src/pipeline/adapters";
+import { buildAdapters, MockSender } from "../src/pipeline/adapters";
 
 /** Fixed bars (Phase C4-2). A category may only be allowlisted for automatic
  *  sending when it clears its precision bar on enough labelled examples. */
@@ -171,10 +171,13 @@ export function deterministicPredictor(): (row: LabelledRow) => Promise<Predicti
 
 /** The tenant's configured classifier: Gemini may only answer from the
  *  allow-list, and any failure falls back to the deterministic matcher. */
-export function configuredPredictor(categories: string[], labeler?: CategoryLabeler): (row: LabelledRow) => Promise<Prediction> {
+export function configuredPredictor(categories: string[], labeler?: CategoryLabeler, organizationId = 1): (row: LabelledRow) => Promise<Prediction> {
   if (categories.length === 0) throw new Error("the configured classifier needs at least one category (--categories)");
+  if (!Number.isSafeInteger(organizationId) || organizationId < 1) throw new Error("a valid evaluation workspace is required");
   return async (row) => {
-    const result = await classifyWithConfiguredCategories({ subject: row.subject, body: row.body }, categories, labeler);
+    const result = await classifyWithConfiguredCategories({
+      organizationId, correlationId: row.id, subject: row.subject, body: row.body, hasAttachments: row.hasAttachments ?? false,
+    }, categories, labeler);
     return { label: result.label.toLowerCase(), confidence: result.confidence, source: result.source === "gemini" ? "gemini" : "fallback" };
   };
 }
@@ -345,29 +348,42 @@ export function parseArgs(argv: string[]): CliOptions {
   return opts;
 }
 
-function storedGeminiLabeler(): CategoryLabeler {
+function storedGatewayLabeler(): { labeler: CategoryLabeler; organizationId: number; close: () => void } {
   const cfg = loadConfig();
   if (cfg.dbPath === ":memory:" || !fs.existsSync(cfg.dbPath)) {
-    throw new Error("Configured classifier needs the workspace database selected by DB_PATH (or the default) with a Gemini key saved in Settings → Connections.");
+    throw new Error("Configured classifier needs the workspace database selected by DB_PATH (or the default).");
   }
   const db = openDb(cfg.dbPath);
   try {
-    const credentials = resolveGeminiCredentials(cfg, new Repo(db));
-    if (!credentials) throw new Error("Configured classifier needs a Gemini key saved in Settings → Connections; environment keys are not used.");
-    return geminiCategoryLabeler(credentials);
-  } finally {
+    const repo = new Repo(db);
+    const organizationId = repo.primaryOrganizationId();
+    const adapters = buildAdapters(cfg, new MockSender(), repo);
+    if (!adapters.aiRuntime?.config.enabled) {
+      throw new Error("Configured classifier is disabled: enable live mode and configure the owner-approved AI runtime policy and credit policy.");
+    }
+    if (!adapters.categorizer) {
+      throw new Error("Configured classifier needs a platform-managed Gemini credential and an approved classify_intent task.");
+    }
+    return { labeler: adapters.categorizer, organizationId, close: () => db.close() };
+  } catch (error) {
     db.close();
+    throw error;
   }
 }
 
 export async function run(argv: string[]): Promise<{ report: EvalReport; exitCode: number }> {
   const opts = parseArgs(argv);
   const rows = rowsFromCsv(fs.readFileSync(opts.csv, "utf8"));
-  const predictor = opts.classifier === "configured"
-    ? configuredPredictor(opts.categories, storedGeminiLabeler())
+  const configured = opts.classifier === "configured" ? storedGatewayLabeler() : null;
+  const predictor = configured
+    ? configuredPredictor(opts.categories, configured.labeler, configured.organizationId)
     : deterministicPredictor();
   const predictions: Prediction[] = [];
-  for (const row of rows) predictions.push(await predictor(row));
+  try {
+    for (const row of rows) predictions.push(await predictor(row));
+  } finally {
+    configured?.close();
+  }
   const report = evaluateLabels(rows, predictions, {
     classifier: opts.classifier === "configured" ? `configured (${opts.categories.join(", ")})` : "deterministic keyword matcher",
     autoSendCategories: opts.autoSend,

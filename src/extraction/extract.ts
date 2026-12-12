@@ -25,11 +25,11 @@
  * the whole file, not one attachment).
  */
 import * as crypto from "crypto";
-import type { Attachment, Confidence, DocType, ExtractionResult, ExtractedFields } from "../types";
+import type { Attachment, Confidence, DocType, ExtractionProvenanceMetadata, ExtractionResult, ExtractedFields } from "../types";
 import { classifyDocumentType } from "./classify";
 import { extractFields } from "./fields";
 import { isGoodText, assessTextQuality, thresholdsFor } from "./quality";
-import { pdfRead } from "./pdfText";
+import { pdfRead, PDF_MAX_PAGES } from "./pdfText";
 import { extractPdfImages } from "./pdfImages";
 import { rasterizePdf, preprocessImage, RASTER_DEFAULTS } from "./rasterize";
 import type { VisionAdapter } from "./gemini";
@@ -44,6 +44,16 @@ export interface ExtractDeps {
   ocr?: (image: Buffer, ext?: "png" | "jpg") => Promise<string | null>;
   /** Set false to skip the rasterise tier (tests). Default on. */
   rasterize?: boolean;
+}
+
+/** Bump when extraction routing, thresholds, parsers, or prompts change materially. */
+export const EXTRACTION_CONFIG_VERSION = "extraction-chain-v1";
+
+interface ExtractionTelemetry {
+  pageCount: number | null;
+  pagesProcessed: number | null;
+  ocrElapsedMs: number;
+  aiUsed: boolean;
 }
 
 /**
@@ -205,9 +215,10 @@ function unreadable(
   };
 }
 
-export async function extractAttachment(
+async function extractAttachmentInternal(
   att: Attachment,
-  deps: ExtractDeps
+  deps: ExtractDeps,
+  telemetry: ExtractionTelemetry
 ): Promise<ExtractionResult> {
   const sha256 = crypto.createHash("sha256").update(att.content).digest("hex");
   // A filename is chosen by the sender, so every log line about it uses a single-line,
@@ -235,6 +246,7 @@ export async function extractAttachment(
   const isImage =
     /^image\/(png|jpe?g|tiff?|webp|heic|heif)$/i.test(att.mimeType) ||
     /\.(png|jpe?g|tiff?|webp|heic|heif)$/i.test(att.filename);
+  if (isImage) telemetry.pageCount = 1;
 
   // ── Tier 3 (Gemini vision) shared by both branches ───────────────────────
   // PDFs and images reach it only after their available local text/OCR tiers
@@ -299,6 +311,9 @@ export async function extractAttachment(
   if (isPdf) {
     // ── Inspect first: WHY a PDF fails matters ───────────────────────────
     const { text: rawText, inspection } = await pdfRead(att.content);
+    telemetry.pageCount = inspection.numPages;
+    telemetry.pagesProcessed = inspection.status === "empty" ? 0
+      : inspection.status === "ok" ? Math.min(inspection.numPages, PDF_MAX_PAGES) : null;
     if (inspection.status === "encrypted") {
       log(`extraction: ${fileTag} is password-protected`, "warn");
       return unreadable(
@@ -382,6 +397,7 @@ export async function extractAttachment(
             if (t) parts.push(t);
           }
         );
+        telemetry.pagesProcessed = Math.max(telemetry.pagesProcessed ?? 0, report.rendered);
         const joined = parts.join("\n");
         if (joined && isGoodText(joined, classifyDocumentType(joined))) {
           log(`extraction: ${fileTag} → rasterised ${report.rendered} page(s) + Tesseract OCR`);
@@ -448,6 +464,45 @@ export async function extractAttachment(
     sha256,
     `The document could not be read automatically.${handwrittenHint} It has been kept for manual review.`
   );
+}
+
+/** Attach content-free execution metadata to every completed extraction path. */
+export async function extractAttachment(att: Attachment, deps: ExtractDeps): Promise<ExtractionResult> {
+  const telemetry: ExtractionTelemetry = { pageCount: null, pagesProcessed: null, ocrElapsedMs: 0, aiUsed: false };
+  const wrappedDeps: ExtractDeps = { ...deps };
+  if (deps.ocr) {
+    wrappedDeps.ocr = async (image, ext) => {
+      const started = Date.now();
+      try { return await deps.ocr!(image, ext); }
+      finally { telemetry.ocrElapsedMs += Math.max(0, Date.now() - started); }
+    };
+  }
+  if (deps.vision) {
+    wrappedDeps.vision = {
+      extractDocument: async (attachment, context) => {
+        telemetry.aiUsed = true;
+        return deps.vision!.extractDocument(attachment, context);
+      },
+    };
+  }
+
+  const result = await extractAttachmentInternal(att, wrappedDeps, telemetry);
+  const isPdf = att.mimeType.toLowerCase() === "application/pdf" || /\.pdf$/i.test(att.filename);
+  const isImage = /^image\/(png|jpe?g|tiff?|webp|heic|heif)$/i.test(att.mimeType) || /\.(png|jpe?g|tiff?|webp|heic|heif)$/i.test(att.filename);
+  const sourceKind: ExtractionProvenanceMetadata["sourceKind"] = result.method === "ocr"
+    ? isPdf ? "embedded_ocr" : "image_ocr"
+    : result.method === "pdf_raster" ? "page_raster_ocr" : result.method;
+  const pagesProcessed = telemetry.pagesProcessed ?? (isImage && (deps.ocr || telemetry.aiUsed) ? 1 : null);
+  return {
+    ...result,
+    provenance: {
+      sourceKind,
+      pageCount: telemetry.pageCount,
+      pagesProcessed,
+      ocrElapsedMs: Math.round(telemetry.ocrElapsedMs),
+      aiUsed: telemetry.aiUsed,
+    },
+  };
 }
 
 export { assessTextQuality, thresholdsFor };

@@ -5,6 +5,7 @@ import * as path from "path";
 import legacyStorage from "../../migrations/legacy-storage.json";
 import { markDatabaseActive } from "./activity";
 import { encryptSecret, secretsEncryptionAvailable } from "../util/secretbox";
+import { AI_SCHEMA_TABLES, AI_SCHEMA_INDEXES_AND_TRIGGERS } from "./ai-schema";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS applicants (
@@ -1101,6 +1102,9 @@ function migrate(db: Database.Database): void {
   // uniqueness constraint and before the compatibility view is recreated.
   const suspendedViews = suspendViews(db);
   db.exec(SCHEMA_TABLES);
+  // AI/billing additions are isolated from the account/UI schema. They are
+  // created in the same forward-only transaction, after their tenant parents.
+  db.exec(AI_SCHEMA_TABLES);
   for (const [table, name, definition] of ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
   // SQLite requires constant defaults when adding a column to an existing
   // table. Fill legacy organization settings with a timestamp after adding the
@@ -1129,6 +1133,7 @@ function migrate(db: Database.Database): void {
     ALTER TABLE oauth_transactions_v3 RENAME TO oauth_transactions;`);
   }
   db.exec(SCHEMA_INDEXES);
+  db.exec(AI_SCHEMA_INDEXES_AND_TRIGGERS);
   db.exec("UPDATE emails SET organization_id = (SELECT COALESCE(organization_id,1) FROM applicants WHERE id = emails.applicant_id) WHERE applicant_id IS NOT NULL");
   // Older releases keyed the vision cache globally by file hash. Those entries
   // are un-attributable to a tenant and may contain extracted personal data, so

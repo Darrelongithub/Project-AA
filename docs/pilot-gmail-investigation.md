@@ -203,7 +203,10 @@ Safety properties, pinned by `test/demo-clearing.test.ts`:
 
 `npm run eval:synthetic` (`scripts/eval-synthetic.ts`,
 `src/eval/synthetic.ts`) is a **regression** harness over a synthetic corpus,
-not evidence about real mail.
+not evidence about real mail. It loads the committed frozen v1 fixture at
+`src/eval/fixtures/classifier-calibration-v1.json` rather than regenerating
+examples during evaluation; its pinned SHA-256 is
+`fc8540385f4e12231727b8db9b79247c1865d689932e24c37bde373e44232cd3`.
 
 - 100 deterministic messages, 30 held out (`SYNTHETIC_TOTAL`,
   `SYNTHETIC_HOLDOUT`; `src/eval/synthetic.ts:22-23`). The holdout is every

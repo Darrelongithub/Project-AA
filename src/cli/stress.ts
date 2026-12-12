@@ -35,7 +35,7 @@ function makeCase(index: number): StressCase {
     invalid, duplicate: index % BATCH > 0 && random() < 0.08 ? index - 1 : undefined };
 }
 function context(repo: Repo): PipelineContext {
-  return { repo, adapters: buildAdapters({ mode: "mock", dbPath: ":memory:", port: 0, geminiModel: "mock", ingestLookbackDays: 1,
+  return { repo, adapters: buildAdapters({ mode: "mock", dbPath: ":memory:", port: 0, ingestLookbackDays: 1,
     disableOcr: true, logToFile: false, autoMissingDocsEmails: true, autoStatusAnswers: true }, new MockSender(), repo) };
 }
 async function runCase(item: StressCase, config: TestConfiguration, ctx: PipelineContext, duplicateId?: string): Promise<Outcome> {

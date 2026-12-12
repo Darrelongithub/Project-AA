@@ -22,7 +22,7 @@ export async function runSimulation(opts: { disableOcr?: boolean; dbPath?: strin
   if (dbPath !== ":memory:" && path.resolve(dbPath) === path.resolve(loadConfig().dbPath)) {
     throw new Error(`refusing to run the simulation against the server database (${dbPath}) — use SIM_DB_PATH with a separate throwaway file`);
   }
-  const cfg: AppConfig = { mode: "mock", dbPath, port: 0, geminiModel: "mock", ingestLookbackDays: 1,
+  const cfg: AppConfig = { mode: "mock", dbPath, port: 0, ingestLookbackDays: 1,
     disableOcr: opts.disableOcr ?? false, logToFile: false, autoMissingDocsEmails: true, autoStatusAnswers: true };
   const repo = new Repo(openDb(dbPath));
   try {

@@ -1,38 +1,12 @@
 /**
- * Bug hunt 4 — the post-round-5 scan + the live OAuth report. Defects found:
+ * Regression checks for Gemini adapter lifecycle and reverse-proxy OAuth UI.
+ * The adapter lifecycle test supplies a test-only, explicitly approved AI
+ * runtime policy: a saved credential alone is intentionally insufficient to
+ * enable provider work in normal deployments.
  *
- *  N1  Removing the Gemini API key never returned the server to mock
- *      reading. `rebuildAdapters()` (server.ts) starts with
- *      `if (!key) return;`, and the /settings/gemini clear branch
- *      returns without rebuilding at all — so after a key is removed
- *      the STALE live Gemini adapters stay in place. Consequences in
- *      production:
- *        - the watcher keeps making live Gemini calls; with a dead key
- *          it FAILS CLOSED on every Green file (flagged: true) and the
- *          auto-reply silently stops for the whole intake — no error
- *          anywhere, because the UI and audit both claim "back to mock
- *          reading";
- *        - vision keeps burning the daily budget on a key that no
- *          longer works.
- *
- *  AUX-1  The OAuth callback surfaced only Google's bare error code
- *      ("Google returned an error: access_denied") and discarded
- *      `error_description` — with no hint about the usual causes, an
- *      admin staring at a failed connection has nothing actionable.
- *
- *  AUX-2  Behind a reverse proxy / HTTPS preview (public host, plain
- *      http hop, no `gmail_public_base_url` set) the app computes a
- *      plain-`http://` redirect URI on a NON-LOOPBACK host — an address
- *      Google's OAuth console refuses to register for a web client —
- *      and the settings page showed it as the thing to register, with
- *      no warning and no pointer at the Public base URL field. The
- *      classic "OAuth just won't connect" wall.
- *
- *  N1 mirrors the real production sequence: the server BOOTS with a
- *  saved key (the boot-time rebuild activates the live adapters — the
- *  same object construction a successful "Test key" does), then an admin
- *  removes the key through the real settings route. After the removal the
- *  adapters must be the mock ones. All RED before the fix, GREEN after.
+ * AUX-1 checks that Google's OAuth error_description is surfaced with a hint.
+ * AUX-2 checks that a public plain-http redirect URI behind a proxy is clearly
+ * identified and points admins to the configured Public base URL.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as http from "node:http";
@@ -50,11 +24,35 @@ let server: ReturnType<ReturnType<typeof createApp>["listen"]> | undefined;
 let base = "";
 let ctx: PipelineContext;
 let cookie = "";
+let originalMode: string | undefined;
+let originalAiRuntimePolicy: string | undefined;
 /** The signed-in admin's session token, lifted from the session cookie: the
  *  Gmail OAuth state is bound to BOTH the organization and the session. */
 let adminSessionToken = "";
 
+function approvedVisionRuntimePolicy(): string {
+  const visionTask = {
+    provider: "gemini", model: "gemini-3.8-flash", promptVersion: "bughunt-vision-v1", pipelineVersion: "bughunt-pipeline-v1",
+    customerCredits: 1, customerCreditCurrency: "KES", providerCurrency: "KES", worstCaseCostMinor: 10,
+    maxInputBytes: 2_000_000, maxOutputTokens: 200, timeoutMs: 5_000,
+  };
+  return JSON.stringify({
+    policy: {
+      enabled: true, ownerApproved: true, providerPricesVerified: true, providerBudgetCurrency: "KES",
+      maxProviderRequestsPerDay: 20, maxProviderRequestsPerOrganizationPerDay: 10,
+      maxInputBytesPerDay: 20_000_000, maxOutputTokensPerDay: 10_000,
+      maxConcurrentGlobal: 10, maxConcurrentPerOrganization: 5, maxDailyProviderSpendMinor: 10_000,
+      tasks: { extract_unresolved_fields: visionTask },
+    },
+    creditPolicy: { approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES" },
+  });
+}
+
 beforeEach(() => {
+  originalMode = process.env.MODE;
+  originalAiRuntimePolicy = process.env.AI_RUNTIME_POLICY_JSON;
+  process.env.MODE = "live";
+  process.env.AI_RUNTIME_POLICY_JSON = approvedVisionRuntimePolicy();
   repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
   // The installation has a tenant before anybody signs in — its own first-run
@@ -63,9 +61,13 @@ beforeEach(() => {
   repo.createStaff("admin", "System Administrator", hashPassword("admin123"), "admin");
 });
 
-afterEach(() => {
-  server?.close();
+afterEach(async () => {
+  if (server?.listening) await new Promise<void>((resolve, reject) => server!.close((error) => error ? reject(error) : resolve()));
   server = undefined;
+  if (originalMode === undefined) delete process.env.MODE;
+  else process.env.MODE = originalMode;
+  if (originalAiRuntimePolicy === undefined) delete process.env.AI_RUNTIME_POLICY_JSON;
+  else process.env.AI_RUNTIME_POLICY_JSON = originalAiRuntimePolicy;
 });
 
 async function startServer(): Promise<{ csrf: string }> {
@@ -97,16 +99,16 @@ function rawGet(path: string, hostHeader: string): Promise<{ status: number; htm
   });
 }
 
-describe("N1 — removing the Gemini key must return the server to mock reading", () => {
-  it("boot with a saved key activates the live adapters (pre-state)", async () => {
+describe("N1 — clearing a saved Gemini key deactivates its live adapter", () => {
+  it("boots a live vision adapter only with a saved key and an approved policy", async () => {
     repo.setSecret("gemini_api_key", "AIzaFAKE-KEY", 1);
     await startServer();
-    // Boot-time rebuild saw the saved key and built the live adapters —
-    // exactly what a previously-verified key does in production.
+    // A saved key plus this explicit test-only policy constructs a gateway-backed adapter.
+    expect(ctx.adapters.aiRuntime?.config.enabled).toBe(true);
     expect(ctx.adapters.vision.constructor.name).toBe("BudgetedVisionAdapter");
   });
 
-  it("clearing the key restores mock vision + heuristic watcher (RED: stale Gemini stayed live)", async () => {
+  it("clearing the key rebuilds the adapter registry without Gemini", async () => {
     repo.setSecret("gemini_api_key", "AIzaFAKE-KEY", 1);
     const { csrf } = await startServer();
     expect(ctx.adapters.vision.constructor.name).toBe("BudgetedVisionAdapter");
@@ -121,16 +123,12 @@ describe("N1 — removing the Gemini key must return the server to mock reading"
     expect(res.status).toBe(302);
     expect(repo.getSecret("gemini_api_key", 1)).toBe("");
 
-    // The live adapters must be GONE. (Before the fix: the stale Gemini
-    // vision + watcher are still live, contradicting the "back to mock
-    // reading" message and audit line the same request produces.)
+    // Clearing the credential rebuilds the registry and returns extraction
+    // to the local mock adapter; no stale provider object remains attached.
     expect(ctx.adapters.vision.constructor.name).toBe("MockVisionAdapter");
 
-    // And the Green-safety watcher must be the deterministic heuristic one
-    // again: it runs with no network and lets a clean file pass. With the
-    // stale Gemini watcher still in place this returns source:"gemini",
-    // flagged:true (fail-closed on the dead key) — which is exactly how a
-    // removed key silently kills every auto-reply.
+    // Watcher checks are deterministic in both states and never make a Gemini
+    // call; they can only flag or downgrade a case.
     const w = await ctx.adapters.watcher({
       applicantEmail: "jane.doe@example.org",
       subject: "My documents",

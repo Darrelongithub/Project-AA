@@ -187,7 +187,7 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
     expect(cols("status_history")).toContain("reason");
     expect(cols("applicants")).toEqual(expect.arrayContaining(["triage", "phone"]));
     // …and new TABLES.
-    for (const t of ["organizations", "secrets", "workflow_rules", "attachment_sets", "attachment_set_files", "organization_templates", "staff_permissions", "staff_case_type_scopes", "case_type_aliases"]) {
+    for (const t of ["organizations", "secrets", "workflow_rules", "attachment_sets", "attachment_set_files", "organization_templates", "staff_permissions", "staff_case_type_scopes", "case_type_aliases", "workflow_versions", "ai_operations", "ai_task_queue", "ai_credit_ledger", "ai_provider_circuit_state", "ai_topup_orders", "extraction_provenance"]) {
       expect(tables(), t).toContain(t);
     }
     expect(Number(db.pragma("user_version", { simple: true }))).toBe(4);

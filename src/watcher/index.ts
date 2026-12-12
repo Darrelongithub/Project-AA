@@ -6,17 +6,12 @@
  * verdict (→ Red + a watcher_flag). If it says nothing is off, the rules
  * engine's Green stands.
  *
- * Two implementations behind one interface:
- *   - HeuristicWatcher: deterministic code checks (used in mock mode, and a
- *     reasonable stand-in so the simulation is reproducible).
- *   - GeminiWatcher: the live narrow Gemini call. FAILS CLOSED — if the API
- *     errors or returns garbage, the record is flagged to a human rather
- *     than auto-sent.
+ * Only the deterministic heuristic is wired into production. Model checks
+ * remain disabled until they have an explicit gateway task, budget and review
+ * contract; no watcher call may bypass the AI control plane.
  */
-import { DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import type { WatcherInput, WatcherResult } from "../types";
 import { normalizeName } from "../rules";
-import { withTimeout } from "../util/withTimeout";
 
 const SUSPICIOUS_RE = /\b(specimen|sample\s+copy|void|not\s+valid|cancelled|draft\s+copy)\b/i;
 
@@ -59,77 +54,6 @@ export function heuristicWatcher(input: WatcherInput): WatcherResult {
   }
 
   return { flagged: concerns.length > 0, concerns, source: "heuristic" };
-}
-
-const WATCHER_PROMPT = `You are a final sanity-checker in an general document-intake system.
-The deterministic rules engine has marked this case file GREEN (complete).
-Your ONLY job: look for reasons a human should double-check before an automatic acknowledgement is sent.
-Look for: names that don't match across documents, a file that seems to be the wrong document type,
-illegible or partial scans, specimen/sample/void markings, duplicate files, or anything else that looks off.
-You never decide general outcomes. Respond with ONLY a JSON object:
-{"looks_off": true|false, "concerns": ["short concern", ...]}`;
-
-/**
- * A Gemini call that never settles must not stall the pipeline forever —
- * the fail-closed catch only fires on REJECTION; a hung socket rejects
- * never. Use the shared timeout helper with the watcher’s tighter 45-second
- * default (the constructor override keeps the deadline deterministic in tests).
- */
-const WATCHER_TIMEOUT_MS = 45_000;
-
-export class GeminiWatcher {
-  private model: any;
-  private timeoutMs: number;
-
-  constructor(apiKey: string, modelName = DEFAULT_GEMINI_MODEL, model?: unknown, timeoutMs = WATCHER_TIMEOUT_MS) {
-    this.timeoutMs = timeoutMs;
-    if (model) {
-      this.model = model;
-    } else {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { GoogleGenerativeAI } = require("@google/generative-ai");
-      const gen = new GoogleGenerativeAI(apiKey);
-      this.model = gen.getGenerativeModel({ model: modelName });
-    }
-  }
-
-  async watch(input: WatcherInput): Promise<WatcherResult> {
-    try {
-      const record = {
-        applicant_email: input.applicantEmail,
-        subject: input.subject,
-        documents: input.docs.map((d) => ({
-          document_type: d.document_type,
-          extraction_method: d.extraction_method,
-          confidence: d.confidence,
-          name_on_document: d.name ?? null,
-          text_excerpt: d.textExcerpt,
-        })),
-      };
-      const res: any = await withTimeout<any>(
-        this.model.generateContent(WATCHER_PROMPT + "\n\nFILE:\n" + JSON.stringify(record, null, 2)),
-        this.timeoutMs,
-        "gemini watcher call"
-      );
-      const raw: string = res.response.text();
-      const start = raw.indexOf("{");
-      const end = raw.lastIndexOf("}");
-      if (start < 0 || end <= start) throw new Error("watcher returned no JSON");
-      const obj = JSON.parse(raw.slice(start, end + 1));
-      const concerns = Array.isArray(obj.concerns)
-        ? obj.concerns.map((c: unknown) => String(c)).slice(0, 10)
-        : [];
-      return { flagged: obj.looks_off === true, concerns, source: "gemini" };
-    } catch (e) {
-      // FAIL CLOSED: an unavailable or incoherent watcher must never let an
-      // auto-reply through.
-      return {
-        flagged: true,
-        concerns: [`watcher unavailable or incoherent (${(e as Error).message}) — failing closed to human review`],
-        source: "gemini",
-      };
-    }
-  }
 }
 
 export type Watcher = (input: WatcherInput) => Promise<WatcherResult>;

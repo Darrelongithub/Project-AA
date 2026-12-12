@@ -4,14 +4,17 @@
  */
 import type { Repo } from "../db/repo";
 import type { VisionAdapter } from "../extraction/gemini";
-import { geminiCategoryLabeler, type CategoryLabeler } from "../categorize";
+import type { CategoryLabeler } from "../categorize";
+import type { AiRuntime } from "../ai/policy";
 import type { Watcher } from "../watcher";
 import type { AppConfig } from "../config";
-import { BudgetedVisionAdapter, GeminiVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
-import { recordAiUsageCall } from "../billing/usage";
+import { BudgetedVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
+import { loadAiDeploymentConfig, createAiRuntime } from "../ai/policy";
+import { GeminiProviderExecutor } from "../ai/providers/gemini";
+import { GatewayVisionAdapter, makeGatewayCategoryLabeler } from "../ai/adapters";
 
 export { MockVisionAdapter };
-import { GeminiWatcher, makeHeuristicWatcher } from "../watcher";
+import { makeHeuristicWatcher } from "../watcher";
 import { ocrImage } from "../extraction/ocr";
 
 /** Optional extras on an outgoing email: the changeable banner and PDF packs. */
@@ -111,73 +114,55 @@ export interface Adapters {
   sender: EmailSender;
   ocr?: (image: Buffer, ext?: "png" | "jpg") => Promise<string | null>;
   /** Labels an incoming message with ONE of the tenant's own category keys.
-   *  Absent when no Gemini key is reachable — classification then stays
-   *  deterministic. */
+   *  Absent when live mode, credentials, or the approved policy gate is closed;
+   *  classification then stays deterministic. */
   categorizer?: CategoryLabeler;
+  /** Server-owned policy, provider registry and ledger; omitted in mock tests. */
+  aiRuntime?: AiRuntime;
 }
 
-/** Gemini credentials are read only from the installation's secret store
- *  (Settings → Connections); environment variables never supply the API key. */
-export function resolveGeminiCredentials(cfg: AppConfig, repo?: Repo): { apiKey: string; model: string } | null {
+/** The Gemini credential is read only from the installation's secret store
+ *  (the platform console); environment variables never supply the API key.
+ *  The task model comes from the approved deployment policy, not this secret. */
+export function resolveGeminiCredentials(repo?: Repo): { apiKey: string } | null {
   const apiKey = repo?.getSecret("gemini_api_key", 1).trim() || "";
-  if (!apiKey) return null;
-  const model = (repo && repo.getSetting("gemini_model", "").trim()) || cfg.geminiModel;
-  return { apiKey, model };
-}
-
-function accountForGeminiCall(repo: Repo, input: { organizationId?: number; purpose: string; model: string; inputBytes: number }): void {
-  // recordAiUsageCall reserves atomically when enforcement is on, so two
-  // concurrent requests cannot both consume the final monthly slot.
-  recordAiUsageCall(repo.db, { ...input, organizationId: input.organizationId ?? 1 });
+  return apiKey ? { apiKey } : null;
 }
 
 export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo): Adapters {
-  const credentials = resolveGeminiCredentials(cfg, repo);
-  const useGemini = cfg.mode === "live" && credentials !== null;
-  const geminiModel = credentials?.model ?? cfg.geminiModel;
+  const credentials = resolveGeminiCredentials(repo);
+  const deployment = loadAiDeploymentConfig();
+  const hasEnabledProviderWork = cfg.mode === "live" && Boolean(credentials) && deployment.enabled;
+  const providerRegistry = new Map<string, import("../ai/gateway").AiProviderExecutor>();
+  if (hasEnabledProviderWork && credentials) {
+    providerRegistry.set("gemini", new GeminiProviderExecutor(credentials.apiKey).execute);
+  }
+  const aiRuntime = repo ? createAiRuntime({
+    db: repo.db,
+    config: deployment,
+    providers: providerRegistry,
+    isWorkspacePaused: (organizationId) => repo.isOrganizationSuspended(organizationId) || repo.getOrganizationSetting(organizationId, "ai_paused", "0") === "1",
+  }) : undefined;
+  const canCallGemini = Boolean(aiRuntime && deployment.enabled && providerRegistry.has("gemini"));
+  const visionPolicy = deployment.policy.tasks.extract_unresolved_fields;
+  const categoryPolicy = deployment.policy.tasks.classify_intent;
+  const useVision = canCallGemini && visionPolicy?.provider === "gemini";
 
-  // Live vision gets the resilience wrapper: SHA-256 result cache, daily
-  // budget and a circuit breaker. Mock mode stays unwrapped (no budget to
-  // burn, and tests assert on MockVisionAdapter directly).
-  let vision: VisionAdapter = useGemini
-    ? new GeminiVisionAdapter(credentials!.apiKey, geminiModel)
+  let vision: VisionAdapter = useVision && aiRuntime
+    ? new GatewayVisionAdapter(aiRuntime)
     : new MockVisionAdapter();
-  if (useGemini && repo) {
-    vision = new BudgetedVisionAdapter(vision, repo.visionCacheStore(), undefined, undefined, undefined, geminiModel);
+  if (useVision && repo && visionPolicy) {
+    // Cache hits are scoped to an organization. Gateway accounting records
+    // actual provider attempts before network I/O; this wrapper does not create
+    // a second, legacy usage event.
+    vision = new BudgetedVisionAdapter(vision, repo.visionCacheStore(), undefined, undefined, undefined, visionPolicy.model, true);
   }
 
-  // Construct the Gemini watcher ONCE — the old lambda re-required the SDK
-  // and re-instantiated the model on every single email.
-  const watcher: Watcher = useGemini
-    ? (() => {
-        const w = new GeminiWatcher(credentials!.apiKey, geminiModel);
-        return async (input) => {
-          try {
-            if (repo) accountForGeminiCall(repo, {
-              organizationId: input.organizationId, purpose: "watcher",
-              model: geminiModel, inputBytes: Buffer.byteLength(JSON.stringify(input)),
-            });
-            return await w.watch(input);
-          } catch (error) {
-            return { flagged: true, concerns: [`watcher was not run (${error instanceof Error ? error.message : "usage check failed"}) — failing closed to manual review`], source: "gemini" };
-          }
-        };
-      })()
-    : makeHeuristicWatcher();
-
-  // Classification is a sensor, never a decision-maker: it only runs when the
-  // tenant has defined its own category keys AND a stored secret is available.
-  const rawCategorizer = credentials
-    ? geminiCategoryLabeler({ apiKey: credentials.apiKey, model: credentials.model })
-    : undefined;
-  const categorizer: CategoryLabeler | undefined = rawCategorizer
-    ? async (input, categories) => {
-        if (repo) accountForGeminiCall(repo, {
-          organizationId: input.organizationId, purpose: "message_classifier",
-          model: geminiModel, inputBytes: Buffer.byteLength(JSON.stringify({ input, categories })),
-        });
-        return rawCategorizer(input, categories);
-      }
+  // The optional Gemini watcher is deliberately not enabled by this runtime:
+  // deterministic checks and mandatory human review remain authoritative.
+  const watcher: Watcher = makeHeuristicWatcher();
+  const categorizer = canCallGemini && categoryPolicy?.provider === "gemini" && aiRuntime
+    ? makeGatewayCategoryLabeler(aiRuntime)
     : undefined;
 
   return {
@@ -186,6 +171,7 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
     sender,
     ocr: cfg.disableOcr ? undefined : ocrImage,
     categorizer,
+    ...(aiRuntime ? { aiRuntime } : {}),
   };
 }
 

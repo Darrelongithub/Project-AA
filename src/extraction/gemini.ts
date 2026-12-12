@@ -19,7 +19,6 @@
  */
 import * as crypto from "crypto";
 import { envInt } from "../util/envnum";
-import { TimeoutError, withTimeout } from "../util/withTimeout";
 import type { Attachment, DocType, VisionExtraction } from "../types";
 import { DOC_TYPES } from "../types";
 import { PlanLimitExceededError, SUBSCRIPTION_PLAN } from "../billing/plans";
@@ -100,21 +99,9 @@ export function parseVisionJson(raw: string): VisionExtraction | null {
   }
 }
 
-const VISION_PROMPT = `You are a document reader for a general intake system.
-Transcribe the visible text faithfully; do not invent unread values or make decisions.
-Return only JSON: {"document_type":"request_form|id|birth_cert|passport_photo|unknown","text":"visible text","fields":{"name":null,"idNumber":null,"dateOfBirth":null},"confidence":"high|medium|low"}.
-If you cannot read a field, use null. The local deterministic pipeline verifies all output.`;
-
-/** A hung vision call must never stall the pipeline forever. */
-const VISION_TIMEOUT_MS = envInt(process.env.GEMINI_TIMEOUT_MS, 60_000);
-
 /**
- * The default Gemini model, in ONE place. The old default (gemini-1.5-flash)
- * no longer exists in the v1beta API — probes and live reading 404'd with
- * "models/gemini-1.5-flash is not found". And since 2026-09-18 access to the
- * 2.5 generation is limited to users who actively used it in the past, so a
- * new key/project can't lean on it either. Current GA Flash: gemini-3.8-flash
- * (GA 2026-09-02, per the Gemini API changelog).
+ * Display/config fallback only. Production provider calls use the task model
+ * from the separately owner-approved AI_RUNTIME_POLICY_JSON.
  */
 export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 
@@ -129,74 +116,6 @@ export const DEAD_GEMINI_MODELS = new Set([
   "gemini-1.0-pro-001",
   "gemini-pro",
 ]);
-
-export class GeminiVisionAdapter implements VisionAdapter {
-  private model: any;
-  private timeoutMs: number;
-
-  constructor(
-    apiKey: string,
-    modelName = DEFAULT_GEMINI_MODEL,
-    model?: unknown,
-    timeoutMs = VISION_TIMEOUT_MS
-  ) {
-    this.timeoutMs = timeoutMs;
-    if (model) {
-      this.model = model;
-      return;
-    }
-    // Lazy require so mock mode never needs the SDK at runtime. A missing
-    // SDK is a configuration error — say so loudly instead of throwing an
-    // opaque MODULE_NOT_FOUND deep in request handling.
-    let GoogleGenerativeAI: any;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      ({ GoogleGenerativeAI } = require("@google/generative-ai"));
-    } catch (e) {
-      throw new Error(
-        `A Gemini API key is configured but the @google/generative-ai SDK failed to load: ${(e as Error).message}`
-      );
-    }
-    const gen = new GoogleGenerativeAI(apiKey);
-    this.model = gen.getGenerativeModel({ model: modelName });
-  }
-
-  async extractDocument(att: Attachment): Promise<VisionExtraction | null> {
-    try {
-      const res: any = await withTimeout(
-        this.model.generateContent([
-          VISION_PROMPT,
-          {
-            inlineData: {
-              mimeType: att.mimeType || "application/pdf",
-              data: att.content.toString("base64"),
-            },
-          },
-        ]),
-        this.timeoutMs,
-        "gemini vision call"
-      );
-      return parseVisionJson(res.response.text());
-    } catch (e) {
-      const msg = (e as Error)?.message || String(e);
-      if (e instanceof TimeoutError || /timed out/i.test(msg)) {
-        throw new VisionUnavailableError("timeout", `Vision model timed out (${this.timeoutMs / 1000}s)`);
-      }
-      throw new VisionUnavailableError("api", `Vision model call failed: ${msg.slice(0, 200)}`);
-    }
-  }
-
-  /** Settings-page key test: one real API round-trip that THROWS on failure. */
-  async probeKey(): Promise<void> {
-    const res: any = await withTimeout(
-      this.model.generateContent("Reply with the single word OK."),
-      this.timeoutMs,
-      "gemini key test"
-    );
-    const text = String(res?.response?.text() ?? "");
-    if (!text.trim()) throw new Error("Gemini returned an empty response");
-  }
-}
 
 export class MockVisionAdapter implements VisionAdapter {
   /**
@@ -225,7 +144,8 @@ export class BudgetedVisionAdapter implements VisionAdapter {
     private dailyBudget: number = envInt(process.env.GEMINI_DAILY_BUDGET, 100),
     private circuitThreshold = 3,
     private circuitCooldownMs = 5 * 60_000,
-    private modelName = "unknown"
+    private modelName = "unknown",
+    private gatewayManagedUsage = false
   ) {}
 
   private consecutiveFailures = 0;
@@ -264,7 +184,7 @@ export class BudgetedVisionAdapter implements VisionAdapter {
     }
 
     // 3 — global daily safety budget: refuse to overspend; the document goes to a human.
-    if (this.store.callsToday() >= this.dailyBudget) {
+    if (!this.gatewayManagedUsage && this.store.callsToday() >= this.dailyBudget) {
       throw new VisionUnavailableError(
         "budget",
         `Daily vision-model budget exhausted (${this.dailyBudget} calls) — document queued for human review`
@@ -283,8 +203,10 @@ export class BudgetedVisionAdapter implements VisionAdapter {
       // Reserve tenant usage before network I/O; Repo's callback performs the
       // enforced cap check and insert atomically. The daily vision guard is
       // separate and remains installation-wide.
-      this.store.recordUsageCall?.({ organizationId, purpose: "vision_extraction", model: this.modelName, inputBytes: att.content.byteLength });
-      this.store.noteCall();
+      if (!this.gatewayManagedUsage) {
+        this.store.recordUsageCall?.({ organizationId, purpose: "vision_extraction", model: this.modelName, inputBytes: att.content.byteLength });
+        this.store.noteCall();
+      }
       const v = await this.inner.extractDocument(att, { organizationId });
       this.consecutiveFailures = 0;
       // Cache BOTH outcomes within the originating organization.

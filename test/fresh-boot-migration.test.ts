@@ -77,6 +77,8 @@ describe("fresh file-based database boot", () => {
         { name: "cases", type: "view" },
       ]);
       expect(db.prepare("SELECT COUNT(*) AS n FROM cases").get()).toEqual({ n: 0 });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ai_operations','ai_credit_ledger','ai_task_queue') ORDER BY name").all())
+        .toEqual([{ name: "ai_credit_ledger" }, { name: "ai_operations" }, { name: "ai_task_queue" }]);
     } finally {
       db.close();
     }

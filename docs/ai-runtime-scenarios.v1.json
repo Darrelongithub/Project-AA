@@ -1,0 +1,87 @@
+{
+  "format": "project-aa-ai-runtime-scenarios",
+  "version": "v1",
+  "scope": "Deterministic contract scenarios. No scenario authorizes a production provider call, payment, or automated outcome.",
+  "scenarios": [
+    {
+      "id": "policy-missing-fails-closed",
+      "area": "policy",
+      "precondition": "AI_RUNTIME_POLICY_JSON is absent, malformed, incomplete, or contains an unknown field.",
+      "action": "Construct the deployment runtime and attempt an AI task.",
+      "expected": { "runtime_enabled": false, "provider_dispatches": 0, "customer_input_persisted": false },
+      "covered_by": ["test/ai-runtime.test.ts: fails closed on missing, malformed, unknown-field and zero-budget deployment policy", "test/ai-runtime.test.ts: does not dispatch or persist input when the default deployment policy is disabled"]
+    },
+    {
+      "id": "success-idempotent-settlement",
+      "area": "gateway",
+      "precondition": "Approved task policy, trusted fake provider, and sufficient tenant credits.",
+      "action": "Submit one logical task twice with the same idempotency key.",
+      "expected": { "provider_dispatches": 1, "successful_operations": 1, "credit_settlements": 1, "replay_status": "duplicate" },
+      "covered_by": ["test/ai-runtime.test.ts: settles one successful operation once and returns an idempotent duplicate on replay"]
+    },
+    {
+      "id": "uncertain-timeout-retains-reservations",
+      "area": "failure-reconciliation",
+      "precondition": "A fake provider hangs past the approved task deadline.",
+      "action": "Run the task until the gateway deadline expires.",
+      "expected": { "task_status": "uncertain", "provider_usage": "unknown", "credit_reservation": "uncertain", "abort_signal": true, "automatic_replay": false },
+      "covered_by": ["test/ai-runtime.test.ts: aborts a hung provider at the task deadline and keeps credits held as uncertain"]
+    },
+    {
+      "id": "workspace-concurrency-cap-queues-overflow",
+      "area": "capacity-control",
+      "precondition": "Twelve concurrent requests and an approved per-workspace concurrency cap of two.",
+      "action": "Submit all requests concurrently to a delayed fake provider.",
+      "expected": { "peak_provider_concurrency": 2, "provider_dispatches": 2, "queued_requests": 10, "queue_contains_input": false },
+      "covered_by": ["test/ai-runtime.test.ts: enforces the per-workspace concurrency cap and queues metadata-only overflow", "scripts/bench-ai-gateway.ts"]
+    },
+    {
+      "id": "request-cap-queues-metadata-only",
+      "area": "capacity-control",
+      "precondition": "The monthly plan request cap is reached before the next task.",
+      "action": "Submit one over-cap request containing sentinel customer text.",
+      "expected": { "task_status": "queued", "provider_dispatches": 0, "queue_contains_input": false, "queue_has_input_json_column": false },
+      "covered_by": ["test/ai-runtime.test.ts: queues only metadata when the monthly plan request cap is reached"]
+    },
+    {
+      "id": "fallback-is-opt-in-and-pre-reserved",
+      "area": "provider-fallback",
+      "precondition": "A different trusted fallback provider and bounded fallback cost are explicitly approved.",
+      "action": "Primary fake provider returns the approved retryable failure; fallback succeeds.",
+      "expected": { "provider_attempts": 2, "fallback_pre_reserved": true, "customer_task_credit_settlements": 1 },
+      "covered_by": ["test/ai-runtime.test.ts: reserves both provider attempts up front and charges customer credits once on a permitted fallback"]
+    },
+    {
+      "id": "off-list-classification-falls-back",
+      "area": "classification",
+      "precondition": "The fake model returns a category outside the tenant's configured allow-list.",
+      "action": "Classify using the gateway-backed label adapter.",
+      "expected": { "result_source": "fallback", "routing": "deterministic", "automatic_outcome": false },
+      "covered_by": ["test/pipeline-order-proofs.test.ts"]
+    },
+    {
+      "id": "workflow-proposal-does-not-activate-or-send",
+      "area": "workflow",
+      "precondition": "Workspace admin, valid CSRF, valid workflow proposal, and a test-only fake provider.",
+      "action": "Compile, save, and preview one workflow proposal.",
+      "expected": { "immutable_draft": true, "workflow_activations": 0, "preview_can_send": false, "sent_messages": 0, "cross_tenant_read": false },
+      "covered_by": ["test/ai-workflow-routes.test.ts"]
+    },
+    {
+      "id": "extraction-provenance-is-content-free-and-append-only",
+      "area": "extraction-provenance",
+      "precondition": "One tenant-owned attachment completes local extraction.",
+      "action": "Persist method, source hash, page measurements, version and actor metadata.",
+      "expected": { "tenant_scoped": true, "raw_text_persisted_in_provenance": false, "update_allowed": false, "delete_allowed": false },
+      "covered_by": ["test/extraction-provenance.test.ts"]
+    },
+    {
+      "id": "paid-ai-top-ups-unavailable",
+      "area": "billing",
+      "precondition": "Commercial terms and provider prices have not been separately approved.",
+      "action": "Attempt to create or fulfill an AI top-up through currently exposed routes.",
+      "expected": { "paid_products_enabled": false, "checkout_route_present": false, "fulfillment_route_present": false },
+      "covered_by": ["test/ai-topups-disabled.test.ts", "docs/ai-runtime-contract.md"]
+    }
+  ]
+}
