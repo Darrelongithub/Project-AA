@@ -38,13 +38,7 @@ Use a process supervisor (systemd/container orchestrator) with restart-on-failur
 
 ### Health checks and monitoring
 
-`GET /healthz` runs a real database probe and answers `200 {"ok":true,"database":"ok"}` or
-`503 {"ok":false,"database":"unavailable"}`. Point the supervisor/uptime monitor at it — do not treat an
-HTTP 200 from `/login` as readiness. Alert on: repeated 503s, boot-time
-`config_*` errors, any institution's connection showing **failing** or **not polled for over 36 hours** in
-`/platform` (the panel raises an "Attention" banner and per-row state from `organization_mail_connections`), a
-non-zero `npm run backup` exit, a missing daily backup, and any restore-drill failure. Keep the alert
-channel and the on-call owner written down before the first customer.
+`GET /healthz` is a minimal public liveness/database response; it does not expose tenant connection detail. Point the supervisor/uptime monitor at it — do not treat an HTTP 200 from `/login` as readiness. Run `npm run readiness` through a private operator channel for per-organization connection health (expected poll: 60 seconds; stale grace: 15 minutes). The result is not provider verification and includes no pending/backoff evidence because the current schema does not persist that state. Use `npm run mailbox:invariants -- --organization-id=<id>` for a read-only comparison of the runtime and billing registries; it does not repair drift or decide billable semantics. Alert on: repeated `/healthz` failures, boot-time `config_*` errors, any institution's connection showing **failing** or **not polled for over 36 hours** in `/platform` (the panel raises an "Attention" banner and per-row state from `organization_mail_connections`), a non-zero `npm run backup` exit, a missing daily backup, and any restore-drill failure. Keep the alert channel and the on-call owner written down before the first customer.
 
 ## Encryption keys (set these before the first mailbox)
 

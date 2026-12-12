@@ -358,6 +358,120 @@ describe("encrypted backup format and operator readiness", () => {
   });
 });
 
+describe("tenant mailbox readiness", () => {
+  const now = new Date("2026-12-11T12:00:00.000Z");
+  const env = { NODE_ENV: "test", BILLING_ENFORCEMENT: "off", GOOGLE_CLIENT_SECRET: "test-oauth-client-secret" };
+
+  function connect(repo: Repo, organizationId: number, address: string): void {
+    repo.saveMailConnection(organizationId, { address, clientId: `client-${organizationId}`, refreshToken: `refresh-${organizationId}` });
+  }
+
+  function mailboxStatus(repo: Repo, orgId: number, environment: NodeJS.ProcessEnv = env) {
+    return evaluateReadiness({ db: repo.db, env: environment, now, backupDir: path.join(tempDir(), "missing") })
+      .checks.find((check) => check.name === `mailbox_sync_org_${orgId}`)!;
+  }
+
+  it("evaluates every tenant's own health; a stale mailbox cannot be hidden by another tenant or legacy global settings", () => {
+    const repo = freshRepo({ name: "Health A" });
+    const orgA = namedOrganization(repo, "Health A");
+    const orgB = repo.createOrganization({ name: "Health B" }).id;
+    connect(repo, orgA, "a@health.test");
+    connect(repo, orgB, "b@health.test");
+    repo.recordMailSync(orgA, repo.getMailConnection(orgA)!.generation, { at: "2026-12-11T11:58:00.000Z", clearError: true });
+    repo.recordMailSync(orgB, repo.getMailConnection(orgB)!.generation, { at: "2026-12-11T11:30:00.000Z", clearError: true });
+    repo.setSetting("gmail_last_sync_at", "2026-12-11T12:00:00.000Z");
+    repo.setSetting("gmail_last_error", "legacy-global-error-must-not-be-read");
+
+    expect(mailboxStatus(repo, orgA).status).toBe("PASS");
+    expect(mailboxStatus(repo, orgB).status).toBe("WARN");
+    // Reverse the health assignment: A stale / B healthy must also remain visible.
+    repo.recordMailSync(orgA, repo.getMailConnection(orgA)!.generation, { at: "2026-12-11T11:30:00.000Z", clearError: true });
+    repo.recordMailSync(orgB, repo.getMailConnection(orgB)!.generation, { at: "2026-12-11T11:58:00.000Z", clearError: true });
+    expect(mailboxStatus(repo, orgA).status).toBe("WARN");
+    expect(mailboxStatus(repo, orgB).status).toBe("PASS");
+    const report = evaluateReadiness({ db: repo.db, env, now, backupDir: path.join(tempDir(), "missing") });
+    expect(report.checks.find((check) => check.name === "mailbox_sync")?.status).toBe("WARN");
+    expect(formatReadinessReport(report)).not.toContain("legacy-global-error-must-not-be-read");
+    repo.db.close();
+  });
+
+  it("reports a recorded error despite a recent attempt and preserves last-success separately", () => {
+    const repo = freshRepo({ name: "Error tenant" });
+    const orgId = namedOrganization(repo, "Error tenant");
+    const healthyOrgId = repo.createOrganization({ name: "Healthy sibling" }).id;
+    connect(repo, orgId, "error@health.test");
+    connect(repo, healthyOrgId, "healthy@health.test");
+    const generation = repo.getMailConnection(orgId)!.generation;
+    repo.recordMailSync(healthyOrgId, repo.getMailConnection(healthyOrgId)!.generation, { at: "2026-12-11T11:59:00.000Z", clearError: true });
+    repo.recordMailSync(orgId, generation, { at: "2026-12-11T11:55:00.000Z", clearError: true });
+    repo.recordMailSync(orgId, generation, { at: "2026-12-11T11:59:00.000Z", error: "invalid_grant secret-value-should-not-print" });
+    const row = repo.getMailConnection(orgId)!;
+    expect(row.last_sync_success_at).toBe("2026-12-11T11:55:00.000Z");
+    expect(row.last_sync_attempt_at).toBe("2026-12-11T11:59:00.000Z");
+    const result = mailboxStatus(repo, orgId);
+    expect(result.status).toBe("WARN");
+    expect(result.detail).toContain("authorization may be expired or revoked");
+    expect(result.detail).not.toContain("secret-value-should-not-print");
+    expect(mailboxStatus(repo, healthyOrgId).status).toBe("PASS");
+    repo.db.close();
+  });
+
+  it("marks absent/future evidence unknown and distinguishes API intake, disabled and suspended workspaces", () => {
+    const repo = freshRepo({ name: "No timestamp" });
+    const orgA = namedOrganization(repo, "No timestamp");
+    const orgB = repo.createOrganization({ name: "Web intake" }).id;
+    const orgC = repo.createOrganization({ name: "Paused" }).id;
+    const orgD = repo.createOrganization({ name: "Suspended" }).id;
+    const orgE = repo.createOrganization({ name: "No sync evidence" }).id;
+    connect(repo, orgA, "none@health.test");
+    connect(repo, orgC, "paused@health.test");
+    connect(repo, orgD, "suspended@health.test");
+    connect(repo, orgE, "unknown@health.test");
+    chooseWebForm(repo.db, orgB, true);
+    repo.saveMailConnection(orgC, { disabled: "1" });
+    repo.db.prepare("UPDATE organizations SET suspended_at=? WHERE id=?").run("2026-12-01T00:00:00.000Z", orgD);
+    const futureGeneration = repo.getMailConnection(orgA)!.generation;
+    repo.recordMailSync(orgA, futureGeneration, { at: "2026-12-12T12:00:00.000Z", clearError: true });
+
+    expect(mailboxStatus(repo, orgA).status).toBe("WARN");
+    expect(mailboxStatus(repo, orgA).detail).toContain("invalid/future timestamp");
+    expect(mailboxStatus(repo, orgE).detail).toContain("not recorded");
+    expect(mailboxStatus(repo, orgB).status).toBe("PASS");
+    expect(mailboxStatus(repo, orgC).detail).toContain("explicitly paused/disabled");
+    expect(mailboxStatus(repo, orgD).detail).toContain("is suspended");
+    repo.db.close();
+  });
+
+  it("keeps a broken mailbox visible when another organization uses only API/web-form intake", () => {
+    const repo = freshRepo({ name: "API-only A" });
+    const orgA = namedOrganization(repo, "API-only A");
+    const orgB = repo.createOrganization({ name: "Mailbox B" }).id;
+    chooseWebForm(repo.db, orgA, true);
+    connect(repo, orgB, "b@health.test");
+    repo.recordMailSync(orgB, repo.getMailConnection(orgB)!.generation, { at: "2026-12-11T11:59:00.000Z", error: "insufficient scope" });
+
+    expect(mailboxStatus(repo, orgA).status).toBe("PASS");
+    expect(mailboxStatus(repo, orgB).detail).toContain("missing required scopes");
+    const report = evaluateReadiness({ db: repo.db, env, now, backupDir: path.join(tempDir(), "missing") });
+    expect(report.checks.find((check) => check.name === "mailbox_sync")?.status).toBe("WARN");
+    repo.db.close();
+  });
+
+  it("does not treat environment-only legacy credentials as a tenant connection", () => {
+    const repo = freshRepo({ name: "Environment-only" });
+    const orgId = namedOrganization(repo, "Environment-only");
+    const report = evaluateReadiness({
+      db: repo.db,
+      env: { ...env, GMAIL_ADDRESS: "legacy@example.test", GMAIL_OAUTH_CLIENT_ID: "client", GMAIL_OAUTH_REFRESH_TOKEN: "refresh" },
+      now,
+      backupDir: path.join(tempDir(), "missing"),
+    });
+    expect(mailboxStatus(repo, orgId, { ...env, GMAIL_ADDRESS: "legacy@example.test" }).status).toBe("WARN");
+    expect(report.checks.find((check) => check.name === "mailbox_environment_config")?.status).toBe("WARN");
+    repo.db.close();
+  });
+});
+
 describe("data preservation", () => {
   it("archives original inbound bytes before retention removes a completed case", () => {
     const repo = freshRepo({ name: "Retention tenant" });

@@ -140,7 +140,8 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       path === "/healthz" || path === "/login" || path === "/reset-password" ||
       path.startsWith("/export/") || path === "/org/switch" || path.startsWith("/api/v1/ingest/") ||
       path === "/assets/logo" || path === "/assets/logo-white" ||
-      path === "/assets/favicon" || path === "/assets/fonts/manrope.woff2";
+      path === "/assets/favicon" || path === "/assets/fonts/manrope.woff2" ||
+      path === "/assets/fonts/geist.woff2" || path === "/assets/fonts/geist-mono.woff2";
     if (exempt) return next();
     let row;
     try {

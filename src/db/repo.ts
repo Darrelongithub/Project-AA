@@ -83,6 +83,8 @@ export interface MailConnection {
   disabled: string;
   generation: number;
   last_sync_at: string | null;
+  last_sync_attempt_at: string | null;
+  last_sync_success_at: string | null;
   last_sync_error: string;
   last_sync_error_at: string | null;
   backfill_through_days: number;
@@ -2726,13 +2728,25 @@ export class Repo {
   ): void {
     const owner = this.requireOrganizationId(organizationId, "recordMailSync");
     const error = "error" in outcome ? (outcome.error ?? "").slice(0, 300) : "";
-    this.db.prepare(`UPDATE organization_mail_connections SET
-        last_sync_at = ?,
-        last_sync_error = ?,
-        last_sync_error_at = ${error ? "datetime('now')" : "NULL"},
-        updated_at = datetime('now')
-      WHERE organization_id = ? AND generation = ?`)
-      .run(outcome.at, error, owner, generation);
+    if (error) {
+      this.db.prepare(`UPDATE organization_mail_connections SET
+          last_sync_attempt_at = ?,
+          last_sync_error = ?,
+          last_sync_error_at = ?,
+          updated_at = datetime('now')
+        WHERE organization_id = ? AND generation = ?`)
+        .run(outcome.at, error, outcome.at, owner, generation);
+    } else {
+      this.db.prepare(`UPDATE organization_mail_connections SET
+          last_sync_at = ?,
+          last_sync_attempt_at = ?,
+          last_sync_success_at = ?,
+          last_sync_error = '',
+          last_sync_error_at = NULL,
+          updated_at = datetime('now')
+        WHERE organization_id = ? AND generation = ?`)
+        .run(outcome.at, outcome.at, outcome.at, owner, generation);
+    }
   }
 
   /** Remember the deepest one-off backfill this connection has completed. */
@@ -4531,6 +4545,24 @@ export class Repo {
   // ── Dashboard hero (v3) — real unsent-draft stats, no fake capacity ─────
 
   /** Queued drafts awaiting human approval. Scoped like every other dashboard number. */
+  /**
+   * How much correspondence the register's sidebar should show: every inbound
+   * message on a case the acting user may see. Same realm and case-type scope
+   * as every other count on that page.
+   */
+  inboundMessageCount(demo?: number, caseTypes?: string[] | null): number {
+    const scope = this.scopePred("a", caseTypes);
+    const demoSql = demo === undefined ? "" : " AND a.demo = ?";
+    const params: unknown[] = demo === undefined ? [...scope.params] : [demo, ...scope.params];
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM emails e JOIN applicants a ON a.id = e.applicant_id
+          WHERE e.direction = 'in'${demoSql}${scope.sql}`
+      )
+      .get(...params) as { n: number } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
   queuedDraftStats(demo?: number, caseTypes?: string[] | null): { total: number; oldestHours: number | null; greenReady: number; needsEdit: number } {
     const scope = this.scopePred("a", caseTypes);
     const demoSql = demo === undefined ? "" : " AND a.demo = ?";

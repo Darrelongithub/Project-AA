@@ -153,15 +153,21 @@ describe("web: cases, compose, settings slots", () => {
     server = undefined;
   });
 
-  it("the cases page splits the pipeline by stage with counts", async () => {
+  it("the register splits the pipeline by stage with counts", async () => {
     const a = mkCase({ lifecycle: "awaiting_review" });
     const page = await (await fetch(`${base}/cases`, { headers: { cookie: auth.cookie } })).text();
-    expect(page).toContain("Cases");
+    // The redesign keeps the same contract: one screen, every stage reachable,
+    // the case listed, and the stage rail linking to a filtered view.
+    expect(page).toContain("Register");
     expect(page).toContain(a.ref_number);
-    expect(page).toContain('class="tabs"');
+    expect(page).toContain('class="pipe"');
+    expect(page).toContain('href="/cases?stage=awaiting_review"');
+    expect(page).toContain('href="/cases"');
     const filtered = await (await fetch(`${base}/cases?stage=awaiting_review`, { headers: { cookie: auth.cookie } })).text();
     expect(filtered).toContain(a.ref_number);
-    expect(page).toContain('href="/cases"');
+    // A stage the case is NOT in must not list it.
+    const other = await (await fetch(`${base}/cases?stage=completed`, { headers: { cookie: auth.cookie } })).text();
+    expect(other).not.toContain(a.ref_number);
   });
 
   it("the case page keeps every work area", async () => {
