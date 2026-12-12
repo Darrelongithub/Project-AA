@@ -1,3 +1,4 @@
+import { AI_COMMERCE_SCHEMA } from "./ai-commerce-schema";
 /** Durable, tenant-scoped AI, workflow, credit and extraction records. */
 export const AI_SCHEMA_TABLES = `
 CREATE TABLE IF NOT EXISTS workflow_versions (
@@ -276,6 +277,7 @@ CREATE TABLE IF NOT EXISTS extraction_cache (
 `;
 
 export const AI_SCHEMA_INDEXES_AND_TRIGGERS = `
+${AI_COMMERCE_SCHEMA}
 CREATE INDEX IF NOT EXISTS idx_workflow_versions_org_created ON workflow_versions(organization_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_workflow_activations_org_recent ON workflow_activations(organization_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_org_recent ON workflow_runs(organization_id, id DESC);

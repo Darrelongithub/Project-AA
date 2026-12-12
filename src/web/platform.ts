@@ -14,6 +14,7 @@
 import type { Repo } from "../db/repo";
 import type { StaffUser } from "../types";
 import { layout, fmtDate, type Theme } from "./views";
+import { platformUsagePanel } from "./platform-usage";
 import { billingEnforcementMode } from "../billing/policy";
 
 const esc = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -113,6 +114,7 @@ export function platformPage(opts: PlatformPageOptions): string {
       <p class="small muted">Valid for 30 minutes, single use. Hand it to the institution's administrator out of band; they redeem it at <span class="mono">/reset-password</span>. It is not shown again.</p>
     </div>` : ""}
 
+    ${platformUsagePanel(repo.db)}
     <section class="card nopad">
       <div class="card-head"><h2>Institutions</h2><span class="muted small">${organizations.length} registered</span></div>
       <div style="overflow-x:auto">

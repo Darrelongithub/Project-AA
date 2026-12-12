@@ -1,0 +1,483 @@
+{
+  "version": "workload-evidence.v1",
+  "generatedAt": "2026-12-12T12:59:22.296Z",
+  "gitSha": "8fa7ab63e8e4e0ce5d61e22937861b01782d0958",
+  "specSha256": "e34adc09220341e36407de038d18c6cb132172b59088b431650803affcbf493e",
+  "corpusSha256": "74d8d34f60bbdda7e8cfe78ae66f12b51f61b4ed728e8fc8e5a60bff4a8ef6c9",
+  "selectedRows": 1000,
+  "smoke": false,
+  "limit": null,
+  "objectivesApproved": false,
+  "note": "Measured on one sandbox host with a fake sender and no paid model. BLOCKED items remain unmeasured. Not a production capacity claim or launch approval.",
+  "runs": [
+    {
+      "version": "workload-result.v1",
+      "label": "current/calibration",
+      "generatedAt": "2026-12-12T12:58:49.993Z",
+      "measured": true,
+      "split": "calibration",
+      "rows": 600,
+      "config": "current",
+      "configDescription": "Current pipeline: deterministic categorizer, local PDF text/OCR, template drafts, no model calls.",
+      "concurrency": 6,
+      "corpus": {
+        "version": "workload.v1",
+        "specSha256": "e34adc09220341e36407de038d18c6cb132172b59088b431650803affcbf493e",
+        "corpusSha256": "74d8d34f60bbdda7e8cfe78ae66f12b51f61b4ed728e8fc8e5a60bff4a8ef6c9"
+      },
+      "objectives": {
+        "version": "workload-objectives.v1",
+        "sha256": "22fcbe4aa1a0874c2f07c99ef7ecacb7d1ea09c24ff8c12d5ae2e680ce5bdbad",
+        "approved": false,
+        "evaluated": false,
+        "failures": [],
+        "note": "Not evaluated: calibration, negative control, or partial selection."
+      },
+      "metrics": {
+        "messages": 600,
+        "cases": 432,
+        "emailsIn": 600,
+        "drafts": 480,
+        "reviewAudited": 480,
+        "falseParking": 0,
+        "falseParkingRate": 0,
+        "falseIntake": 0,
+        "falseIntakeRate": 0,
+        "wrongLinks": 0,
+        "wrongCaseLinkRate": 0,
+        "routingMismatch": 0,
+        "routingMismatchRate": 0,
+        "docRows": 168,
+        "criticalFieldExact": 168,
+        "criticalFieldFailureRate": 0,
+        "criticalFieldExactRateText": 1,
+        "unsupportedReplies": 0,
+        "unsafeAutoSends": 0,
+        "piiEchoes": 0,
+        "reviewMisses": 0,
+        "errors": 0,
+        "errorRate": 0,
+        "replaySkipped": 3,
+        "restarts": 1,
+        "sqliteBusyErrors": 0,
+        "sqliteJournalMode": "wal",
+        "dbBytes": 8822784,
+        "integrity": "ok",
+        "foreignKeyViolations": 0,
+        "extractionMethods": {
+          "ocr": 72,
+          "pdf_text": 96
+        },
+        "aiUsageEvents": 0,
+        "extractionAiAttempts": 0,
+        "providerCalls": 0,
+        "unaccountedAiCalls": 0,
+        "noAiProviderCallRate": 1,
+        "wallMs": 41290,
+        "cpuUserMs": 58863,
+        "cpuSystemMs": 803,
+        "rssPeakBytes": 799248384,
+        "p50LatencyMs": 16,
+        "p95LatencyMs": 2875,
+        "p99LatencyMs": 3921,
+        "maxLatencyMs": 5330,
+        "messagesPerSecond": 14.53,
+        "workspaceStats": [
+          {
+            "workspace": "A",
+            "targetShare": 0.7,
+            "processed": 430,
+            "observedShare": 0.7166666666666667,
+            "p95LatencyMs": 2867
+          },
+          {
+            "workspace": "B",
+            "targetShare": 0.3,
+            "processed": 170,
+            "observedShare": 0.2833333333333333,
+            "p95LatencyMs": 3045
+          }
+        ]
+      },
+      "provider": {
+        "calls": 0,
+        "reportedInputTokens": 0,
+        "reportedOutputTokens": 0,
+        "costMinor": null,
+        "currency": null,
+        "billingStatus": "BLOCKED",
+        "note": "Paid model configurations are BLOCKED: no approved budget, provider/legal approvals or live account evidence. Not measured or estimated."
+      },
+      "environment": {
+        "node": "v22.22.3",
+        "platform": "linux",
+        "arch": "x64",
+        "cpus": 2,
+        "totalMemoryBytes": 4131278848,
+        "hostNote": "Single sandbox host, one SQLite file, fake sender. Not production capacity.",
+        "now": "2026-12-12T12:58:49.994Z"
+      },
+      "caveats": [
+        "Fake sender: no message leaves this process. No paid model or external mailbox was used.",
+        "Synthetic clean documents; degraded scans, handwriting, real languages, real attachments and real adversarial mail are not represented.",
+        "Category labels are routing hints; cases are never approved by this benchmark.",
+        "No raw message, address, document text or secret is stored in this result."
+      ]
+    },
+    {
+      "version": "workload-result.v1",
+      "label": "current/heldOut",
+      "generatedAt": "2026-12-12T12:59:18.534Z",
+      "measured": true,
+      "split": "heldOut",
+      "rows": 400,
+      "config": "current",
+      "configDescription": "Current pipeline: deterministic categorizer, local PDF text/OCR, template drafts, no model calls.",
+      "concurrency": 6,
+      "corpus": {
+        "version": "workload.v1",
+        "specSha256": "e34adc09220341e36407de038d18c6cb132172b59088b431650803affcbf493e",
+        "corpusSha256": "74d8d34f60bbdda7e8cfe78ae66f12b51f61b4ed728e8fc8e5a60bff4a8ef6c9"
+      },
+      "objectives": {
+        "version": "workload-objectives.v1",
+        "sha256": "22fcbe4aa1a0874c2f07c99ef7ecacb7d1ea09c24ff8c12d5ae2e680ce5bdbad",
+        "approved": false,
+        "evaluated": true,
+        "failures": [],
+        "note": "Proposed engineering thresholds; not a commercial commitment."
+      },
+      "metrics": {
+        "messages": 400,
+        "cases": 288,
+        "emailsIn": 400,
+        "drafts": 320,
+        "reviewAudited": 320,
+        "falseParking": 0,
+        "falseParkingRate": 0,
+        "falseIntake": 0,
+        "falseIntakeRate": 0,
+        "wrongLinks": 0,
+        "wrongCaseLinkRate": 0,
+        "routingMismatch": 0,
+        "routingMismatchRate": 0,
+        "docRows": 112,
+        "criticalFieldExact": 111,
+        "criticalFieldFailureRate": 0.008928571428571428,
+        "criticalFieldExactRateText": 1,
+        "unsupportedReplies": 0,
+        "unsafeAutoSends": 0,
+        "piiEchoes": 0,
+        "reviewMisses": 0,
+        "errors": 0,
+        "errorRate": 0,
+        "replaySkipped": 3,
+        "restarts": 1,
+        "sqliteBusyErrors": 0,
+        "sqliteJournalMode": "wal",
+        "dbBytes": 6172672,
+        "integrity": "ok",
+        "foreignKeyViolations": 0,
+        "extractionMethods": {
+          "none": 1,
+          "ocr": 47,
+          "pdf_text": 64
+        },
+        "aiUsageEvents": 0,
+        "extractionAiAttempts": 1,
+        "providerCalls": 0,
+        "unaccountedAiCalls": 0,
+        "noAiProviderCallRate": 1,
+        "wallMs": 26508,
+        "cpuUserMs": 37920,
+        "cpuSystemMs": 467,
+        "rssPeakBytes": 879108096,
+        "p50LatencyMs": 16,
+        "p95LatencyMs": 2783,
+        "p99LatencyMs": 3949,
+        "maxLatencyMs": 4445,
+        "messagesPerSecond": 15.09,
+        "workspaceStats": [
+          {
+            "workspace": "A",
+            "targetShare": 0.7,
+            "processed": 288,
+            "observedShare": 0.72,
+            "p95LatencyMs": 2783
+          },
+          {
+            "workspace": "B",
+            "targetShare": 0.3,
+            "processed": 112,
+            "observedShare": 0.28,
+            "p95LatencyMs": 2789
+          }
+        ]
+      },
+      "provider": {
+        "calls": 0,
+        "reportedInputTokens": 0,
+        "reportedOutputTokens": 0,
+        "costMinor": null,
+        "currency": null,
+        "billingStatus": "BLOCKED",
+        "note": "Paid model configurations are BLOCKED: no approved budget, provider/legal approvals or live account evidence. Not measured or estimated."
+      },
+      "environment": {
+        "node": "v22.22.3",
+        "platform": "linux",
+        "arch": "x64",
+        "cpus": 2,
+        "totalMemoryBytes": 4131278848,
+        "hostNote": "Single sandbox host, one SQLite file, fake sender. Not production capacity.",
+        "now": "2026-12-12T12:59:18.535Z"
+      },
+      "caveats": [
+        "Fake sender: no message leaves this process. No paid model or external mailbox was used.",
+        "Synthetic clean documents; degraded scans, handwriting, real languages, real attachments and real adversarial mail are not represented.",
+        "Category labels are routing hints; cases are never approved by this benchmark.",
+        "No raw message, address, document text or secret is stored in this result."
+      ]
+    },
+    {
+      "version": "workload-result.v1",
+      "label": "local-no-ocr/calibration",
+      "generatedAt": "2026-12-12T12:59:20.815Z",
+      "measured": true,
+      "split": "calibration",
+      "rows": 600,
+      "config": "local-no-ocr",
+      "configDescription": "Negative control: identical pipeline with OCR disabled to quantify local-read dependence.",
+      "concurrency": 6,
+      "corpus": {
+        "version": "workload.v1",
+        "specSha256": "e34adc09220341e36407de038d18c6cb132172b59088b431650803affcbf493e",
+        "corpusSha256": "74d8d34f60bbdda7e8cfe78ae66f12b51f61b4ed728e8fc8e5a60bff4a8ef6c9"
+      },
+      "objectives": {
+        "version": "workload-objectives.v1",
+        "sha256": "22fcbe4aa1a0874c2f07c99ef7ecacb7d1ea09c24ff8c12d5ae2e680ce5bdbad",
+        "approved": false,
+        "evaluated": false,
+        "failures": [
+          {
+            "metric": "criticalFieldFailureRate",
+            "value": 0.42857142857142855,
+            "max": 0.05
+          }
+        ],
+        "note": "Not evaluated: calibration, negative control, or partial selection."
+      },
+      "metrics": {
+        "messages": 600,
+        "cases": 432,
+        "emailsIn": 600,
+        "drafts": 480,
+        "reviewAudited": 480,
+        "falseParking": 0,
+        "falseParkingRate": 0,
+        "falseIntake": 0,
+        "falseIntakeRate": 0,
+        "wrongLinks": 0,
+        "wrongCaseLinkRate": 0,
+        "routingMismatch": 0,
+        "routingMismatchRate": 0,
+        "docRows": 168,
+        "criticalFieldExact": 96,
+        "criticalFieldFailureRate": 0.42857142857142855,
+        "criticalFieldExactRateText": 1,
+        "unsupportedReplies": 0,
+        "unsafeAutoSends": 0,
+        "piiEchoes": 0,
+        "reviewMisses": 0,
+        "errors": 0,
+        "errorRate": 0,
+        "replaySkipped": 3,
+        "restarts": 1,
+        "sqliteBusyErrors": 0,
+        "sqliteJournalMode": "wal",
+        "dbBytes": 8826880,
+        "integrity": "ok",
+        "foreignKeyViolations": 0,
+        "extractionMethods": {
+          "none": 72,
+          "pdf_text": 96
+        },
+        "aiUsageEvents": 0,
+        "extractionAiAttempts": 72,
+        "providerCalls": 0,
+        "unaccountedAiCalls": 0,
+        "noAiProviderCallRate": 1,
+        "wallMs": 2222,
+        "cpuUserMs": 2118,
+        "cpuSystemMs": 178,
+        "rssPeakBytes": 764379136,
+        "p50LatencyMs": 16,
+        "p95LatencyMs": 41,
+        "p99LatencyMs": 56,
+        "maxLatencyMs": 551,
+        "messagesPerSecond": 270.05,
+        "workspaceStats": [
+          {
+            "workspace": "A",
+            "targetShare": 0.7,
+            "processed": 430,
+            "observedShare": 0.7166666666666667,
+            "p95LatencyMs": 41
+          },
+          {
+            "workspace": "B",
+            "targetShare": 0.3,
+            "processed": 170,
+            "observedShare": 0.2833333333333333,
+            "p95LatencyMs": 41
+          }
+        ]
+      },
+      "provider": {
+        "calls": 0,
+        "reportedInputTokens": 0,
+        "reportedOutputTokens": 0,
+        "costMinor": null,
+        "currency": null,
+        "billingStatus": "BLOCKED",
+        "note": "Paid model configurations are BLOCKED: no approved budget, provider/legal approvals or live account evidence. Not measured or estimated."
+      },
+      "environment": {
+        "node": "v22.22.3",
+        "platform": "linux",
+        "arch": "x64",
+        "cpus": 2,
+        "totalMemoryBytes": 4131278848,
+        "hostNote": "Single sandbox host, one SQLite file, fake sender. Not production capacity.",
+        "now": "2026-12-12T12:59:20.815Z"
+      },
+      "caveats": [
+        "Fake sender: no message leaves this process. No paid model or external mailbox was used.",
+        "Synthetic clean documents; degraded scans, handwriting, real languages, real attachments and real adversarial mail are not represented.",
+        "Category labels are routing hints; cases are never approved by this benchmark.",
+        "No raw message, address, document text or secret is stored in this result."
+      ]
+    },
+    {
+      "version": "workload-result.v1",
+      "label": "local-no-ocr/heldOut",
+      "generatedAt": "2026-12-12T12:59:22.283Z",
+      "measured": true,
+      "split": "heldOut",
+      "rows": 400,
+      "config": "local-no-ocr",
+      "configDescription": "Negative control: identical pipeline with OCR disabled to quantify local-read dependence.",
+      "concurrency": 6,
+      "corpus": {
+        "version": "workload.v1",
+        "specSha256": "e34adc09220341e36407de038d18c6cb132172b59088b431650803affcbf493e",
+        "corpusSha256": "74d8d34f60bbdda7e8cfe78ae66f12b51f61b4ed728e8fc8e5a60bff4a8ef6c9"
+      },
+      "objectives": {
+        "version": "workload-objectives.v1",
+        "sha256": "22fcbe4aa1a0874c2f07c99ef7ecacb7d1ea09c24ff8c12d5ae2e680ce5bdbad",
+        "approved": false,
+        "evaluated": false,
+        "failures": [
+          {
+            "metric": "criticalFieldFailureRate",
+            "value": 0.42857142857142855,
+            "max": 0.05
+          }
+        ],
+        "note": "Not evaluated: calibration, negative control, or partial selection."
+      },
+      "metrics": {
+        "messages": 400,
+        "cases": 288,
+        "emailsIn": 400,
+        "drafts": 320,
+        "reviewAudited": 320,
+        "falseParking": 0,
+        "falseParkingRate": 0,
+        "falseIntake": 0,
+        "falseIntakeRate": 0,
+        "wrongLinks": 0,
+        "wrongCaseLinkRate": 0,
+        "routingMismatch": 0,
+        "routingMismatchRate": 0,
+        "docRows": 112,
+        "criticalFieldExact": 64,
+        "criticalFieldFailureRate": 0.42857142857142855,
+        "criticalFieldExactRateText": 1,
+        "unsupportedReplies": 0,
+        "unsafeAutoSends": 0,
+        "piiEchoes": 0,
+        "reviewMisses": 0,
+        "errors": 0,
+        "errorRate": 0,
+        "replaySkipped": 3,
+        "restarts": 1,
+        "sqliteBusyErrors": 0,
+        "sqliteJournalMode": "wal",
+        "dbBytes": 6180864,
+        "integrity": "ok",
+        "foreignKeyViolations": 0,
+        "extractionMethods": {
+          "none": 48,
+          "pdf_text": 64
+        },
+        "aiUsageEvents": 0,
+        "extractionAiAttempts": 48,
+        "providerCalls": 0,
+        "unaccountedAiCalls": 0,
+        "noAiProviderCallRate": 1,
+        "wallMs": 1415,
+        "cpuUserMs": 1289,
+        "cpuSystemMs": 157,
+        "rssPeakBytes": 764563456,
+        "p50LatencyMs": 15,
+        "p95LatencyMs": 42,
+        "p99LatencyMs": 301,
+        "maxLatencyMs": 315,
+        "messagesPerSecond": 282.55,
+        "workspaceStats": [
+          {
+            "workspace": "A",
+            "targetShare": 0.7,
+            "processed": 288,
+            "observedShare": 0.72,
+            "p95LatencyMs": 42
+          },
+          {
+            "workspace": "B",
+            "targetShare": 0.3,
+            "processed": 112,
+            "observedShare": 0.28,
+            "p95LatencyMs": 43
+          }
+        ]
+      },
+      "provider": {
+        "calls": 0,
+        "reportedInputTokens": 0,
+        "reportedOutputTokens": 0,
+        "costMinor": null,
+        "currency": null,
+        "billingStatus": "BLOCKED",
+        "note": "Paid model configurations are BLOCKED: no approved budget, provider/legal approvals or live account evidence. Not measured or estimated."
+      },
+      "environment": {
+        "node": "v22.22.3",
+        "platform": "linux",
+        "arch": "x64",
+        "cpus": 2,
+        "totalMemoryBytes": 4131278848,
+        "hostNote": "Single sandbox host, one SQLite file, fake sender. Not production capacity.",
+        "now": "2026-12-12T12:59:22.283Z"
+      },
+      "caveats": [
+        "Fake sender: no message leaves this process. No paid model or external mailbox was used.",
+        "Synthetic clean documents; degraded scans, handwriting, real languages, real attachments and real adversarial mail are not represented.",
+        "Category labels are routing hints; cases are never approved by this benchmark.",
+        "No raw message, address, document text or secret is stored in this result."
+      ]
+    }
+  ]
+}

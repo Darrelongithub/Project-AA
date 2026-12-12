@@ -84,8 +84,10 @@ export class AiTopupService {
     const approvedBy = approved && Number.isSafeInteger(input.approvedByStaffId) && (input.approvedByStaffId ?? 0) > 0
       ? input.approvedByStaffId! : null;
     const approvedAt = approved && approvedBy && input.approvedAt ? new Date(input.approvedAt).toISOString() : null;
-    if (paidEnabled && (!approvedBy || !approvedAt || !input.sourceUrl?.trim())) {
-      throw new CreditLedgerError("Paid product activation requires a named owner approver, approval timestamp, and dated price source", "approval_incomplete");
+    if (paidEnabled && (!approvedBy || !approvedAt || Date.parse(approvedAt) > Date.now() || !input.sourceUrl?.trim() ||
+        !/^https:\/\//.test(input.sourceUrl) || input.currency !== "KES" || input.amountMinor <= 0 || input.expiryDays === undefined ||
+        !this.db.prepare("SELECT 1 FROM staff_users WHERE id=? AND active=1 AND demo=0 AND role='admin'").get(approvedBy))) {
+      throw new CreditLedgerError("Paid products require an active approver, timestamp, source URL, KES price and explicit expiry", "approval_incomplete");
     }
     const productKey = cleanKey(input.productKey, "product key");
     const label = input.label.trim().slice(0, 100);
@@ -110,6 +112,16 @@ export class AiTopupService {
       .all(organizationId) as AiCreditProduct[];
   }
 
+  activeProducts(organizationId: number): AiCreditProduct[] {
+    if (!this.flags.paidProductsEnabled || !this.flags.ownerApproved) return [];
+    assertOrganizationId(organizationId);
+    return this.db.prepare(`SELECT * FROM ai_credit_products p WHERE organization_id=? AND paid_enabled=1 AND owner_approved=1
+      AND currency='KES' AND amount_minor>0 AND approved_by_staff_id IS NOT NULL AND approved_at IS NOT NULL AND source_url<>''
+      AND NOT EXISTS(SELECT 1 FROM ai_credit_products newer WHERE newer.organization_id=p.organization_id
+        AND newer.product_key=p.product_key AND newer.pricing_version>p.pricing_version) ORDER BY product_key`)
+      .all(organizationId) as AiCreditProduct[];
+  }
+
   /**
    * SKU, credits, currency and amount come from the approved database product.
    * Only quantity and an idempotency key are caller parameters. The handler
@@ -128,9 +140,9 @@ export class AiTopupService {
     if (!Number.isSafeInteger(input.quantity) || input.quantity < 1 || input.quantity > 1000) throw new CreditLedgerError("Invalid top-up quantity", "invalid_quantity");
     if (!this.flags.paidProductsEnabled || !this.flags.ownerApproved) throw new CreditLedgerError("Prepaid AI top-ups are disabled pending owner-approved commercial terms", "topups_disabled");
     const idempotencyKey = cleanKey(input.idempotencyKey, "idempotency key");
-    const providerReference = cleanKey(input.providerReference ?? `ai_${randomUUID().replace(/-/g, "")}`, "provider reference");
-    const product = this.db.prepare(`SELECT * FROM ai_credit_products WHERE id=? AND organization_id=? AND owner_approved=1 AND paid_enabled=1`)
-      .get(input.productId, input.organizationId) as AiCreditProduct | undefined;
+    const providerReference = cleanKey(input.providerReference ?? `ai-${randomUUID().replace(/-/g, "")}`, "provider reference");
+    if (!/^[A-Za-z0-9_.-]{1,100}$/.test(providerReference)) throw new CreditLedgerError("Invalid reference", "invalid_reference");
+    const product = this.activeProducts(input.organizationId).find(p => p.id === input.productId);
     if (!product) throw new CreditLedgerError("Product is not active for this workspace", "product_not_active");
     const credits = product.credits * input.quantity;
     const amountMinor = product.amount_minor * input.quantity;
