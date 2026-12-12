@@ -34,6 +34,7 @@ export interface CreditBalance {
   used: number;
   refunded: number;
   reversalDebt: number;
+  paymentHold: boolean;
   available: number;
   spendingAllowed: boolean;
   nextExpiryAt: string | null;
@@ -111,7 +112,11 @@ interface CreditLot {
 }
 
 export class AiCreditLedger {
-  constructor(private readonly db: Database.Database, private readonly policy: CreditPolicy) {}
+  constructor(
+    private readonly db: Database.Database,
+    private readonly policy: CreditPolicy,
+    private readonly beforeReserve?: (ledger: AiCreditLedger, org: number, credits: number, now: Date) => string | null,
+  ) {}
 
   private requirePolicy(): void {
     if (!this.policy.approved || !this.policy.allocationOrder) throw new CreditPolicyDisabledError();
@@ -139,6 +144,7 @@ export class AiCreditLedger {
     assertNonNegativeMoney(input.amountMinor ?? 0, input.currency);
     this.assertPolicyCurrency(input.currency);
     const businessKey = safeBusinessKey(input.businessKey);
+    this.requirePolicy();
     const lotKey = safeBusinessKey(`lot:${businessKey}`);
     const expiresAt = input.expiresAt ? isoTime(input.expiresAt, "credit expiry") : null;
     const actor = this.checkedActor(input.actor);
@@ -193,22 +199,26 @@ export class AiCreditLedger {
       throw new CreditLedgerError("Provider verification did not match the server-owned top-up order", "payment_mismatch");
     }
     this.requirePolicy();
-    const order = this.db.prepare(`SELECT o.*,p.expiry_days,p.owner_approved,p.paid_enabled FROM ai_topup_orders o
-      JOIN ai_credit_products p ON p.id=o.product_id AND p.organization_id=o.organization_id
-      WHERE o.id=? AND o.organization_id=? AND o.provider=? AND o.provider_reference=? AND o.amount_minor=?
-        AND o.currency=? AND o.credits=? AND o.status IN ('pending','paid')`)
-      .get(input.orderId, input.organizationId, input.provider, input.orderReference, input.expectedAmountMinor, input.expectedCurrency, input.credits) as {
-        id: number; organization_id: number; status: string; product_id: number; expiry_days: number | null; owner_approved: number; paid_enabled: number;
-      } | undefined;
-    if (!order || order.owner_approved !== 1 || order.paid_enabled !== 1) throw new CreditLedgerError("Top-up order or product is not owner-approved and enabled", "order_mismatch");
-    const businessKey = safeBusinessKey(input.businessKey);
-    const eventId = input.eventId ? safeBusinessKey(input.eventId) : `verify:${input.orderReference}`;
-    const bodyHash = input.bodySha256 ?? "0".repeat(64);
-    if (!/^[a-f0-9]{64}$/i.test(bodyHash)) throw new CreditLedgerError("Invalid payment event digest", "invalid_event_digest");
-    const paidAt = isoTime(input.paidAt ?? new Date(), "verified payment time");
-    const expiresAt = order.expiry_days === null ? null : new Date(Date.parse(paidAt) + order.expiry_days * 86_400_000).toISOString();
-    const actor = this.checkedActor(input.actor ?? { kind: "provider" });
+    if (input.expectedAmountMinor === 0 || input.businessKey !== `topup:${input.provider}:${input.orderReference}` ||
+        input.lotKey !== `topup-lot:${input.provider}:${input.orderReference}`) {
+      throw new CreditLedgerError("Invalid purchase key or amount", "order_mismatch");
+    }
     return this.db.transaction(() => {
+      const order = this.db.prepare(`SELECT o.*,p.expiry_days,p.owner_approved,p.paid_enabled FROM ai_topup_orders o
+        JOIN ai_credit_products p ON p.id=o.product_id AND p.organization_id=o.organization_id
+        WHERE o.id=? AND o.organization_id=? AND o.provider=? AND o.provider_reference=? AND o.amount_minor=?
+          AND o.currency=? AND o.credits=? AND o.status IN ('pending','paid')`)
+        .get(input.orderId, input.organizationId, input.provider, input.orderReference, input.expectedAmountMinor, input.expectedCurrency, input.credits) as {
+          id: number; organization_id: number; status: string; product_id: number; expiry_days: number | null; owner_approved: number; paid_enabled: number;
+        } | undefined;
+      if (!order || order.owner_approved !== 1 || order.paid_enabled !== 1) throw new CreditLedgerError("Top-up order or product is not owner-approved and enabled", "order_mismatch");
+      const businessKey = safeBusinessKey(input.businessKey);
+      const eventId = input.eventId ? safeBusinessKey(input.eventId) : `verify:${input.orderReference}`;
+      const bodyHash = input.bodySha256 ?? "0".repeat(64);
+      if (!/^[a-f0-9]{64}$/i.test(bodyHash)) throw new CreditLedgerError("Invalid payment event digest", "invalid_event_digest");
+      const paidAt = isoTime(input.paidAt ?? new Date(), "verified payment time");
+      const expiresAt = order.expiry_days === null ? null : new Date(Date.parse(paidAt) + order.expiry_days * 86_400_000).toISOString();
+      const actor = this.checkedActor(input.actor ?? { kind: "provider" });
       const priorEvent = this.db.prepare(`SELECT body_sha256,order_id FROM ai_credit_payment_events WHERE provider=? AND provider_event_id=?`)
         .get(input.provider, eventId) as { body_sha256: string; order_id: number | null } | undefined;
       if (priorEvent && (priorEvent.body_sha256 !== bodyHash || priorEvent.order_id !== order.id)) {
@@ -270,8 +280,8 @@ export class AiCreditLedger {
     const operationId = safeBusinessKey(input.operationId);
 
     return this.db.transaction(() => {
-      const operation = this.db.prepare("SELECT organization_id,status FROM ai_operations WHERE operation_id=?")
-        .get(operationId) as { organization_id: number; status: string } | undefined;
+      const operation = this.db.prepare("SELECT organization_id,status,customer_credit_currency,actor_kind,actor_staff_id FROM ai_operations WHERE operation_id=?")
+        .get(operationId) as { organization_id: number; status: string; customer_credit_currency: string; actor_kind: CreditActorKind; actor_staff_id: number | null } | undefined;
       if (!operation || operation.organization_id !== input.organizationId) throw new CreditLedgerError("AI operation is not owned by the authorized organization", "operation_scope_mismatch");
       if (operation.status !== "reserved") throw new CreditLedgerError("Credits can only be reserved before provider dispatch", "operation_not_reservable");
       this.expireReservationsInside(input.organizationId, now);
@@ -284,11 +294,16 @@ export class AiCreditLedger {
         return existing;
       }
 
+      if (operation.customer_credit_currency !== input.currency) throw new CreditLedgerError("Operation currency mismatch", "currency_mismatch");
+      const priceVersion = this.beforeReserve?.(this, input.organizationId, input.credits, new Date(now));
       const lots = this.lots(input.organizationId, now);
       const activeAllocations = this.activeAllocations(input.organizationId, now);
       for (const lot of lots) lot.remaining -= activeAllocations.get(lot.lot_key) ?? 0;
-      const globalReversal = this.globalReversalCredits(input.organizationId);
-      const available = lots.reduce((sum, lot) => sum + Math.max(0, lot.remaining), 0) + globalReversal;
+      // Never net a disputed/negative lot against another purchase or a later allowance.
+      if (lots.some(lot => lot.remaining < 0) || this.globalReversalCredits(input.organizationId) < 0 || this.paymentHold(input.organizationId)) {
+        throw new InsufficientCreditsError(0, input.credits);
+      }
+      const available = lots.reduce((sum, lot) => sum + lot.remaining, 0);
       if (!Number.isSafeInteger(available) || available < input.credits) throw new InsufficientCreditsError(Math.max(0, available), input.credits);
 
       const ordered = this.orderedLots(lots.filter((lot) => lot.remaining > 0));
@@ -321,9 +336,9 @@ export class AiCreditLedger {
         currency: input.currency,
         operationId,
         reservationId,
-        actor: { kind: "system", staffId: null },
+        actor: { kind: operation.actor_kind, staffId: operation.actor_staff_id },
         expiresAt,
-        memoCode: "reservation_opened",
+        memoCode: priceVersion ? `terms:${priceVersion}` : "reservation_opened",
       });
       this.db.prepare("UPDATE ai_operations SET customer_credits_reserved=? WHERE operation_id=? AND organization_id=?")
         .run(input.credits, operationId, input.organizationId);
@@ -347,6 +362,8 @@ export class AiCreditLedger {
       }
       if (reservation.status !== "active") throw new CreditLedgerError(`Cannot settle a ${reservation.status} reservation`, "reservation_not_active");
 
+      const origin = this.db.prepare(`SELECT actor_kind,actor_staff_id FROM ai_credit_ledger WHERE organization_id=?
+        AND reservation_id=? AND entry_type='reserve'`).get(input.organizationId, reservation.id) as { actor_kind: CreditActorKind; actor_staff_id: number | null };
       const allocations = this.db.prepare(`SELECT lot_key,credits FROM ai_credit_reservation_allocations
         WHERE reservation_id=? ORDER BY allocation_order,id`).all(reservation.id) as Array<{ lot_key: string; credits: number }>;
       let remaining = requested;
@@ -366,7 +383,7 @@ export class AiCreditLedger {
             currency: input.currency,
             operationId: reservation.operation_id,
             reservationId: reservation.id,
-            actor: { kind: "system", staffId: null },
+            actor: { kind: origin.actor_kind, staffId: origin.actor_staff_id },
             memoCode: "successful_task",
           });
           remaining -= amount;
@@ -449,131 +466,90 @@ export class AiCreditLedger {
     }).immediate();
   }
 
-  /** Record a verified refund as a new credit lot; never edit the original settlement. */
+  /** Return a task correction to its original lots (and expiries), in allocation
+   * order. This is not a cash refund. Retries cannot extend an allowance. */
   refundSettled(input: { organizationId: number; businessKey: string; operationId: string; credits: number; currency: string; actor?: CreditActor }): void {
-    assertOrganizationId(input.organizationId);
-    assertPositiveCredits(input.credits);
-    assertNonNegativeMoney(0, input.currency);
-    this.assertPolicyCurrency(input.currency);
+    const { organizationId, operationId, credits, currency } = input;
+    assertOrganizationId(organizationId);
+    assertPositiveCredits(credits);
+    this.assertPolicyCurrency(currency);
     const actor = this.checkedActor(input.actor ?? { kind: "system" });
-    const businessKey = safeBusinessKey(input.businessKey);
+    const prefix = `task-refund:${createHash("sha256").update(safeBusinessKey(input.businessKey)).digest("hex")}:`;
     this.db.transaction(() => {
-      const settled = this.db.prepare(`SELECT COALESCE(SUM(credits_amount),0) AS n FROM ai_credit_ledger
-        WHERE organization_id=? AND operation_id=? AND entry_type='settle'`).get(input.organizationId, input.operationId) as { n: number };
-      const alreadyRefunded = this.db.prepare(`SELECT COALESCE(SUM(credits_amount),0) AS n FROM ai_credit_ledger
-        WHERE organization_id=? AND operation_id=? AND entry_type='refund'`).get(input.organizationId, input.operationId) as { n: number };
-      if (input.credits > settled.n - alreadyRefunded.n) throw new CreditLedgerError("Refund exceeds net settled credits", "refund_exceeds_settlement");
-      const sourceLot = this.db.prepare(`SELECT l.lot_key,g.expires_at FROM ai_credit_ledger l
+      const replay = this.db.prepare(`SELECT operation_id,currency,SUM(credits_amount) AS n FROM ai_credit_ledger
+        WHERE organization_id=? AND entry_type='refund' AND substr(business_key,1,?)=? GROUP BY operation_id,currency`)
+        .get(organizationId, prefix.length, prefix) as { operation_id: string; currency: string; n: number } | undefined;
+      if (replay) {
+        if (replay.operation_id !== operationId || replay.n !== credits || replay.currency !== currency) {
+          throw new CreditLedgerError("Task refund key was reused", "refund_conflict");
+        }
+        return;
+      }
+      const rows = this.db.prepare(`SELECT l.id,l.lot_key,l.credits_amount,l.source_type,g.expires_at FROM ai_credit_ledger l
         JOIN ai_credit_ledger g ON g.organization_id=l.organization_id AND g.lot_key=l.lot_key
-          AND g.entry_type IN ('grant','purchase','refund')
-        WHERE l.organization_id=? AND l.operation_id=? AND l.entry_type='settle' ORDER BY l.id LIMIT 1`)
-        .get(input.organizationId, input.operationId) as { lot_key: string; expires_at: string | null } | undefined;
-      if (!sourceLot) throw new CreditLedgerError("No settled operation can be refunded", "settlement_not_found");
-      this.insertLedger({
-        organizationId: input.organizationId,
-        businessKey,
-        entryType: "refund",
-        sourceType: "refund",
-        lotKey: safeBusinessKey(`refund-lot:${businessKey}`),
-        creditsAmount: input.credits,
-        creditsDelta: input.credits,
-        amountMinor: 0,
-        currency: input.currency,
-        operationId: input.operationId,
-        actor,
-        expiresAt: sourceLot.expires_at,
-        memoCode: "task_credit_refund",
-      });
+          AND (g.entry_type IN ('grant','purchase') OR (g.entry_type='refund' AND g.source_type='refund' AND g.memo_code='task_credit_refund'))
+        WHERE l.organization_id=? AND l.operation_id=? AND l.entry_type='settle' AND l.currency=? ORDER BY l.id`)
+        .all(organizationId, operationId, currency) as Array<{ id: number; lot_key: string; credits_amount: number; source_type: CreditSourceType; expires_at: string | null }>;
+      let skip = (this.db.prepare(`SELECT COALESCE(SUM(credits_amount),0) AS n FROM ai_credit_ledger
+        WHERE organization_id=? AND operation_id=? AND entry_type='refund'`).get(organizationId, operationId) as { n: number }).n;
+      let remaining = credits;
+      for (const row of rows) {
+        const take = Math.min(remaining, Math.max(0, row.credits_amount - skip));
+        skip = Math.max(0, skip - row.credits_amount);
+        if (take) this.insertLedger({ organizationId, operationId, currency, actor, businessKey: `${prefix}${row.id}`,
+          entryType: "refund", sourceType: row.source_type, lotKey: row.lot_key, creditsAmount: take, creditsDelta: take,
+          amountMinor: 0, expiresAt: row.expires_at, memoCode: "task_correction" });
+        remaining -= take;
+      }
+      if (remaining) throw new CreditLedgerError("Refund exceeds net settled credits", "refund_exceeds_settlement");
     }).immediate();
   }
 
-  /**
-   * Reverse a purchased credit pack after provider refund/chargeback. Unspent
-   * valid credits are reversed; consumed credits become a negative, non-expiring
-   * balance, which prevents further AI spending until an explicit owner journal.
-   */
-  reversePurchase(input: { organizationId: number; purchaseBusinessKey: string; businessKey: string; currency: string; providerReference: string; reasonCode: string }): { reversed: number; debt: number } {
-    assertOrganizationId(input.organizationId);
-    assertNonNegativeMoney(0, input.currency);
-    this.assertPolicyCurrency(input.currency);
+  /** One reversal per verified external adjustment, applied ONLY to that
+   * purchase lot. Cumulative integer rounding is independent of event order.
+   * A negative lot never expires, even when a reserved task settles later. */
+  reversePurchase(input: {
+    organizationId: number; purchaseBusinessKey: string; businessKey: string; currency: string;
+    providerReference: string; reasonCode: string; amountMinor?: number;
+  }): { reversed: number; debt: number } {
+    const { organizationId, currency, providerReference } = input;
+    assertOrganizationId(organizationId);
+    this.assertPolicyCurrency(currency);
     const businessKey = safeBusinessKey(input.businessKey);
-    const reasonCode = safeBusinessKey(input.reasonCode).slice(0, 80);
+    const reason = safeBusinessKey(input.reasonCode).slice(0, 80);
     return this.db.transaction(() => {
-      const purchase = this.db.prepare(`SELECT lot_key,credits_amount,currency FROM ai_credit_ledger
-        WHERE organization_id=? AND business_key=? AND entry_type='purchase'`).get(input.organizationId, input.purchaseBusinessKey) as {
-          lot_key: string; credits_amount: number; currency: string;
+      const purchase = this.db.prepare(`SELECT lot_key,credits_amount,amount_minor FROM ai_credit_ledger
+        WHERE organization_id=? AND business_key=? AND provider_reference=? AND currency=? AND entry_type='purchase'`)
+        .get(organizationId, input.purchaseBusinessKey, providerReference, currency) as {
+          lot_key: string; credits_amount: number; amount_minor: number;
         } | undefined;
       if (!purchase) throw new CreditLedgerError("Purchased credit grant not found", "purchase_not_found");
-      if (purchase.currency !== input.currency) throw new CreditLedgerError("Reversal currency differs from the purchase currency", "currency_mismatch");
-      const previous = this.db.prepare(`SELECT id FROM ai_credit_ledger WHERE organization_id=? AND business_key=?`)
-        .get(input.organizationId, businessKey) as { id: number } | undefined;
-      if (previous) {
-        const rows = this.db.prepare(`SELECT business_key,credits_delta FROM ai_credit_ledger WHERE organization_id=? AND business_key LIKE ?`)
-          .all(input.organizationId, `${businessKey}:%`) as Array<{ business_key: string; credits_delta: number }>;
-        return {
-          reversed: rows.filter((row) => row.business_key.endsWith(":unused")).reduce((sum, row) => sum + Math.abs(row.credits_delta), 0),
-          debt: rows.filter((row) => row.business_key.endsWith(":debt")).reduce((sum, row) => sum + Math.abs(row.credits_delta), 0),
-        };
+      const amountMinor = input.amountMinor ?? purchase.amount_minor;
+      assertNonNegativeMoney(amountMinor, currency);
+      if (amountMinor < 1) throw new CreditLedgerError("Invalid reversal amount", "invalid_money");
+      const prior = this.db.prepare(`SELECT provider_reference,amount_minor,memo_code,credits_delta FROM ai_credit_ledger
+        WHERE organization_id=? AND business_key=? AND entry_type='reversal'`).get(organizationId, businessKey) as {
+          provider_reference: string; amount_minor: number; memo_code: string; credits_delta: number;
+        } | undefined;
+      if (prior && (prior.provider_reference !== providerReference || prior.amount_minor !== amountMinor || prior.memo_code !== reason)) {
+        throw new CreditLedgerError("Reversal key was reused", "reversal_conflict");
       }
-      const settled = this.db.prepare(`SELECT COALESCE(SUM(credits_amount),0) AS n FROM ai_credit_ledger
-        WHERE organization_id=? AND lot_key=? AND entry_type='settle'`).get(input.organizationId, purchase.lot_key) as { n: number };
-      const refunded = this.db.prepare(`SELECT COALESCE(SUM(credits_amount),0) AS n FROM ai_credit_ledger
-        WHERE organization_id=? AND lot_key=? AND entry_type='refund'`).get(input.organizationId, purchase.lot_key) as { n: number };
-      const lot = this.lots(input.organizationId, new Date().toISOString()).find((entry) => entry.lot_key === purchase.lot_key);
-      const spendable = Math.max(0, lot?.remaining ?? 0);
-      const consumed = Math.max(0, Math.min(purchase.credits_amount, settled.n - refunded.n));
-      const reversed = Math.min(purchase.credits_amount, spendable);
-      // Consumed credits become a separately recorded negative balance. They
-      // are not erased merely because the unused lot was also reversed.
-      const debt = consumed;
-      // The base marker makes a replay idempotent even when both the unused
-      // portion and consumed-credit debt are zero. Corrections append a new
-      // reversal with a new business key; no entry is edited.
-      this.insertLedger({
-        organizationId: input.organizationId,
-        businessKey,
-        entryType: "reversal",
-        sourceType: "purchased",
-        lotKey: null,
-        creditsAmount: 0,
-        creditsDelta: 0,
-        amountMinor: 0,
-        currency: input.currency,
-        providerReference: input.providerReference,
-        actor: { kind: "provider", staffId: null },
-        memoCode: reasonCode,
-      });
-      // The spendable balance is reduced in its own lot; consumed portion is
-      // posted globally so expiry of the original lot cannot erase debt.
-      if (reversed > 0) this.insertLedger({
-        organizationId: input.organizationId,
-        businessKey: `${businessKey}:unused`,
-        entryType: "reversal",
-        sourceType: "purchased",
-        lotKey: purchase.lot_key,
-        creditsAmount: reversed,
-        creditsDelta: -reversed,
-        amountMinor: 0,
-        currency: input.currency,
-        providerReference: input.providerReference,
-        actor: { kind: "provider", staffId: null },
-        memoCode: reasonCode,
-      });
-      if (debt > 0) this.insertLedger({
-        organizationId: input.organizationId,
-        businessKey: `${businessKey}:debt`,
-        entryType: "reversal",
-        sourceType: "purchased",
-        lotKey: null,
-        creditsAmount: debt,
-        creditsDelta: -debt,
-        amountMinor: 0,
-        currency: input.currency,
-        providerReference: input.providerReference,
-        actor: { kind: "provider", staffId: null },
-        memoCode: `${reasonCode}_consumed_credit_debt`,
-      });
-      return { reversed, debt };
+      const totals = this.db.prepare(`SELECT
+          COALESCE(SUM(CASE WHEN entry_type='reversal' THEN amount_minor END),0) AS money,
+          COALESCE(SUM(CASE WHEN entry_type='reversal' THEN credits_amount END),0) AS units,
+          COALESCE(SUM(CASE WHEN entry_type='reversal' THEN credits_amount+credits_delta END),0) AS retired,
+          COALESCE(SUM(CASE WHEN entry_type='expiry' THEN credits_amount END),0) AS expired,
+          SUM(credits_delta) AS remaining
+        FROM ai_credit_ledger WHERE organization_id=? AND lot_key=?`)
+        .get(organizationId, purchase.lot_key) as { money: number; units: number; retired: number; expired: number; remaining: number };
+      if (prior) return { reversed: Math.abs(prior.credits_delta), debt: Math.max(0, -totals.remaining) };
+      if (amountMinor > purchase.amount_minor - totals.money) throw new CreditLedgerError("Excess reversal", "refund_exceeds_purchase");
+      const units = Number(BigInt(purchase.credits_amount) * BigInt(totals.money + amountMinor) / BigInt(purchase.amount_minor)) - totals.units;
+      // Expiry removed these units already. Never turn unused expired units into debt.
+      const reversed = units - Math.min(units, Math.max(0, totals.expired - totals.retired));
+      this.insertLedger({ organizationId, businessKey, entryType: "reversal", sourceType: "purchased", lotKey: purchase.lot_key,
+        creditsAmount: units, creditsDelta: -reversed, amountMinor, currency, providerReference, actor: { kind: "provider" }, memoCode: reason });
+      return { reversed, debt: Math.max(0, reversed - totals.remaining) };
     }).immediate();
   }
 
@@ -634,7 +610,7 @@ export class AiCreditLedger {
     const activeAllocations = this.activeAllocations(organizationId, at);
     const remainingByLot = new Map(lots.map((lot) => [lot.lot_key, Math.max(0, lot.remaining - (activeAllocations.get(lot.lot_key) ?? 0))]));
     const lotMetadata = this.db.prepare(`SELECT lot_key,source_type,expires_at,credits_amount FROM ai_credit_ledger
-      WHERE organization_id=? AND lot_key IS NOT NULL AND entry_type IN ('grant','purchase','refund') ORDER BY id`).all(organizationId) as Array<{
+      WHERE organization_id=? AND lot_key IS NOT NULL AND (entry_type IN ('grant','purchase') OR (entry_type='refund' AND memo_code='task_credit_refund')) ORDER BY id`).all(organizationId) as Array<{
         lot_key: string; source_type: CreditSourceType; expires_at: string | null; credits_amount: number;
       }>;
     let includedGranted = 0;
@@ -654,9 +630,15 @@ export class AiCreditLedger {
     const reserved = this.activeReservationCredits(organizationId, at);
     const settled = this.sumLedger(organizationId, "settle");
     const refunded = this.sumLedger(organizationId, "refund");
-    const reversalDebt = Math.max(0, -this.globalReversalCredits(organizationId));
+    const reversalDebt = Math.max(0, -this.globalReversalCredits(organizationId)) +
+      lots.reduce((sum, lot) => sum + Math.max(0, -lot.remaining), 0);
+    const paymentHold = this.paymentHold(organizationId) || lots.some(lot =>
+      (activeAllocations.get(lot.lot_key) ?? 0) > Math.max(0, lot.remaining));
     const unreservedLots = [...remainingByLot.values()].reduce((sum, amount) => sum + amount, 0);
-    const available = unreservedLots + this.globalReversalCredits(organizationId);
+    const available = reversalDebt ? -reversalDebt : paymentHold ? 0 : unreservedLots;
+    if (![includedGranted, purchasedGranted, reserved, settled, refunded, available].every(Number.isSafeInteger)) {
+      throw new CreditLedgerError("Balance exceeds supported range", "invalid_credits");
+    }
     return {
       organizationId,
       currency: this.policy.currency,
@@ -668,6 +650,7 @@ export class AiCreditLedger {
       used: Math.max(0, settled - refunded),
       refunded,
       reversalDebt,
+      paymentHold,
       available,
       spendingAllowed: this.policy.approved && Boolean(this.policy.allocationOrder) && available > 0,
       nextExpiryAt,
@@ -686,6 +669,7 @@ export class AiCreditLedger {
   private checkedActor(actor: CreditActor): CreditActor {
     if (!(["staff", "workflow", "system", "provider"] as CreditActorKind[]).includes(actor.kind)) throw new CreditLedgerError("Invalid credit actor", "invalid_actor");
     if (actor.kind === "staff" && (!Number.isSafeInteger(actor.staffId) || (actor.staffId ?? 0) < 1)) throw new CreditLedgerError("Staff credit actions require an attributed staff id", "invalid_actor");
+    if (actor.kind !== "staff" && actor.staffId != null) throw new CreditLedgerError("Automatic actions cannot be attributed to staff", "invalid_actor");
     return actor;
   }
 
@@ -706,6 +690,12 @@ export class AiCreditLedger {
           : input.creditsDelta === 0;
     if (!validSign || input.creditsAmount < 0 || !Number.isSafeInteger(input.creditsAmount)) throw new CreditLedgerError("Ledger entry does not match its declared semantics", "invalid_ledger_semantics");
     const actor = this.checkedActor(input.actor);
+    if (actor.kind === "staff" && !this.db.prepare("SELECT 1 FROM staff_users WHERE id=? AND organization_id=?").get(actor.staffId, input.organizationId)) {
+      throw new CreditLedgerError("Credit actor belongs to another workspace", "invalid_actor");
+    }
+    if (this.db.prepare("SELECT 1 FROM ai_credit_ledger WHERE organization_id=? AND currency<>? LIMIT 1").get(input.organizationId, input.currency)) {
+      throw new CreditLedgerError("Workspace ledger currency cannot change", "currency_mismatch");
+    }
     const businessKey = safeBusinessKey(input.businessKey);
     if (input.lotKey !== null) safeBusinessKey(input.lotKey);
     this.db.prepare(`INSERT INTO ai_credit_ledger
@@ -746,6 +736,13 @@ export class AiCreditLedger {
     const row = this.db.prepare(`SELECT COALESCE(SUM(credits_reserved-credits_settled),0) AS n FROM ai_credit_reservations
       WHERE organization_id=? AND status IN ('active','uncertain')`).get(organizationId) as { n: number };
     return Number(row.n);
+  }
+
+  private paymentHold(organizationId: number): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM ai_topup_orders o WHERE organization_id=? AND
+      (o.status='needs_review' OR EXISTS(SELECT 1 FROM ai_topup_cases c WHERE c.order_id=o.id AND c.status='open')
+        OR EXISTS(SELECT 1 FROM ai_credit_payment_events e WHERE e.order_id=o.id AND e.status IN ('received','failed')
+          AND (e.provider_event_id LIKE 'notice:refund.%' OR e.provider_event_id LIKE 'notice:charge.dispute.%'))) LIMIT 1`).get(organizationId);
   }
 
   private globalReversalCredits(organizationId: number): number {

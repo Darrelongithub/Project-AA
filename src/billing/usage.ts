@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { mailboxAllowance } from "./mailbox-meter";
 import { PlanLimitExceededError, SUBSCRIPTION_PLAN, type PlanLimitKey, type PlanUsage } from "./plans";
 
 export interface PlanUsageSnapshot {
@@ -18,12 +19,7 @@ function assertOrganizationId(organizationId: number): void {
   if (!Number.isSafeInteger(organizationId) || organizationId < 1) throw new Error("Invalid organization id for plan usage");
 }
 
-/**
- * Tenant-scoped usage. A mailbox row is a tenant's assignment to the current
- * connector; credentials themselves remain in the app's secret store. The
- * connection table is intentionally small so it can be replaced by Agent 1's
- * organization-scoped connector interface without changing plan metering.
- */
+/** Tenant-scoped usage; legacy mailbox assignments are export compatibility only. */
 export function getPlanUsage(db: Database.Database, organizationId: number, now = new Date()): PlanUsageSnapshot {
   assertOrganizationId(organizationId);
   const monthStart = utcMonthStart(now);
@@ -33,7 +29,7 @@ export function getPlanUsage(db: Database.Database, organizationId: number, now 
   };
   const used: PlanUsage = {
     staff: count("SELECT COUNT(*) AS n FROM staff_users WHERE COALESCE(organization_id,1)=? AND COALESCE(demo,0)=0 AND active=1", organizationId),
-    mailboxConnections: count("SELECT COUNT(*) AS n FROM organization_mailbox_connections WHERE organization_id=? AND active=1", organizationId),
+    mailboxConnections: mailboxAllowance(db, organizationId).used,
     monthlyCases: count("SELECT COUNT(*) AS n FROM applicants WHERE COALESCE(organization_id,1)=? AND demo=0 AND datetime(created_at)>=datetime(?)", organizationId, monthStart),
     storageBytes: count(`SELECT COALESCE(SUM(i.byte_size),0) AS n FROM inbound_attachments i
       WHERE i.organization_id=? AND (i.applicant_id IS NULL OR COALESCE((SELECT a.demo FROM applicants a WHERE a.id=i.applicant_id),0)=0)`, organizationId),
@@ -71,9 +67,7 @@ function normalizedMailboxAddress(mailboxAddress: string): string {
 export function assertMailboxConnectionCapacity(db: Database.Database, organizationId: number, mailboxAddress: string): void {
   assertOrganizationId(organizationId);
   const address = normalizedMailboxAddress(mailboxAddress);
-  const existing = db.prepare(`SELECT active FROM organization_mailbox_connections WHERE organization_id=? AND mailbox_address=?`)
-    .get(organizationId, address) as { active: number } | undefined;
-  if (existing?.active === 1 || !enforcePlanLimits()) return;
+  if (!enforcePlanLimits() || mailboxAllowance(db, organizationId).includes(address)) return;
   assertPlanCapacity(db, organizationId, "mailboxConnections");
 }
 
@@ -82,6 +76,7 @@ export function recordMailboxConnection(db: Database.Database, organizationId: n
   assertOrganizationId(organizationId);
   const address = normalizedMailboxAddress(mailboxAddress);
   db.transaction(() => {
+    assertMailboxConnectionCapacity(db, organizationId, address);
     const existing = db.prepare(`SELECT active FROM organization_mailbox_connections WHERE organization_id=? AND mailbox_address=?`)
       .get(organizationId, address) as { active: number } | undefined;
     if (existing?.active === 1) {
@@ -89,7 +84,6 @@ export function recordMailboxConnection(db: Database.Database, organizationId: n
         WHERE organization_id=? AND mailbox_address=?`).run(organizationId, address);
       return;
     }
-    if (enforcePlanLimits()) assertPlanCapacity(db, organizationId, "mailboxConnections");
     if (existing) {
       db.prepare(`UPDATE organization_mailbox_connections SET active=1, connected_at=datetime('now')
         WHERE organization_id=? AND mailbox_address=?`).run(organizationId, address);

@@ -14,6 +14,7 @@ export interface PaystackAuthorization {
   exp_year?: string;
 }
 export interface PaystackTransaction {
+  domain?: string;
   id: number;
   reference: string;
   status: string;
@@ -94,6 +95,7 @@ export class PaystackClient {
         : Number.NaN;
     const transaction: PaystackTransaction = {
       id,
+      ...(asString(data.domain) ? { domain: String(data.domain) } : {}),
       reference: asString(data.reference) ?? "",
       status: asString(data.status) ?? "",
       amount: typeof data.amount === "number" ? data.amount : Number.NaN,
@@ -121,6 +123,19 @@ export class PaystackClient {
       throw new PaystackError("Paystack verification response did not match the reference", "verification_mismatch");
     }
     return transaction;
+  }
+
+  /** Read-only, transaction-scoped provider truth. Signed webhooks are wakeups,
+   * not balance deltas (refund_reference can be null). Never accept a partial page. */
+  async listAdjustments(kind: "refund" | "dispute", transactionId: number): Promise<Record<string, unknown>[]> {
+    if (!Number.isSafeInteger(transactionId) || transactionId < 1) throw new PaystackError("Invalid payment id", "invalid_reference");
+    const json = await this.request("GET", `/${kind}?transaction=${transactionId}&perPage=100`);
+    const meta = asRecord(json.meta);
+    if (!Array.isArray(json.data) || json.data.length >= 100 || Number(meta.pageCount) > 1 ||
+        (meta.total != null && Number(meta.total) !== json.data.length)) {
+      throw new PaystackError("Adjustment list incomplete; needs review", "adjustment_list_incomplete");
+    }
+    return json.data.map(asRecord);
   }
 
   async chargeAuthorization(input: { email: string; authorizationCode: string; amountMinor: number; reference: string }): Promise<void> {

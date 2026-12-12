@@ -55,6 +55,7 @@ import { senderDeliversFor, type PipelineContext } from "./adapters";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
+import { admitProcessing } from "../billing/processing";
 import { assertPlanCapacity, enforcePlanLimits } from "../billing/usage";
 import { storeInboundAttachments, associateInboundAttachments } from "../intake/attachments";
 
@@ -237,6 +238,7 @@ async function processEmailInner(
   if (mode === "observe" && entitlement.decision !== "full_access") {
     billingRepo.recordAudit(tenantId, "system", "billing_pipeline_observed", `intake would be blocked (${entitlement.reason})`);
   }
+  admitProcessing(repo.db, tenantId, email.id, email.attachments?.length ?? 0);
   // Which tenant this message belongs to: declared by the connector/portal
   // (bound at the connector boundary), else resolved from the recipient.
   const intakeOrganizationId = tenantId;
@@ -462,7 +464,7 @@ async function processEmailInner(
     // The lookup/create and quota read share one IMMEDIATE transaction. If a
     // concurrent message wins the last slot, this applicant insert rolls back.
     if (enforcePlanLimits() && resolved.isNew) {
-      assertPlanCapacity(repo.db, intakeOrganizationId, "monthlyCases", 1);
+      assertPlanCapacity(repo.db, intakeOrganizationId, "monthlyCases", 0); // resolved.isNew was just inserted in this transaction
     }
     // Store and associate originals atomically with identity/quota resolution.
     // Parked messages consume neither case storage nor attachment allowance;

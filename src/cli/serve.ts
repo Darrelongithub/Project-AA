@@ -34,6 +34,7 @@ import {
 import { createApp, runEscalationSweep } from "../web/server";
 import { onceAtATime } from "../util/once";
 import { log, logField } from "../util/log";
+import { runCreditSweep } from "../billing/credit-maintenance";
 import { runBillingSweep } from "../billing/service";
 import { describeFinding, preflight } from "../util/preflight";
 
@@ -263,6 +264,10 @@ async function main(): Promise<void> {
   if (!restoreDrill) {
     runBilling();
     setInterval(runBilling, 60_000);
+    const creditSweep = onceAtATime(async () => { await runCreditSweep(repo.db); });
+    const runCredits = () => { void creditSweep().catch(() => log("AI credit sweep failed; inspect open holds", "error")); };
+    runCredits();
+    setInterval(runCredits, 60_000);
   } else {
     log("serve: restore drill — billing sweep disabled");
   }

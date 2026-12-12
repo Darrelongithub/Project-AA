@@ -1,4 +1,5 @@
 import type { Express, Request, Response } from "express";
+import { mountTopupRoutes, topupHistory } from "./credit-usage";
 import { BillingRepository } from "../db/billing";
 import type { Repo } from "../db/repo";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
@@ -49,6 +50,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     });
   };
 
+  mountTopupRoutes(app, repo);
   app.post("/billing/card-setup", requireRole("admin"), csrfCheck, async (req, res) => {
     noStore(res);
     try {
@@ -209,7 +211,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
         : state === "exhausted" ? `<span class="badge b-red">Limit reached</span>` : "";
       return `<div class="plan-usage-row"><div><b>${escapeHtml(PLAN_LIMIT_LABELS[key])}</b><span>${escapeHtml(usedLabel)} / ${escapeHtml(formatPlanLimit(key))}${key === "monthlyCases" || key === "monthlyAiCalls" ? " this month" : ""}</span>${warning}</div><progress aria-label="${escapeHtml(PLAN_LIMIT_LABELS[key])}" max="${limit}" value="${Math.min(used, limit)}"></progress></div>`;
     }).join("");
-    const usagePanel = `<section class="card plan-usage"><div class="card-head"><h2>Plan usage</h2><span class="badge b-gray">${escapeHtml(SUBSCRIPTION_PLAN.code)}</span></div><div class="billing-card-body"><p class="small muted">Provisional pilot allowances — not measured capacity. Counts are tenant-scoped. AI usage counts provider requests; review provider invoices and observed file storage before treating these as cost estimates.</p>${usageRows}<p class="small muted">Limits: ${escapeHtml(SUBSCRIPTION_PLAN.allowancesStatus.replaceAll("_", " "))}. Contact support or resolve usage before a limit is reached.</p></div></section>`;
+    const usagePanel = `<section class="card plan-usage"><div class="card-head"><h2>Plan usage</h2><span class="badge b-gray">${escapeHtml(SUBSCRIPTION_PLAN.code)}</span></div><div class="billing-card-body"><p class="small muted">Provisional pilot allowances — not measured capacity. Counts are tenant-scoped. AI usage counts provider requests; review provider invoices and observed file storage before treating these as cost estimates.</p>${usageRows}<p class="small muted">Limits: ${escapeHtml(SUBSCRIPTION_PLAN.allowancesStatus.replaceAll("_", " "))}. Monthly usage resets at 00:00 UTC on the first of each calendar month, not on renewal. <a href="/ai-usage">AI usage and prepaid credits</a> · automatic overage off.</p>${topupHistory(repo, organizationId(req))}</div></section>`;
     const trialEnd = fmtDate(row.trial_ends_at);
     const paidThrough = fmtDate(row.current_period_end);
     const canCancel = isAdmin && !row.cancel_at_period_end && ["trialing", "payment_pending", "active", "payment_failed"].includes(row.status);

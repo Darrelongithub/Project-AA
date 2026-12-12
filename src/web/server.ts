@@ -13,6 +13,7 @@ import express, { type Express, type NextFunction, type Request, type RequestHan
 import { Repo } from "../db/repo";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
+import { workspaceCreditUsage } from "./credit-usage";
 import { mountBillingRoutes } from "./billing-routes";
 import type { PipelineContext } from "../pipeline/adapters";
 import { buildAdapters, senderDeliversFor } from "../pipeline/adapters";
@@ -2048,11 +2049,13 @@ export function createApp(deps: WebDeps): Express {
   );
 
   app.get("/ai-usage", requireLogin, requireRole("admin"), (req, res) => {
-    const orgId = ownOrganizationId(req);
+    setNoStore(res);
+    const orgId = req.staff!.organization_id;
+    if (!orgId || req.staff!.demo || repo.getStaff(req.staff!.id)?.organization_id !== orgId) return res.sendStatus(403);
     const runtime = ctx.adapters.aiRuntime;
     const balance = runtime?.credits.balance(orgId) ?? {
       currency: "XXX", available: 0, reserved: 0, used: 0, includedRemaining: 0, purchasedRemaining: 0,
-      reversalDebt: 0, nextExpiryAt: null, spendingAllowed: false,
+      reversalDebt: 0, paymentHold: false, nextExpiryAt: null, spendingAllowed: false,
     };
     const utcNow = new Date();
     const dayStart = new Date(Date.UTC(utcNow.getUTCFullYear(), utcNow.getUTCMonth(), utcNow.getUTCDate())).toISOString();
@@ -2074,6 +2077,7 @@ export function createApp(deps: WebDeps): Express {
       disabledReason: providerReady ? null : runtime?.config.disabledReason ?? (runtime ? "provider_credentials_missing" : "policy_not_configured"),
       currency: balance.currency,
       creditBalance: balance,
+      commerce: workspaceCreditUsage(repo, orgId, req.staff!.id, runtime, utcNow),
       monthlyRequests: planUsage.used.monthlyAiCalls,
       monthlyLimit: enforcePlanLimits() ? planUsage.limits.monthlyAiCalls : null,
       dailyRequests,
@@ -2109,6 +2113,7 @@ export function createApp(deps: WebDeps): Express {
       disabledReason,
       activeVersion: active?.version ?? null,
       requestKey: retryKey,
+      creditPrice: taskPolicy?.customerCredits,
       references: workflowReferencesFor(orgId),
       versions: versions.listVersions(orgId, 30),
       ...(message ? { message } : {}),

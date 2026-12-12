@@ -3,6 +3,7 @@ import { BillingRepository, type BillingCheckoutAttempt } from "../db/billing";
 import type { Repo } from "../db/repo";
 import { decryptBillingSecret, encryptBillingSecret } from "./crypto";
 import { PaystackClient, PaystackError, type PaystackTransaction } from "./paystack";
+import { routeSignedTopup } from "./topup-reconciliation";
 import { log } from "../util/log";
 import { billingAccess } from "./policy";
 import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN } from "./plans";
@@ -285,6 +286,8 @@ export async function handlePaystackWebhook(repo: Repo, rawBody: Buffer, signatu
   const webhook = parsePaystackWebhook(rawBody);
   const eventId = paystackEventId(webhook.event, webhook.data);
   const bodySha256 = createHash("sha256").update(rawBody).digest("hex");
+  const topup = await routeSignedTopup(repo.db, provider, webhook, bodySha256);
+  if (topup) return topup;
   const billing = new BillingRepository(repo.db);
   const begin = billing.beginWebhookEvent(BILLING_PROVIDER, eventId, bodySha256);
   if (begin === "processed") return { duplicate: true, outcome: "already_processed" };

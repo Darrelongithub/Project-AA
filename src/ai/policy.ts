@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { runtimeCreditLedger } from "../billing/credit-terms";
 import { SUBSCRIPTION_PLAN } from "../billing/plans";
 import { enforcePlanLimits } from "../billing/usage";
 import { AiCreditLedger, type CreditAllocationOrder, type CreditPolicy } from "./credits";
@@ -86,7 +87,7 @@ export function parseAiDeploymentConfig(raw: string | undefined): AiDeploymentCo
   if (!hasOnlyKeys(rawPolicy, POLICY_KEYS) || !hasOnlyKeys(rawCredits, ["approved", "allocationOrder", "currency"])) return disabledConfig("policy_unknown_fields");
   if (typeof rawPolicy.enabled !== "boolean" || typeof rawPolicy.ownerApproved !== "boolean" || typeof rawPolicy.providerPricesVerified !== "boolean") return disabledConfig("policy_missing_approval_flags");
   if (!safeCurrency(rawPolicy.providerBudgetCurrency) || !safeCurrency(rawCredits.currency)) return disabledConfig("policy_currency_missing");
-  if (rawCredits.currency !== rawPolicy.providerBudgetCurrency || typeof rawCredits.approved !== "boolean" ||
+  if (typeof rawCredits.approved !== "boolean" ||
       (rawCredits.allocationOrder !== undefined && !ALLOCATION_ORDERS.includes(rawCredits.allocationOrder as CreditAllocationOrder))) return disabledConfig("credit_policy_incomplete");
   for (const key of ["maxProviderRequestsPerDay", "maxProviderRequestsPerOrganizationPerDay", "maxInputBytesPerDay", "maxOutputTokensPerDay", "maxConcurrentGlobal", "maxConcurrentPerOrganization", "maxDailyProviderSpendMinor"]) {
     if (!safeNumber(rawPolicy[key]) || rawPolicy[key] < 1) return disabledConfig(`policy_invalid_${key}`);
@@ -173,7 +174,7 @@ export function createAiRuntime(input: {
 }): AiRuntime {
   const config = input.config ?? loadAiDeploymentConfig();
   const providers = input.providers ?? new Map<string, AiProviderExecutor>();
-  const credits = new AiCreditLedger(input.db, config.creditPolicy);
+  const credits = runtimeCreditLedger(input.db, config);
   const monthlyRequestLimit = enforcePlanLimits() ? SUBSCRIPTION_PLAN.limits.monthlyAiCalls : undefined;
   const gateway = new AiGateway(input.db, credits, config.policy, providers, input.isWorkspacePaused, monthlyRequestLimit);
   return { config, credits, gateway, providers };

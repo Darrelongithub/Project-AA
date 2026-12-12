@@ -2,6 +2,7 @@
  * Page renderers — every page is built server-side from the database.
  * Single source of truth: nothing is rendered that isn't in the DB.
  */
+import { activityPanel, periodPanel, purchasePanel, type WorkspaceCreditUsage } from "./credit-usage";
 import { envInt } from "../util/envnum";
 import { resolveLookbackDays } from "../ingestion/sync";
 import { missingConnectionParts } from "../ingestion/connections";
@@ -51,6 +52,7 @@ export interface AiWorkflowPageData {
   disabledReason: string | null;
   activeVersion: number | null;
   requestKey: string;
+  creditPrice?: number;
   references: WorkflowReferences;
   versions: WorkflowVersion[];
   message?: string;
@@ -58,10 +60,11 @@ export interface AiWorkflowPageData {
 }
 
 export interface AiUsagePageData {
+  commerce: WorkspaceCreditUsage;
   enabled: boolean;
   disabledReason: string | null;
   currency: string;
-  creditBalance: { available: number; reserved: number; used: number; includedRemaining: number; purchasedRemaining: number; reversalDebt: number; nextExpiryAt: string | null; spendingAllowed: boolean };
+  creditBalance: { available: number; reserved: number; used: number; includedRemaining: number; purchasedRemaining: number; reversalDebt: number; paymentHold: boolean; nextExpiryAt: string | null; spendingAllowed: boolean };
   monthlyRequests: number;
   monthlyLimit: number | null;
   dailyRequests: number;
@@ -1907,19 +1910,22 @@ export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
 <div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
   <h2>${data.enabled ? "AI runtime enabled by deployment policy" : "AI calls are disabled"}</h2>
   <p>${esc(reason)}</p>
-  <p class="small muted">Paid credit top-ups, checkout and payment acceptance remain disabled until commercial terms, provider prices and safeguards are separately approved. No payment method can be added here.</p>
+
 </div>
 <div class="grid g4">
   <div class="card"><div class="small muted">Available credits</div><div class="metric">${number(data.creditBalance.available)}</div><div class="small muted">${esc(data.currency)} · ${data.creditBalance.spendingAllowed ? "eligible for approved tasks" : "spending blocked"}</div></div>
-  <div class="card"><div class="small muted">Reserved · used</div><div class="metric">${number(data.creditBalance.reserved)} · ${number(data.creditBalance.used)}</div><div class="small muted">Reservations remain held while a provider outcome is uncertain.</div></div>
+  <div class="card"><div class="small muted">Reserved · used (all time)</div><div class="metric">${number(data.creditBalance.reserved)} · ${number(data.creditBalance.used)}</div><div class="small muted">Reservations remain held while a provider outcome is uncertain.</div></div>
   <div class="card"><div class="small muted">AI requests this month</div><div class="metric">${number(data.monthlyRequests)}${data.monthlyLimit === null ? "" : ` / ${number(data.monthlyLimit)}`}</div><div class="small muted">Tenant-scoped provider attempts.</div></div>
   <div class="card"><div class="small muted">AI requests today</div><div class="metric">${number(data.dailyRequests)}${data.dailyLimit === null ? "" : ` / ${number(data.dailyLimit)}`}</div><div class="small muted">Owner-approved daily request budget.</div></div>
 </div>
+${periodPanel(data.commerce, data.creditBalance.available, data.creditBalance.paymentHold)}
 <div class="card">
   <h2>Credit lots</h2>
   <p class="small">Included remaining: <b>${number(data.creditBalance.includedRemaining)}</b> · Purchased remaining: <b>${number(data.creditBalance.purchasedRemaining)}</b> · Reversal debt: <b>${number(data.creditBalance.reversalDebt)}</b></p>
   <p class="small muted">Next expiry: ${data.creditBalance.nextExpiryAt ? esc(fmtDate(data.creditBalance.nextExpiryAt)) : "No scheduled expiry"}. Allocation order and rollover apply only when approved in deployment policy.</p>
 </div>
+${activityPanel(data.commerce)}
+${purchasePanel(data.commerce, c.csrf)}
 <div class="card">
   <h2>Recent AI operations</h2>
   <p class="small muted">The table contains task, provider, token/cost status, and credit metadata only. ${number(data.unknownOperations)} provider-budget reservation(s) have unknown final cost and remain reserved until reconciled.</p>
@@ -1977,7 +1983,7 @@ ${data.message ? `<div class="flash ok" style="position:static;margin-bottom:16p
 ${preview}
 <div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
   <h2>${data.enabled ? "Drafting available by owner policy" : "Drafting disabled"}</h2><p>${esc(status)}</p>
-  <p class="small muted">Do not include applicant/customer message content or personal data in a workflow description. Descriptions are transient and are not stored in the queue or operation ledger. Paid AI top-ups remain disabled.</p>
+  <p class="small muted">Do not include applicant/customer message content or personal data in a workflow description. Descriptions are transient and are not stored in the queue or operation ledger.</p>
 </div>
 <div class="card">
   <h2>Compile a workflow proposal</h2>
@@ -1986,6 +1992,7 @@ ${preview}
     <label for="workflow-description">Describe the routing or response workflow (maximum 8,000 UTF-8 bytes)</label>
     <textarea id="workflow-description" name="description" maxlength="8000" rows="5" required ${data.enabled ? "" : "disabled"} placeholder="Example: Route known-sender service requests to human review; draft acknowledgements from the approved template only."></textarea>
     <p class="small muted">The result can only use configured categories, case types, queues, stages, templates, and document keys. Missing references require a human to resolve. Replies remain drafts; outcome decisions and sending are forbidden.</p>
+    <p class="small">${data.enabled ? `<b>${data.creditPrice} credits per validated proposal.</b> Generating again is a new charge, even for the same instructions. Retrying the same request key never doubles the charge. An uncertain result stays reserved.` : "No AI charges while disabled."} Local preview is free. <a href="/ai-usage">Review usage</a></p>
     <button class="btn" ${data.enabled ? "" : "disabled"}>Compile draft</button>
   </form>
 </div>
