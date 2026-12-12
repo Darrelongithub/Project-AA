@@ -49,9 +49,7 @@ delivery; mock output is not live-provider evidence.
 
 ## Migration and rollback
 
-Schema version 3 widens the OAuth purpose constraint to include signup; the
-migration copies existing transactions including browser, organization and
-session bindings. Before deployment, back up the database and its external
+Schema version 4 includes the earlier OAuth-purpose migration and adds explicit per-connection last-attempt and last-success sync timestamps. On upgrade it backfills attempt evidence from legacy `last_sync_at` and infers a success timestamp only where no legacy sync error was recorded; the global Gmail sync settings were already retired by the prior migration. Private CLI readiness now reads organization connection rows and does not let legacy global settings mask tenant health. Before deployment, back up the database and its external
 secrets key. To roll back, restore the pre-upgrade backup with its matching
 application version; decrementing `user_version` does not reverse a migration.
 No production migration was performed.

@@ -69,7 +69,7 @@ describe("fresh file-based database boot", () => {
     const db = openDb(file);
     try {
       expect(db.name).toBe(file);
-      expect(db.pragma("user_version", { simple: true })).toBe(3);
+      expect(db.pragma("user_version", { simple: true })).toBe(4);
       expect(
         db.prepare("SELECT name, type FROM sqlite_master WHERE name IN (?, ?) ORDER BY name").all("applicants", "cases")
       ).toEqual([
@@ -79,6 +79,44 @@ describe("fresh file-based database boot", () => {
       expect(db.prepare("SELECT COUNT(*) AS n FROM cases").get()).toEqual({ n: 0 });
     } finally {
       db.close();
+    }
+  });
+
+  it("backfills legacy mailbox attempts without mistaking failed syncs for success", () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "project-aa-fresh-boot-"));
+    const file = path.join(tempDir, "mail-sync-v3.sqlite");
+    let current = openDb(file);
+    current.prepare("INSERT INTO organizations (id,name) VALUES (1,'Legacy mailbox workspace')").run();
+    current.prepare("INSERT INTO organizations (id,name) VALUES (2,'Legacy mailbox workspace B')").run();
+    current.prepare(`INSERT INTO organization_mail_connections
+      (organization_id,address,client_id,refresh_token,last_sync_at,last_sync_error)
+      VALUES (1,'failed@example.test','client','token','2026-12-10T10:00:00.000Z','invalid_grant')`).run();
+    current.prepare(`INSERT INTO organization_mail_connections
+      (organization_id,address,client_id,refresh_token,last_sync_at,last_sync_error)
+      VALUES (2,'success@example.test','client','token','2026-12-10T11:00:00.000Z','')`).run();
+    current.close();
+
+    const legacy = new Database(file);
+    legacy.exec("ALTER TABLE organization_mail_connections DROP COLUMN last_sync_success_at; ALTER TABLE organization_mail_connections DROP COLUMN last_sync_attempt_at;");
+    legacy.pragma("user_version = 3");
+    legacy.close();
+
+    current = openDb(file);
+    try {
+      expect(current.prepare(`SELECT last_sync_attempt_at,last_sync_success_at,last_sync_error_at
+        FROM organization_mail_connections WHERE organization_id=1`).get()).toEqual({
+        last_sync_attempt_at: "2026-12-10T10:00:00.000Z",
+        last_sync_success_at: null,
+        last_sync_error_at: "2026-12-10T10:00:00.000Z",
+      });
+      expect(current.prepare(`SELECT last_sync_attempt_at,last_sync_success_at,last_sync_error_at
+        FROM organization_mail_connections WHERE organization_id=2`).get()).toEqual({
+        last_sync_attempt_at: "2026-12-10T11:00:00.000Z",
+        last_sync_success_at: "2026-12-10T11:00:00.000Z",
+        last_sync_error_at: null,
+      });
+    } finally {
+      current.close();
     }
   });
 
