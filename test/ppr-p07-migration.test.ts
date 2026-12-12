@@ -187,10 +187,10 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
     expect(cols("status_history")).toContain("reason");
     expect(cols("applicants")).toEqual(expect.arrayContaining(["triage", "phone"]));
     // …and new TABLES.
-    for (const t of ["organizations", "secrets", "workflow_rules", "attachment_sets", "attachment_set_files", "organization_templates", "staff_permissions", "staff_case_type_scopes", "case_type_aliases"]) {
+    for (const t of ["organizations", "secrets", "workflow_rules", "attachment_sets", "attachment_set_files", "organization_templates", "staff_permissions", "staff_case_type_scopes", "case_type_aliases", "workflow_versions", "ai_operations", "ai_task_queue", "ai_credit_ledger", "ai_provider_circuit_state", "ai_topup_orders", "extraction_provenance"]) {
       expect(tables(), t).toContain(t);
     }
-    expect(Number(db.pragma("user_version", { simple: true }))).toBe(3);
+    expect(Number(db.pragma("user_version", { simple: true }))).toBe(4);
   });
 
   it("stamps existing rows into the migrated organization exactly once", () => {
@@ -418,7 +418,7 @@ describe("PPR P0-7: the storage migration on a production-shaped legacy copy", (
     const newer = path.join(os.tmpdir(), `ppr-p07-newer-${process.pid}.db`);
     fs.rmSync(newer, { force: true });
     const db2: Database.Database = new (require("better-sqlite3"))(newer);
-    db2.pragma("user_version = 4");
+    db2.pragma("user_version = 5");
     db2.close();
     expect(() => openDb(newer)).toThrow(/newer version/i);
     fs.rmSync(newer, { force: true });

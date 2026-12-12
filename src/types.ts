@@ -436,10 +436,24 @@ export interface VisionExtraction {
   confidence: Confidence;
 }
 
+export type ExtractionProvenanceSourceKind = "pdf_text" | "embedded_ocr" | "page_raster_ocr" | "image_ocr" | "gemini_vision" | "none";
+
+/** Non-content execution metadata persisted in the append-only extraction ledger. */
+export interface ExtractionProvenanceMetadata {
+  sourceKind: ExtractionProvenanceSourceKind;
+  pageCount: number | null;
+  pagesProcessed: number | null;
+  ocrElapsedMs: number;
+  /** True when the vision tier was consulted (provider attempts are separately metered). */
+  aiUsed: boolean;
+}
+
 export interface ExtractionResult {
   filename: string;
   document_type: DocType;
   method: ExtractionMethod;
+  /** Execution metadata only; never contains extracted text or attachment bytes. */
+  provenance?: ExtractionProvenanceMetadata;
   text: string;
   fields: ExtractedFields;
   confidence: Confidence;

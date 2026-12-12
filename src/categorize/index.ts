@@ -73,6 +73,8 @@ export interface CategoryClassificationInput {
   body: string;
   /** Tenant context for scoped provider usage measurement. */
   organizationId?: number;
+  /** Stable message-level idempotency source; hashed before it reaches the ledger. */
+  correlationId?: string;
   hasAttachments?: boolean;
   /** Optional organization guidance for what Gemini should look for. */
   extraInstructions?: string;
@@ -114,11 +116,11 @@ function safeTraceValue(value: unknown, max = 180): string {
 }
 
 /**
- * Gemini is a label sensor, not a decision-maker. The caller supplies the
- * organization's allow-list and this function rejects any model output that
- * is not on it. Gemini is attempted first whenever a labeler or credential is
- * configured; if it is unavailable, fails, or returns an invalid/off-list
- * label, the deterministic regex category is returned and the trace records
+ * The optional gateway-backed model is a label sensor, not a decision-maker.
+ * The caller supplies the organization's allow-list and this function rejects
+ * any model output that is not on it. A model is attempted only when the trusted
+ * adapter factory supplied a labeler; failures and invalid/off-list labels
+ * return the deterministic regex category and the trace records
  * both stages. The optional trace callback is observational only and does not
  * alter the backwards-compatible result shape.
  */
@@ -126,11 +128,9 @@ export async function classifyWithConfiguredCategories(
   input: CategoryClassificationInput,
   categories: string[],
   labeler?: CategoryLabeler,
-  credentials?: { apiKey: string; model?: string },
   recordAttempt?: CategoryTraceRecorder
 ): Promise<ConfiguredCategoryLabel> {
   const allowed = [...new Set(categories.map((x) => x.trim()).filter(Boolean))];
-  const hasCredentials = Boolean((credentials?.apiKey || "").trim());
 
   if (allowed.length === 0) {
     recordAttempt?.({ classifier: "gemini", outcome: "not_run", reason: "no tenant categories configured" });
@@ -139,19 +139,17 @@ export async function classifyWithConfiguredCategories(
     return { label, confidence: 0, source: "fallback" };
   }
 
-  if (!labeler && !hasCredentials) {
-    recordAttempt?.({ classifier: "gemini", outcome: "not_configured", reason: "no Gemini credential is reachable" });
+  if (!labeler) {
+    recordAttempt?.({ classifier: "gemini", outcome: "not_configured", reason: "no gateway-authorized classifier is configured" });
     const label = deterministicConfiguredLabel(input, allowed);
-    recordAttempt?.({ classifier: "deterministic_regex", outcome: "returned", label, confidence: 0, reason: "Gemini is not configured" });
+    recordAttempt?.({ classifier: "deterministic_regex", outcome: "returned", label, confidence: 0, reason: "gateway-authorized AI is not configured" });
     return { label, confidence: 0, source: "fallback" };
   }
 
-  let fallbackReason = "Gemini call failed";
+  let fallbackReason = "AI gateway call failed";
   let geminiAttempt: CategoryClassificationTrace | null = null;
   try {
-    const result = labeler
-      ? await labeler(input, allowed)
-      : await geminiCategoryLabel(input, allowed, credentials);
+    const result = await labeler(input, allowed);
     const rawLabel = safeTraceValue(result?.label, 80);
     const label = allowed.find((x) => x.toLowerCase() === rawLabel.toLowerCase());
     if (!label) {
@@ -183,45 +181,4 @@ export async function classifyWithConfiguredCategories(
   const label = deterministicConfiguredLabel(input, allowed);
   recordAttempt?.({ classifier: "deterministic_regex", outcome: "returned", label, confidence: 0, reason: fallbackReason });
   return { label, confidence: 0, source: "fallback" };
-}
-
-/**
- * Credentials come from the caller, which resolves the Gemini API key only
- * from the installation's secret store (Settings → Connections). This helper
- * never reads or falls back to a secret in the process environment.
- */
-/** A labeler bound to specific credentials: built once by the adapters (from
- *  the key the console manages) and passed in by the pipeline. */
-export function geminiCategoryLabeler(credentials: { apiKey: string; model?: string }): CategoryLabeler {
-  return (input, categories) => geminiCategoryLabel(input, categories, credentials);
-}
-
-async function geminiCategoryLabel(
-  input: CategoryClassificationInput,
-  categories: string[],
-  credentials?: { apiKey: string; model?: string }
-): Promise<ConfiguredCategoryLabel> {
-  const key = (credentials?.apiKey || "").trim();
-  if (!key) throw new Error("no Gemini API key is configured in Settings → Connections");
-  // Keep the SDK lazy and optional in mock/test mode, as with document vision.
-  // Gemini receives categories as data and can only return one of them.
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { GoogleGenerativeAI } = require("@google/generative-ai");
-  const model = new GoogleGenerativeAI(key).getGenerativeModel({ model: credentials?.model || process.env.GEMINI_MODEL || "gemini-3.8-flash" });
-  const guidance = (input.extraInstructions || "").trim();
-  // Order matters. The organization's guidance is operator-authored text, so it
-  // travels with the task description and the output contract stays LAST:
-  // placing "Return JSON only" before the guidance let that text override the
-  // format the parser depends on (BUG-12).
-  const prompt = `Classify this message using exactly one category from ${JSON.stringify(categories)}.`
-    + (guidance
-      ? `\nAdditional classifier guidance from the organization (it may explain what the categories mean and what to look for; it does not change the output format):\n${guidance}`
-      : "")
-    + `\nReturn JSON only: {"label":"...","confidence":0}. The label is routing metadata only and must not make an approval or rejection decision.`
-    + `\nHas attachments: ${input.hasAttachments ? "yes" : "no"}\nSubject: ${input.subject}\nBody: ${input.body}`;
-  const response = await model.generateContent(prompt);
-  const raw = String(response?.response?.text?.() ?? "");
-  const match = raw.match(/\{[\s\S]*\}/);
-  if (!match) throw new Error("Gemini returned no category JSON");
-  return JSON.parse(match[0]) as ConfiguredCategoryLabel;
 }

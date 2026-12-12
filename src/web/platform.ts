@@ -15,7 +15,6 @@ import type { Repo } from "../db/repo";
 import type { StaffUser } from "../types";
 import { layout, fmtDate, type Theme } from "./views";
 import { billingEnforcementMode } from "../billing/policy";
-import { DEAD_GEMINI_MODELS, DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 
 const esc = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -65,9 +64,7 @@ export function platformPage(opts: PlatformPageOptions): string {
   // Open holds only: a released/discarded row is history, not an action item.
   const held = repo.listIntakeHolds(200).filter((row) => row.completedAt === null && row.discardedAt === null).slice(0, 50);
   const heldOpen = repo.countOpenIntakeHolds();
-  const geminiConnected = repo.hasSecret("gemini_api_key", repo.primaryOrganizationId()) || Boolean(process.env.GEMINI_API_KEY);
-  const geminiModel = repo.getSetting("gemini_model", DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
-  const geminiModelDead = DEAD_GEMINI_MODELS.has(geminiModel);
+  const geminiConnected = repo.hasSecret("gemini_api_key", repo.primaryOrganizationId());
   const publicOrigin = repo.getSetting("gmail_public_base_url", "").trim();
   const platformAdmins = repo.listStaff().filter((s) => Boolean(s.is_platform_admin));
 
@@ -183,16 +180,14 @@ export function platformPage(opts: PlatformPageOptions): string {
     <section class="card" id="installation">
       <div class="card-head"><h2>Installation settings</h2><span class="muted small">Platform capability only</span></div>
       <dl class="kv">
-        <div><dt>Document AI (Gemini)</dt><dd>${geminiConnected ? badge("configured", "b-green") : badge("OCR only", "b-gray")}
-          <div class="small muted">One credential serves every institution. Tenant admins cannot see or change it.</div>
-          ${repo.getSetting("gemini_last_error", "").trim() ? `<div class="small" style="color:var(--danger,#b42318)">Last test failed: ${esc(repo.getSetting("gemini_last_error", ""))}</div>` : ""}
+        <div><dt>Document AI (Gemini)</dt><dd>${geminiConnected ? badge("credential saved", "b-gray") : badge("OCR only", "b-gray")}
+          <div class="small muted">One credential serves every institution. Tenant admins cannot see or change it. Saving a credential never makes a provider probe call; AI traffic requires a separate approved, bounded runtime policy. Active models are pinned per task in server-owned <span class="mono">AI_RUNTIME_POLICY_JSON</span>; this credential form does not select or change them. See <span class="mono">docs/ai-runtime-contract.md</span> in the repository.</div>
+          ${repo.getSetting("gemini_last_error", "").trim() ? `<div class="small" style="color:var(--danger,#b42318)">Last recorded provider error: ${esc(repo.getSetting("gemini_last_error", ""))}</div>` : ""}
           ${opts.geminiMessage ? `<div class="small">${esc(opts.geminiMessage)}</div>` : ""}
-          ${geminiModelDead ? `<div class="small" style="color:var(--danger,#b42318)">The stored model <span class="mono">${esc(geminiModel)}</span> no longer exists — Google has withdrawn it. Save a current model below, e.g. <span class="mono">${esc(DEFAULT_GEMINI_MODEL)}</span>.</div>` : ""}
           <form method="post" action="/platform/gemini" class="inline" style="margin-top:8px">
             ${csrfField(csrf)}
             <input type="password" name="gemini_api_key" placeholder="new key (blank keeps current)" autocomplete="new-password" maxlength="200">
-            <input type="text" name="gemini_model" value="${esc(geminiModel)}" placeholder="${esc(DEFAULT_GEMINI_MODEL)}" maxlength="64">
-            <button class="btn ghost" type="submit">Save</button>
+            <button class="btn ghost" type="submit">Save credential</button>
           </form>
         </dd></div>
         <div><dt>Public origin (OAuth callbacks)</dt><dd>

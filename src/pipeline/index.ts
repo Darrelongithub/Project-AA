@@ -31,7 +31,7 @@ import type {
 import { recordDocuments } from "../matching";
 import { envInt } from "../util/envnum";
 import { resolveIdentity } from "../matching/identity";
-import { computeConfidence, extractAttachment, MIN_AUTO_PASS_SCORE } from "../extraction/extract";
+import { computeConfidence, extractAttachment, EXTRACTION_CONFIG_VERSION, MIN_AUTO_PASS_SCORE } from "../extraction/extract";
 import { consistencyCheck } from "../extraction/crosscheck";
 import { readBackText, documentIssuesText, internalNote } from "../extraction/feedback";
 import { decide, docLabel, normalizeName } from "../rules";
@@ -283,6 +283,7 @@ async function processEmailInner(
     const label = await classifyWithConfiguredCategories(
       {
         organizationId: intakeOrganizationId,
+        correlationId: email.id,
         subject: email.subject,
         body: email.body,
         hasAttachments: email.attachments.length > 0,
@@ -290,7 +291,6 @@ async function processEmailInner(
       },
       configuredKeys,
       adapters.categorizer,
-      undefined,
       recordClassifierAttempt
     );
     const normalized = label.label.toLowerCase();
@@ -567,8 +567,19 @@ async function processEmailInner(
   // ── Extraction with duplicate detection (features 5, 6, 22) ─────────────
   const extractions = [];
   const duplicateFlags: DerivedFlag[] = [];
-  for (const att of email.attachments) {
+  for (const [attachmentIndex, att] of email.attachments.entries()) {
     const res = await extractAttachment(att, { vision: adapters.vision, ocr: adapters.ocr, organizationId: intakeOrganizationId });
+    if (!res.provenance) throw new Error("Extraction completed without required provenance metadata.");
+    repo.recordExtractionProvenance({
+      organizationId: intakeOrganizationId,
+      sourceEmailId: email.id,
+      attachmentIndex,
+      contentSha256: res.sha256,
+      configVersion: EXTRACTION_CONFIG_VERSION,
+      extractionMethod: res.method,
+      provenance: res.provenance,
+      actorKind: "system",
+    });
     // Generic document slots are organization-owned. A configured key or
     // label in the supplied filename/text is a routing hint only; extraction
     // fields and the human gate still decide whether the evidence is usable.

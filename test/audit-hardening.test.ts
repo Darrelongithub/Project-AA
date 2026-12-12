@@ -2,9 +2,9 @@
  * Hostile audit hardening — regression tests for this round's findings
  * (each lands RED first, then GREEN with its fix):
  *
- *  1. HIGH  — GeminiWatcher had no timeout: a hung Gemini call would
- *             live-lock the pipeline silently. It must time out and FAIL
- *             CLOSED (flagged) within a bounded time.
+ *  1. HIGH  — the former direct GeminiWatcher bypassed the metering gateway.
+ *             It is removed from production; only deterministic review checks
+ *             are wired until a bounded gateway task is approved.
  *  2. HIGH  — processed-emails were claimed at the END of the pipeline:
  *             two concurrent runs of the same email passed the isProcessed
  *             gate and double-processed (double inbound record, double
@@ -23,9 +23,8 @@ import { seedDefaults } from "../src/db/seed";
 import { hashPassword } from "../src/util/password";
 import { createApp } from "../src/web/server";
 import { processEmail } from "../src/pipeline";
-import { GeminiWatcher } from "../src/watcher";
-import { MockSender, MockVisionAdapter, type PipelineContext } from "../src/pipeline/adapters";
 import { makeHeuristicWatcher } from "../src/watcher";
+import { MockSender, MockVisionAdapter, type PipelineContext } from "../src/pipeline/adapters";
 import {makeTextPdf } from "../src/simulation/pdfFactory";
 import type { Attachment, IncomingEmail, WatcherInput } from "../src/types";
 import {webLogin, configureTestOrganization, docLines } from "./helpers";
@@ -54,15 +53,19 @@ async function mkAtt(filename: string, docType: string, name: string): Promise<A
   return { filename, mimeType: "application/pdf", content: await makeTextPdf(docLines(docType, { name })) };
 }
 
-describe("finding 1 — gemini watcher timeout", () => {
-  it("a hung model times out and fails closed instead of live-locking the pipeline", { timeout: 5000 }, async () => {
-    // A model whose promise NEVER settles: today's watcher awaits it forever.
-    const hangingModel = { generateContent: () => new Promise(() => { /* hangs */ }) };
-    const watcher = new GeminiWatcher("fake-key", "test-model", hangingModel as never, 50);
-    const input: WatcherInput = { applicantEmail: "hang@example.org", subject: "Hello", docs: [] };
-    const result = await watcher.watch(input);
-    expect(result.flagged).toBe(true); // fail closed
-    expect(result.concerns.join(" ")).toMatch(/timed out/i);
+describe("finding 1 — watcher remains deterministic until a gateway task exists", () => {
+  it("uses local checks and flags suspicious evidence without a provider call", async () => {
+    const watcher = makeHeuristicWatcher();
+    const input: WatcherInput = {
+      applicantEmail: "review@example.org", subject: "Check this file", docs: [{
+        document_type: "id", extraction_method: "pdf_text", confidence: "high", name: "Sample Person",
+        textExcerpt: "SPECIMEN COPY — not valid for official use",
+      }],
+    };
+    const result = await watcher(input);
+    expect(result.flagged).toBe(true);
+    expect(result.source).toBe("heuristic");
+    expect(result.concerns.join(" ")).toMatch(/specimen/i);
   });
 });
 

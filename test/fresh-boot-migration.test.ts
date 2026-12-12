@@ -69,7 +69,7 @@ describe("fresh file-based database boot", () => {
     const db = openDb(file);
     try {
       expect(db.name).toBe(file);
-      expect(db.pragma("user_version", { simple: true })).toBe(3);
+      expect(db.pragma("user_version", { simple: true })).toBe(4);
       expect(
         db.prepare("SELECT name, type FROM sqlite_master WHERE name IN (?, ?) ORDER BY name").all("applicants", "cases")
       ).toEqual([
@@ -77,6 +77,8 @@ describe("fresh file-based database boot", () => {
         { name: "cases", type: "view" },
       ]);
       expect(db.prepare("SELECT COUNT(*) AS n FROM cases").get()).toEqual({ n: 0 });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ai_operations','ai_credit_ledger','ai_task_queue') ORDER BY name").all())
+        .toEqual([{ name: "ai_credit_ledger" }, { name: "ai_operations" }, { name: "ai_task_queue" }]);
     } finally {
       db.close();
     }

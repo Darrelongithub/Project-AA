@@ -17,6 +17,7 @@ import { WEBHOOK_PATH_PREFIX } from "./webhook";
 import { PROCESS_TEMPLATES } from "../db/seed";
 import { listInboundAttachments } from "../intake/attachments";
 import type { OnboardingChecklist } from "../onboarding/progress";
+import type { WorkflowPreview, WorkflowReferences, WorkflowVersion } from "../ai/workflow";
 import {
   avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge, gaugeRow,
   icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
@@ -38,8 +39,40 @@ interface Ctx {
   mailDelivers?: boolean;
   /** Is a Gemini credential present in the installation secret store? */
   geminiAvailable?: boolean;
+  /** Does the current deployment policy and trusted registry permit Gemini vision/classification? */
+  geminiVisionEnabled?: boolean;
+  geminiClassifierEnabled?: boolean;
   /** Verified Google identity linked to this account, if any. */
   googleEmail?: string | null;
+}
+
+export interface AiWorkflowPageData {
+  enabled: boolean;
+  disabledReason: string | null;
+  activeVersion: number | null;
+  requestKey: string;
+  references: WorkflowReferences;
+  versions: WorkflowVersion[];
+  message?: string;
+  preview?: { version: number; result: WorkflowPreview };
+}
+
+export interface AiUsagePageData {
+  enabled: boolean;
+  disabledReason: string | null;
+  currency: string;
+  creditBalance: { available: number; reserved: number; used: number; includedRemaining: number; purchasedRemaining: number; reversalDebt: number; nextExpiryAt: string | null; spendingAllowed: boolean };
+  monthlyRequests: number;
+  monthlyLimit: number | null;
+  dailyRequests: number;
+  dailyLimit: number | null;
+  unknownOperations: number;
+  recentOperations: Array<{
+    operationId: string; createdAt: string; task: string; status: string; provider: string; model: string;
+    usageState: "known" | "unknown"; inputTokens: number | null; outputTokens: number | null;
+    actualCostMinor: number | null; costCurrency: string | null; creditsReserved: number; creditsSettled: number; errorCode: string | null;
+  }>;
+  queue: Array<{ id: number; task: string; status: string; reasonCode: string; inputBytes: number; createdAt: string }>;
 }
 
 /** The one warning every page carries while mail cannot leave the building. */
@@ -475,7 +508,7 @@ ${triageTile(triage)}
   <h2>Workspace</h2>
   <div class="kv">
     <div><span>Gmail</span><b>${gmailConnected ? `connected${lastSync ? ` · synced ${esc(fmtDate(lastSync))}` : ""}` : "not connected"} <a class="small" href="/settings#connections">manage</a></b></div>
-    <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key", 1) ? "key saved · live" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
+    <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key", 1) ? c.geminiVisionEnabled ? "approved by runtime policy" : "credential saved · AI disabled" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Automation</span><b>${globalMode === "draft" ? "draft first" : "auto"} · <a class="small" href="/settings#automation">change</a></b></div>
     <div><span>Team</span><b>${team.filter((t) => t.active).length}/${team.length} active · <a class="small" href="/staff">Staff configuration</a></b></div>
     <div><span>Replies to date</span><b>${(() => { const ac = repo.accuracyStats(realm); return Number(ac.autoSends) + Number(ac.humanSends); })()}</b></div>
@@ -1847,6 +1880,122 @@ ${msgs}`);
 }
 
 
+// ── AI usage & spending safeguards ─────────────────────────────────────────
+
+export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
+  const number = (value: number) => new Intl.NumberFormat("en-KE", { maximumFractionDigits: 0 }).format(value);
+  const currency = (minor: number, code: string) => `${code} ${number(minor)} minor units`;
+  const reason = data.disabledReason === "policy_not_configured"
+    ? "No owner-approved AI runtime policy is configured."
+    : data.enabled ? "Provider calls are allowed only for the tasks configured by the owner-approved policy." : "Approval, price verification or credit-allocation gates are not satisfied.";
+  const operations = data.recentOperations.length
+    ? data.recentOperations.map((row) => `<tr>
+        <td>${esc(fmtDate(row.createdAt))}</td><td>${esc(row.task.replaceAll("_", " "))}</td>
+        <td><span class="badge ${row.status === "succeeded" ? "b-green" : row.status === "uncertain" || row.status === "held" ? "b-orange" : "b-gray"}">${esc(row.status.replaceAll("_", " "))}</span></td>
+        <td>${esc(row.provider)} · ${esc(row.model)}</td><td>${row.inputTokens === null ? "—" : number(row.inputTokens)} / ${row.outputTokens === null ? "—" : number(row.outputTokens)}</td>
+        <td>${row.actualCostMinor === null ? "Not reconciled" : currency(row.actualCostMinor, row.costCurrency ?? data.currency)}</td>
+        <td>${number(row.creditsSettled)} / ${number(row.creditsReserved)}</td><td>${row.errorCode ? esc(row.errorCode) : "—"}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="8" class="muted">No AI operations recorded for this workspace.</td></tr>`;
+  const queued = data.queue.length
+    ? data.queue.map((row) => `<tr><td>${number(row.id)}</td><td>${esc(row.task.replaceAll("_", " "))}</td><td>${esc(row.status.replaceAll("_", " "))}</td><td>${esc(row.reasonCode)}</td><td>${number(row.inputBytes)} bytes</td><td>${esc(fmtDate(row.createdAt))}</td></tr>`).join("")
+    : `<tr><td colspan="6" class="muted">No queued or review-held task metadata.</td></tr>`;
+  return head(c, "AI usage", "ai-usage", `
+<h1>AI usage &amp; credits</h1>
+<div class="sub">Workspace-only metering and safety status. Inputs and message contents are not shown or stored in the task queue.</div>
+<p><a class="btn small ghost" href="/ai-workflows">Workflow drafts &amp; local preview</a></p>
+<div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
+  <h2>${data.enabled ? "AI runtime enabled by deployment policy" : "AI calls are disabled"}</h2>
+  <p>${esc(reason)}</p>
+  <p class="small muted">Paid credit top-ups, checkout and payment acceptance remain disabled until commercial terms, provider prices and safeguards are separately approved. No payment method can be added here.</p>
+</div>
+<div class="grid g4">
+  <div class="card"><div class="small muted">Available credits</div><div class="metric">${number(data.creditBalance.available)}</div><div class="small muted">${esc(data.currency)} · ${data.creditBalance.spendingAllowed ? "eligible for approved tasks" : "spending blocked"}</div></div>
+  <div class="card"><div class="small muted">Reserved · used</div><div class="metric">${number(data.creditBalance.reserved)} · ${number(data.creditBalance.used)}</div><div class="small muted">Reservations remain held while a provider outcome is uncertain.</div></div>
+  <div class="card"><div class="small muted">AI requests this month</div><div class="metric">${number(data.monthlyRequests)}${data.monthlyLimit === null ? "" : ` / ${number(data.monthlyLimit)}`}</div><div class="small muted">Tenant-scoped provider attempts.</div></div>
+  <div class="card"><div class="small muted">AI requests today</div><div class="metric">${number(data.dailyRequests)}${data.dailyLimit === null ? "" : ` / ${number(data.dailyLimit)}`}</div><div class="small muted">Owner-approved daily request budget.</div></div>
+</div>
+<div class="card">
+  <h2>Credit lots</h2>
+  <p class="small">Included remaining: <b>${number(data.creditBalance.includedRemaining)}</b> · Purchased remaining: <b>${number(data.creditBalance.purchasedRemaining)}</b> · Reversal debt: <b>${number(data.creditBalance.reversalDebt)}</b></p>
+  <p class="small muted">Next expiry: ${data.creditBalance.nextExpiryAt ? esc(fmtDate(data.creditBalance.nextExpiryAt)) : "No scheduled expiry"}. Allocation order and rollover apply only when approved in deployment policy.</p>
+</div>
+<div class="card">
+  <h2>Recent AI operations</h2>
+  <p class="small muted">The table contains task, provider, token/cost status, and credit metadata only. ${number(data.unknownOperations)} provider-budget reservation(s) have unknown final cost and remain reserved until reconciled.</p>
+  <div class="tablewrap"><table><thead><tr><th>Started</th><th>Task</th><th>Status</th><th>Provider · model</th><th>Input / output tokens</th><th>Provider cost</th><th>Credits settled / reserved</th><th>Hold code</th></tr></thead><tbody>${operations}</tbody></table></div>
+</div>
+<div class="card">
+  <h2>Queued or held task metadata</h2>
+  <p class="small muted">Task input is not persisted for retries. A queued task must be resubmitted by its authorized caller; interrupted or uncertain work goes to human reconciliation instead of replay.</p>
+  <div class="tablewrap"><table><thead><tr><th>Queue ID</th><th>Task</th><th>Status</th><th>Reason</th><th>Input size</th><th>Created</th></tr></thead><tbody>${queued}</tbody></table></div>
+</div>`);
+}
+
+/** AI suggestions are immutable, versioned drafts; this page never activates them. */
+export function aiWorkflowPage(c: Ctx, data: AiWorkflowPageData): string {
+  const types = data.references.caseTypeCodes.map((code) => `<option value="${esc(code)}">${esc(code)}</option>`).join("");
+  const categories = data.references.categoryKeys.map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join("");
+  const versionRows = data.versions.length ? data.versions.map((version) => {
+    let snapshot = "Invalid stored workflow snapshot";
+    try { snapshot = JSON.stringify(JSON.parse(version.content_json), null, 2); } catch { /* fail closed in display */ }
+    return `<details class="card" style="margin:12px 0"><summary style="cursor:pointer"><b>Version ${version.version}</b> · ${esc(version.created_by_actor)} · ${esc(fmtDate(version.created_at))}${data.activeVersion === version.version ? ` · <span class="badge b-green">recorded active metadata</span>` : ""}</summary>
+      <p class="small muted">Schema ${esc(version.schema_version)} · SHA-256 <span class="mono">${esc(version.content_sha256.slice(0, 16))}…</span></p>
+      <pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(snapshot)}</pre>
+      <form method="post" action="/ai-workflows/preview">
+        <input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="version" value="${version.version}">
+        <h3>Preview this version locally</h3>
+        <p class="small muted">Sample values stay in this request only. Preview is deterministic and does not call a provider, persist the sample, or send mail.</p>
+        <div class="formrow">
+          <div><label>Rule kind</label><select name="kind"><option value="intake">Intake</option><option value="response">Response</option></select></div>
+          <div><label>Case type</label><select name="case_type_code"><option value="">Workspace-wide</option>${types}</select></div>
+          <div><label>Category</label><select name="category"><option value="">(none)</option>${categories}</select></div>
+          <div><label>Sender</label><select name="sender_state"><option value="unknown">Unknown</option><option value="known">Known</option></select></div>
+          <div><label>Document state</label><select name="docs_state"><option value="empty">Empty</option><option value="missing">Missing</option><option value="complete">Complete</option><option value="dirty">Needs review</option></select></div>
+          <div><label>Documents on file</label><input name="docs_on_file" type="number" min="0" max="10000" value="0"></div>
+        </div>
+        <div class="formrow"><div><label>Sample subject</label><input name="subject" maxlength="1000"></div><div><label>Sample body</label><textarea name="body" maxlength="5000" rows="3"></textarea></div></div>
+        <label class="small"><input type="checkbox" name="has_attachments" value="1"> Has attachments</label>
+        <label class="small"><input type="checkbox" name="body_is_ref" value="1"> Body is an exact case reference</label>
+        <div class="formrow"><div><label>Intake signal</label><select name="intake_signals"><option value="open">Open</option><option value="parked">Parked</option></select></div><div style="flex:0"><button class="btn ghost">Preview only</button></div></div>
+      </form>
+    </details>`;
+  }).join("") : `<div class="card empty"><p>No versioned workflow drafts yet.</p></div>`;
+  const preview = data.preview ? `<div class="card" role="status" style="border-left:4px solid var(--orange)">
+    <h2>Preview · version ${data.preview.version}</h2><p><b>${data.preview.result.outcome === "matched" ? "Rule match" : "Human review"}</b> · ${esc(data.preview.result.reason)}</p>
+    <p class="small">Matched rules: ${data.preview.result.matchedRules.length ? data.preview.result.matchedRules.map(esc).join(", ") : "none"}</p>
+    <p class="small"><b>Actions:</b> ${esc(JSON.stringify(data.preview.result.actions))}</p>
+    <p class="small"><b>Can send:</b> no. This preview cannot make a decision or send a message.</p>
+  </div>` : "";
+  const status = data.enabled
+    ? "An owner-approved compile_workflow task policy and trusted provider adapter are available. Every compile still requires tenant credits and per-request limits."
+    : `AI workflow compilation is disabled${data.disabledReason ? ` (${data.disabledReason})` : ""}; no provider request will be made.`;
+  return head(c, "AI workflows", "ai-workflows", `
+<h1>AI workflow drafts</h1>
+<div class="sub">Rules-first proposals with tenant-owned references, deterministic previews, immutable versions, and no automatic activation.</div>
+${data.message ? `<div class="flash ok" style="position:static;margin-bottom:16px">${esc(data.message)}</div>` : ""}
+${preview}
+<div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
+  <h2>${data.enabled ? "Drafting available by owner policy" : "Drafting disabled"}</h2><p>${esc(status)}</p>
+  <p class="small muted">Do not include applicant/customer message content or personal data in a workflow description. Descriptions are transient and are not stored in the queue or operation ledger. Paid AI top-ups remain disabled.</p>
+</div>
+<div class="card">
+  <h2>Compile a workflow proposal</h2>
+  <form method="post" action="/ai-workflows/draft">
+    <input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="request_key" value="${esc(data.requestKey)}">
+    <label for="workflow-description">Describe the routing or response workflow (maximum 8,000 UTF-8 bytes)</label>
+    <textarea id="workflow-description" name="description" maxlength="8000" rows="5" required ${data.enabled ? "" : "disabled"} placeholder="Example: Route known-sender service requests to human review; draft acknowledgements from the approved template only."></textarea>
+    <p class="small muted">The result can only use configured categories, case types, queues, stages, templates, and document keys. Missing references require a human to resolve. Replies remain drafts; outcome decisions and sending are forbidden.</p>
+    <button class="btn" ${data.enabled ? "" : "disabled"}>Compile draft</button>
+  </form>
+</div>
+<div class="card">
+  <h2>Immutable versions (${data.versions.length})</h2>
+  <p class="small muted">A successful proposal is saved as an immutable draft after validation. Saving or previewing a version does not change the existing configuration or route mail differently. Use Configuration → Rules for the live rules; no activation is exposed here.</p>
+  ${versionRows}
+</div>`);
+}
+
 // ── Settings (app behaviour) & Configuration (case intake setup) ────────────
 
 export function settingsPage(c: Ctx, flash?: string, gmailRedirectUri?: string, webhookOrigin?: string, webhookIngestKey?: string | null): string {
@@ -2360,8 +2509,10 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
 </div>
 
 <div class="card" id="gemini">
-  <h2>Document reading (Gemini) ${geminiKeySaved ? `<span class="badge b-green">configured</span>` : `<span class="badge b-gray">OCR only</span>`}</h2>
-  <p class="small muted">Document AI is an installation-wide credential (a key from <span class="mono">aistudio.google.com</span>): one key serves every institution, so it is managed in the platform console — never by an individual institution.${platformOperator ? "" : " Ask the platform operator to change it."}</p>
+  <h2>Document reading (Gemini) ${geminiKeySaved
+    ? `<span class="badge ${c.geminiVisionEnabled ? "b-green" : "b-orange"}">${c.geminiVisionEnabled ? "approved policy enabled" : "credential saved · AI disabled"}</span>`
+    : `<span class="badge b-gray">OCR only</span>`}</h2>
+  <p class="small muted">Document AI is an installation-wide credential (a key from <span class="mono">aistudio.google.com</span>): one key serves every institution, so it is managed in the platform console — never by an individual institution. Saving a key alone does not enable provider calls; a separately approved, bounded runtime policy is required.${platformOperator ? "" : " Ask the platform operator to change it."}</p>
   ${platformOperator ? `<p><a class="btn ghost" href="/platform#installation">Manage in the platform console</a></p>` : ""}
 </div>
 </div>`;
@@ -2534,11 +2685,14 @@ function categoriesCard(c: Ctx): string {
   const csrf = `<input type="hidden" name="_csrf" value="${esc(c.csrf)}">`;
   const categoryRows = c.repo.listEmailCategories(c.user.organization_id ?? 1);
   const geminiKeySaved = Boolean(c.geminiAvailable);
+  const classifierEnabled = Boolean(c.geminiClassifierEnabled);
   return `<div class="card" id="categories">
   <h2>Message categories</h2>
-  <p class="small muted" style="margin-top:-6px">The labels an incoming message may be given. ${geminiKeySaved
-    ? "A Gemini key is reachable, so each message is offered to the model with <b>this list only</b> — an answer that is not on it is rejected and the deterministic matcher decides instead."
-    : "No Gemini key is saved (see Connections below), so categorization is deterministic keyword matching."}
+  <p class="small muted" style="margin-top:-6px">The labels an incoming message may be given. ${classifierEnabled
+    ? "The owner-approved runtime policy permits optional Gemini suggestions from <b>this list only</b> when a tenant has categories configured; an answer that is not on it is rejected and deterministic routing remains authoritative."
+    : geminiKeySaved
+      ? "A Gemini credential is saved, but no approved classifier policy is active; categorization remains deterministic keyword matching."
+      : "No Gemini key is saved (see Connections below), so categorization is deterministic keyword matching."}
   A label is <b>routing metadata for people</b>: it never approves, rejects or decides anything. Only these eight keys guide workflow routing |
   <span class="mono">application</span>, <span class="mono">document_submission</span>, <span class="mono">missing_document</span>,
   <span class="mono">fee_enquiry</span>, <span class="mono">general_enquiry</span>, <span class="mono">follow_up</span>,

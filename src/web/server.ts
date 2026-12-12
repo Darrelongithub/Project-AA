@@ -14,10 +14,9 @@ import { Repo } from "../db/repo";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { mountBillingRoutes } from "./billing-routes";
-import { DEFAULT_GEMINI_MODEL } from "../extraction/gemini";
 import type { PipelineContext } from "../pipeline/adapters";
-import type { Adapters } from "../pipeline/adapters";
-import { senderDeliversFor } from "../pipeline/adapters";
+import { buildAdapters, senderDeliversFor } from "../pipeline/adapters";
+import { loadConfig } from "../config";
 import type { ApplicantRow, LifecycleStage, Permission } from "../types";
 import { EMAIL_CATEGORIES, EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, PERMISSIONS, PERMISSION_LABELS, type EmailCategory } from "../types";
 import { checklistText, inspectTemplate, renderTemplate } from "../drafting";
@@ -27,7 +26,7 @@ import { validateRuleTree } from "../rules/caseType";
 import { evaluateStoredCase } from "../rules/evaluate";
 import type { RuleAction, RuleCondition, WorkflowRule } from "../rules/workflow";
 import { compareRuleOrder, describeRule, firstMatchingRule, rulesForCaseScope, ruleMatches } from "../rules/workflow";
-import { categorizeEmail, geminiCategoryLabeler } from "../categorize";
+import { categorizeEmail } from "../categorize";
 import { queueOf, QUEUES, type QueueKey } from "../rules/queues";
 import { getInboundAttachment } from "../intake/attachments";
 import { PlanLimitExceededError, PLAN_LIMIT_LABELS } from "../billing/plans";
@@ -35,16 +34,16 @@ import { getPlanUsage, enforcePlanLimits, assertPlanCapacity, assertMailboxConne
 
 import {
   accountPage, casesPage, applicantsPage, casePage, composePage, composeWindowPage, configPage, dashboardPage, loginPage, mailPage, mailThreadPage, resetPasswordPage, setupPage,
-  replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage, onboardingPage,
+  replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage, onboardingPage, aiUsagePage, aiWorkflowPage,
 } from "./pages";
 import { buildOnboardingChecklist, chooseWebForm, markTemplatesReviewed, recordSampleQueue, templateReviewDigest } from "../onboarding/progress";
+import { authorizedAiStaffContext } from "../ai/gateway";
+import { compileWorkflowDraft, previewWorkflow, validateWorkflowDefinition, WorkflowVersionRepository, type WorkflowPreview, type WorkflowReferences } from "../ai/workflow";
 import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_TEMPLATES, type ProcessTemplateId } from "../db/seed";
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
 import { avatar, layout } from "./views";
 import { authMiddleware, clearSessionCookie, csrfCheck, loginAttempt, parseCookies, requireLogin, requirePlatformAdmin, requirePlatformOwner, requireRole, sessionCookie } from "./auth";
-import { BudgetedVisionAdapter, GeminiVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
-import { GeminiWatcher, makeHeuristicWatcher } from "../watcher";
 import { log } from "../util/log";
 import type { OnceResult } from "../util/once";
 import { hashPassword, verifyPassword } from "../util/password";
@@ -84,6 +83,21 @@ export function createApp(deps: WebDeps): Express {
   const organizationId = (req?: Request): number => req?.staff?.organization_id ?? 1;
   /** The acting staff member's own tenant — the only one configuration writes may touch. */
   const ownOrganizationId = (req: Request): number => organizationId(req);
+  const workflowReferencesFor = (orgId: number): WorkflowReferences => {
+    const caseTypes = repo.listCaseTypes(orgId);
+    return {
+      caseTypeCodes: caseTypes.map((type) => type.code),
+      categoryKeys: repo.listEmailCategories(orgId).map((category) => category.key),
+      queueKeys: [...new Set([...QUEUES.map((queue) => queue.key), ...caseTypes.flatMap((type) => (type.queues ?? []).map((queue) => queue.id))])],
+      stageKeys: [...new Set([...LIFECYCLE_ORDER, ...caseTypes.flatMap((type) => (type.stages ?? []).map((stage) => stage.id))])],
+      staffIds: repo.listStaff(orgId).filter((member) => member.active === 1).map((member) => member.id),
+      templateKeys: repo.listTemplates(orgId).map((template) => template.key),
+      documentKeys: [...new Set(caseTypes.flatMap((type) => repo.listDocumentDefinitions(type.id).map((definition) => definition.key)))],
+      // Reminder dates are not configured as a typed tenant-owned reference, so
+      // the AI draft is not permitted to invent a reminder action.
+      reminderKeys: [],
+    };
+  };
   const instName = (req?: Request): string => organizationName(repo, organizationId(req));
   // PPR P1-5: every outgoing send carries the organization's sender identity
   // (From display name / Reply-To) — one wrapper so no send path can forget it.
@@ -215,8 +229,11 @@ export function createApp(deps: WebDeps): Express {
     // that cannot state it delivers raises the banner, exactly like the send
     // paths that refuse to record a delivery.
     mailDelivers: ctx.adapters?.sender?.delivers === true,
-    // Is a stored Gemini credential reachable for this installation?
+    // Credential presence and call authorization are separate statuses. A key
+    // never bypasses the owner-approved runtime policy or the trusted registry.
     geminiAvailable: geminiCredentials() !== null,
+    geminiVisionEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.providers.has("gemini") && ctx.adapters.aiRuntime.config.policy.tasks.extract_unresolved_fields?.provider === "gemini"),
+    geminiClassifierEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.providers.has("gemini") && ctx.adapters.aiRuntime.config.policy.tasks.classify_intent?.provider === "gemini"),
     googleEmail: repo.getGoogleEmailForStaff(req.staff!.id),
   });
 
@@ -1815,8 +1832,9 @@ export function createApp(deps: WebDeps): Express {
     const key = String(req.body.gemini_api_key ?? "").trim();
     if (!key) return res.send(platformView(req, undefined, undefined, "No key entered — the existing key was kept."));
     repo.setSecret("gemini_api_key", key, repo.primaryOrganizationId());
-    repo.audit(null, req.staff!.username, "platform_gemini_key_changed", "installation-wide document AI credential updated");
-    res.redirect("/platform?msg=" + encodeURIComponent("Document AI key saved for the whole installation.") + "#installation");
+    rebuildAdapters();
+    repo.audit(null, req.staff!.username, "platform_gemini_key_changed", "installation-wide document AI credential saved; no provider request was made");
+    res.redirect("/platform?msg=" + encodeURIComponent("Document AI credential saved. Provider calls remain gated by the approved runtime policy.") + "#installation");
   });
 
   app.post("/platform/public-origin", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
@@ -2001,6 +2019,158 @@ export function createApp(deps: WebDeps): Express {
       repo.getOrganization(organizationId(req)) ? repo.ensureWebhookIngestKey(organizationId(req)) : null
     ))
   );
+
+  app.get("/ai-usage", requireLogin, requireRole("admin"), (req, res) => {
+    const orgId = ownOrganizationId(req);
+    const runtime = ctx.adapters.aiRuntime;
+    const balance = runtime?.credits.balance(orgId) ?? {
+      currency: "XXX", available: 0, reserved: 0, used: 0, includedRemaining: 0, purchasedRemaining: 0,
+      reversalDebt: 0, nextExpiryAt: null, spendingAllowed: false,
+    };
+    const utcNow = new Date();
+    const dayStart = new Date(Date.UTC(utcNow.getUTCFullYear(), utcNow.getUTCMonth(), utcNow.getUTCDate())).toISOString();
+    const dailyRequests = Number((repo.db.prepare(`SELECT COUNT(*) AS n FROM ai_usage_events WHERE organization_id=? AND datetime(created_at)>=datetime(?)`)
+      .get(orgId, dayStart) as { n: number }).n);
+    const planUsage = getPlanUsage(repo.db, orgId, utcNow);
+    const operations = repo.db.prepare(`SELECT operation_id,created_at,task,status,provider,model,usage_state,input_tokens,output_tokens,
+      actual_cost_minor,cost_currency,customer_credits_reserved,customer_credits_settled,error_code
+      FROM ai_operations WHERE organization_id=? ORDER BY id DESC LIMIT 50`).all(orgId) as Array<{
+        operation_id: string; created_at: string; task: string; status: string; provider: string; model: string; usage_state: "known" | "unknown";
+        input_tokens: number | null; output_tokens: number | null; actual_cost_minor: number | null; cost_currency: string | null;
+        customer_credits_reserved: number; customer_credits_settled: number; error_code: string | null;
+      }>;
+    const unknownOperations = Number((repo.db.prepare(`SELECT COUNT(*) AS n FROM ai_provider_budget_reservations
+      WHERE organization_id=? AND status='unknown'`).get(orgId) as { n: number }).n);
+    const providerReady = Boolean(runtime && runtime.config.enabled && runtime.providers.size > 0);
+    const data = {
+      enabled: providerReady,
+      disabledReason: providerReady ? null : runtime?.config.disabledReason ?? (runtime ? "provider_credentials_missing" : "policy_not_configured"),
+      currency: balance.currency,
+      creditBalance: balance,
+      monthlyRequests: planUsage.used.monthlyAiCalls,
+      monthlyLimit: enforcePlanLimits() ? planUsage.limits.monthlyAiCalls : null,
+      dailyRequests,
+      dailyLimit: providerReady ? runtime!.config.policy.maxProviderRequestsPerOrganizationPerDay : null,
+      unknownOperations,
+      recentOperations: operations.map((row) => ({
+        operationId: row.operation_id, createdAt: row.created_at, task: row.task, status: row.status,
+        provider: row.provider, model: row.model, usageState: row.usage_state, inputTokens: row.input_tokens,
+        outputTokens: row.output_tokens, actualCostMinor: row.actual_cost_minor, costCurrency: row.cost_currency,
+        creditsReserved: row.customer_credits_reserved, creditsSettled: row.customer_credits_settled, errorCode: row.error_code,
+      })),
+      queue: runtime?.gateway.queuedTasks(orgId, 100).map((row) => ({
+        id: row.id, task: row.task, status: row.status, reasonCode: row.reason_code, inputBytes: row.input_bytes, createdAt: row.created_at,
+      })) ?? [],
+    };
+    res.send(aiUsagePage(c(req), data));
+  });
+
+  const aiWorkflowPageData = (req: Request, message?: string, preview?: { version: number; result: WorkflowPreview }) => {
+    const orgId = ownOrganizationId(req);
+    const runtime = ctx.adapters.aiRuntime;
+    const taskPolicy = runtime?.config.policy.tasks.compile_workflow;
+    const disabledReason = !runtime ? "policy_not_configured"
+      : !runtime.config.enabled ? runtime.config.disabledReason ?? "approval_gate_blocked"
+        : !taskPolicy ? "compile_task_not_configured"
+          : !runtime.providers.has(taskPolicy.provider) ? "trusted_provider_missing" : null;
+    const versions = new WorkflowVersionRepository(repo.db);
+    const active = versions.activeVersion(orgId);
+    const retryKey = typeof req.query.retry_key === "string" && /^workflow-draft-[a-f0-9]{32}$/i.test(req.query.retry_key)
+      ? req.query.retry_key : `workflow-draft-${crypto.randomBytes(16).toString("hex")}`;
+    return {
+      enabled: disabledReason === null,
+      disabledReason,
+      activeVersion: active?.version ?? null,
+      requestKey: retryKey,
+      references: workflowReferencesFor(orgId),
+      versions: versions.listVersions(orgId, 30),
+      ...(message ? { message } : {}),
+      ...(preview ? { preview } : {}),
+    };
+  };
+
+  app.get("/ai-workflows", requireLogin, requireRole("admin"), (req, res) => {
+    setNoStore(res);
+    res.send(aiWorkflowPage(c(req), aiWorkflowPageData(req, req.query.msg ? String(req.query.msg) : undefined)));
+  });
+
+  app.post("/ai-workflows/draft", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
+    const orgId = ownOrganizationId(req);
+    const requestKey = String(req.body.request_key ?? "").trim();
+    const description = typeof req.body.description === "string" ? req.body.description : "";
+    const back = (message: string, retry = false) => {
+      const query = new URLSearchParams({ msg: message });
+      if (retry) query.set("retry_key", requestKey);
+      return res.redirect(`/ai-workflows?${query.toString()}`);
+    };
+    if (!/^workflow-draft-[a-f0-9]{32}$/i.test(requestKey)) return back("Refresh the page and submit a new workflow draft request.");
+    if (!description.trim() || Buffer.byteLength(description, "utf8") > 8_000) return back("Enter a workflow description within the 8,000-byte limit.");
+    const runtime = ctx.adapters.aiRuntime;
+    if (!runtime) return back("AI workflow drafting is disabled because no runtime policy is configured.");
+    const staff = req.staff!;
+    const references = workflowReferencesFor(orgId);
+    try {
+      const compiled = await compileWorkflowDraft(runtime, {
+        context: authorizedAiStaffContext({
+          id: staff.id, organization_id: orgId, role: staff.role, active: staff.active, permissionChecked: true,
+        }),
+        idempotencyKey: requestKey,
+        description,
+        references,
+      });
+      const result = compiled.result;
+      if (result.status === "queued") return back(`Draft request queued as metadata only (queue ${result.queueId}; ${result.reasonCode}). Re-enter the same description to retry; input was not saved.`, true);
+      if (result.status === "uncertain") return back(`Provider outcome is uncertain (${result.reasonCode}); the operation remains held for reconciliation and will not be replayed.`);
+      if (result.status === "held") return back(`Draft request held (${result.reasonCode}). Check workspace status and AI usage.`);
+      if (result.status === "duplicate") return back(`This draft request was already recorded (${result.priorStatus}); no saved provider output is replayed. Refresh for a new request.`);
+      if (result.status === "no_result") return back(`No usable workflow proposal was returned (${result.reasonCode}); no version was saved.`);
+      const validation = compiled.validation;
+      if (!validation?.ok || !validation.definition) return back("The provider proposal did not pass schema or tenant-reference checks; no workflow version was saved.");
+      const version = new WorkflowVersionRepository(repo.db).saveDraft({
+        organizationId: orgId, definition: validation.definition, references,
+        actor: `staff:${staff.id}`, staffId: staff.id,
+      });
+      repo.audit(null, staff.username, "ai_workflow_draft_created", `version=${version.version}; operation=${result.operationId}; validated=1; activated=0`);
+      return back(`Validated workflow saved as immutable draft version ${version.version}. It did not change live routing or send mail.`);
+    } catch {
+      return back("Workflow drafting did not complete. No workflow rules were activated; check AI usage and ask the platform owner to review policy configuration.");
+    }
+  });
+
+  app.post("/ai-workflows/preview", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    setNoStore(res);
+    const orgId = ownOrganizationId(req);
+    const versions = new WorkflowVersionRepository(repo.db);
+    const versionNumber = Number(req.body.version);
+    const version = versions.getVersion(orgId, versionNumber);
+    if (!version) return res.redirect(`/ai-workflows?msg=${encodeURIComponent("Workflow version not found in this workspace.")}`);
+    const references = workflowReferencesFor(orgId);
+    let snapshot: unknown;
+    try { snapshot = JSON.parse(version.content_json); } catch { return res.redirect(`/ai-workflows?msg=${encodeURIComponent("Stored workflow snapshot could not be read.")}`); }
+    const validation = validateWorkflowDefinition(snapshot, references);
+    if (!validation.ok || !validation.definition) return res.redirect(`/ai-workflows?msg=${encodeURIComponent("Current tenant references no longer validate this version; review it in Configuration.")}`);
+    const kind = req.body.kind === "intake" || req.body.kind === "response" ? req.body.kind : null;
+    const caseTypeCode = String(req.body.case_type_code ?? "").trim() || null;
+    const category = String(req.body.category ?? "").trim();
+    const senderState = req.body.sender_state === "known" ? "known" : req.body.sender_state === "unknown" ? "unknown" : null;
+    const docsState = ["complete", "empty", "missing", "dirty"].includes(String(req.body.docs_state))
+      ? String(req.body.docs_state) as "complete" | "empty" | "missing" | "dirty" : null;
+    const subject = typeof req.body.subject === "string" ? req.body.subject : "";
+    const body = typeof req.body.body === "string" ? req.body.body : "";
+    const docsOnFile = Number(req.body.docs_on_file);
+    if (!kind || (caseTypeCode && !references.caseTypeCodes.includes(caseTypeCode)) ||
+        (category && !references.categoryKeys.includes(category)) || !senderState || !docsState ||
+        subject.length > 1_000 || body.length > 5_000 || !Number.isSafeInteger(docsOnFile) || docsOnFile < 0 || docsOnFile > 10_000 ||
+        !["open", "parked"].includes(String(req.body.intake_signals))) {
+      return res.redirect(`/ai-workflows?msg=${encodeURIComponent("Preview values are invalid or no longer match this workspace's configured references.")}`);
+    }
+    const result = previewWorkflow(validation.definition, {
+      organizationId: orgId, kind, caseTypeCode, senderState, subject, body,
+      hasAttachments: req.body.has_attachments === "1", category, bodyIsRef: req.body.body_is_ref === "1",
+      intakeSignals: req.body.intake_signals as "open" | "parked", docsState, docsOnFile,
+    }, version.version);
+    res.send(aiWorkflowPage(c(req), aiWorkflowPageData(req, undefined, { version: version.version, result })));
+  });
 
   // Configuration: requirements, replies, Gmail, intakes, templates, exports.
   // Case configuration moved to the STAFF area (round 3) — one home for
@@ -2843,51 +3013,24 @@ export function createApp(deps: WebDeps): Express {
     res.redirect(`/settings?msg=${encodeURIComponent(`History pulled — this organization's mail from the last ${days} days is now in All Mail.`)}#connections`);
   });
 
-  // ── Gemini (document-reading AI) — a first-class settings field ───────────
-  // The key is stored in the secret store (PPR P0-1), used by the extraction
-  // pipeline AT ONCE (no restart, no env file). "Test key" performs a real
-  // round-trip and reports exactly what happened.
+  // ── Gemini credential storage (no probe calls outside the AI gateway) ───
+  // Saving a provider key is not an authorization or an AI request. The
+  // owner-approved gateway policy alone can permit metered provider work.
   /** Gemini's secret is managed only in the installation secret store;
-   *  environment variables never supply or replace it. */
-  const geminiCredentials = (): { apiKey: string; model: string } | null => {
+   *  the approved task policy supplies the model and environment variables
+   *  never supply or replace the key. */
+  const geminiCredentials = (): { apiKey: string } | null => {
     // The installation-wide key lives in the platform-owner tenant.
     const apiKey = repo.getSecret("gemini_api_key", 1).trim();
-    if (!apiKey) return null;
-    const model = repo.getSetting("gemini_model", "").trim() || (process.env.GEMINI_MODEL ?? "").trim() || DEFAULT_GEMINI_MODEL;
-    return { apiKey, model };
+    return apiKey ? { apiKey } : null;
   };
   const rebuildAdapters = () => {
-    const credentials = geminiCredentials();
-    if (!credentials) {
-      // N1: no key means MOCK reading — say so by actually rebuilding. The
-      // old early-return left stale live Gemini adapters in place after a
-      // key removal: the dead-key watcher fails closed on every Green file
-      // (auto-replies silently stop) while the UI/audit claim "back to
-      // mock reading". Boot with no key behaves identically (mock either
-      // way, so this is a no-op there).
-      ctx.adapters = {
-        ...ctx.adapters,
-        vision: new MockVisionAdapter(),
-        watcher: makeHeuristicWatcher(),
-        // No key: classification stays deterministic (the tenant's labels are
-        // still honoured by the keyword matcher).
-        categorizer: undefined,
-      };
-      return;
-    }
-    const { apiKey, model } = credentials;
     try {
-      const next: Adapters = {
-        ...ctx.adapters,
-        vision: new BudgetedVisionAdapter(new GeminiVisionAdapter(apiKey, model), repo.visionCacheStore()),
-        watcher: ((w) => (input) => w.watch(input))(new GeminiWatcher(apiKey, model)),
-        // The same credential also powers message classification for tenants
-        // that define their own labels.
-        categorizer: geminiCategoryLabeler({ apiKey, model }),
-      };
-      ctx.adapters = next;
+      // Credential storage alone never enables a provider call. buildAdapters
+      // requires the separately owner-approved, bounded runtime policy and
+      // routes all optional model work through AiGateway.
+      ctx.adapters = buildAdapters(loadConfig(), ctx.adapters.sender, repo);
       repo.setSetting("gemini_last_error", "");
-      return;
     } catch (e) {
       repo.setSetting("gemini_last_error", (e as Error).message.slice(0, 300));
     }
@@ -2895,44 +3038,30 @@ export function createApp(deps: WebDeps): Express {
   // Boot with a key that was saved earlier (server restarts keep it working).
   rebuildAdapters();
 
-  // The AI provider key is INSTALLATION-wide (one key powers document reading,
-  // the watcher and classification for every tenant). That makes it a
+  // The AI provider key is INSTALLATION-wide (one key powers optional document
+  // vision and classification for every tenant). That makes it a
   // platform-owner credential: a customer administrator must not rewrite it, or
   // believe their subscription bought it.
-  app.post("/settings/gemini", requireLogin, requireRole("admin"), requirePlatformAdmin, csrfCheck, async (req, res) => {
+  app.post("/settings/gemini", requireLogin, requireRole("admin"), requirePlatformAdmin, csrfCheck, (req, res) => {
     const back = (m: string) => `/settings?msg=${encodeURIComponent(m)}#connections`;
     // Installation-scoped secret: organization 1 (the platform-owner tenant)
     // holds it, and only a platform owner may write it.
     const SECRET_OWNER = 1;
     const key = String(req.body.gemini_api_key ?? "").trim();
-    const model = String(req.body.gemini_model ?? DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
     if (req.body.clear !== undefined) {
       repo.deleteSecret("gemini_api_key", SECRET_OWNER);
       repo.setSetting("gemini_last_error", "");
-      // N1: the message below is only true if the adapters actually go
-      // back to mock — rebuild before claiming it.
       rebuildAdapters();
       repo.audit(null, req.staff!.username, "gemini_disabled", "API key removed — back to text/OCR reading");
       return res.redirect(back("Gemini key removed. Document reading falls back to text/OCR only."));
     }
     if (!key && !repo.hasSecret("gemini_api_key", SECRET_OWNER)) {
-      return res.redirect(back("Paste a Gemini API key first (get one free at aistudio.google.com/apikey)."));
+      return res.redirect(back("Paste a Gemini API key first (get one from your provider account)."));
     }
     if (key) repo.setSecret("gemini_api_key", key, SECRET_OWNER);
-    repo.setSetting("gemini_model", model);
-    // Prove the key with ONE real API call before claiming it works.
-    try {
-      const probe = new GeminiVisionAdapter(repo.getSecret("gemini_api_key", SECRET_OWNER), model);
-      await probe.probeKey();
-      rebuildAdapters();
-      repo.audit(null, req.staff!.username, "gemini_enabled", `live document reading on (${model})`);
-      return res.redirect(back(`Gemini is live (${model}) — unreadable scans are now read by AI, no restart needed.`));
-    } catch (e) {
-      const msg = (e as Error).message;
-      repo.setSetting("gemini_last_error", msg.slice(0, 300));
-      repo.audit(null, req.staff!.username, "gemini_test_failed", msg.slice(0, 200));
-      return res.redirect(back(`Gemini test call failed: ${msg}`));
-    }
+    rebuildAdapters();
+    repo.audit(null, req.staff!.username, "gemini_credential_saved", "installation Gemini credential saved; no provider request was made");
+    return res.redirect(back("Gemini credential saved; no provider call was made. Task models and provider work require the separate approved runtime policy."));
   });
 
   app.post("/settings/organization", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {

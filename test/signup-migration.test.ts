@@ -28,9 +28,11 @@ describe("signup integration with the tenant model", () => {
       PRAGMA user_version = 2;`);
     db.close();
     const upgraded = openDb(file);
-    expect(upgraded.pragma("user_version", { simple: true })).toBe(3);
+    expect(upgraded.pragma("user_version", { simple: true })).toBe(4);
     expect(upgraded.prepare("SELECT purpose, session_hash FROM oauth_transactions WHERE state_hash = ?").get("state-hash"))
       .toEqual({ purpose: "gmail_connect", session_hash: "session-hash" });
+    expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_operations'").get())
+      .toEqual({ name: "ai_operations" });
     expect(() => upgraded.prepare("INSERT INTO oauth_transactions (state_hash, browser_hash, purpose, expires_at) VALUES (?, ?, ?, ?)")
       .run("new-state", "browser-hash", "google_signup", "2100-01-01T00:00:00.000Z")).not.toThrow();
     expect(upgraded.pragma("foreign_key_check")).toEqual([]);

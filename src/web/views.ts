@@ -1587,7 +1587,9 @@ export function layout(opts: {
         { label: "Staff Configuration", hint: "team", href: "/staff", keys: "staff team accounts performance courses ownership" },
         { label: "Configuration", hint: "workspace setup", href: "/config", keys: "courses requirements gmail templates intakes" },
         { label: "Security Console", hint: "security", href: "/admin/security", keys: "security audit logins sessions errors pipeline provenance tampering gmail gemini health" },
-        { label: "Settings", hint: "workspace preferences", href: "/settings", keys: "settings automation targets retention" }
+        { label: "Settings", hint: "workspace preferences", href: "/settings", keys: "settings automation targets retention" },
+        { label: "AI usage", hint: "credits, provider budgets and task history", href: "/ai-usage", keys: "AI usage credits tokens provider budgets metering costs queue" },
+        { label: "AI workflow drafts", hint: "versioned proposals and local preview", href: "/ai-workflows", keys: "AI workflows draft proposal rules preview versioning" }
       );
     }
     if (opts.user.role === "admin") {
@@ -1615,6 +1617,8 @@ export function layout(opts: {
       ...(role === "admin"
         ? [
             { href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" },
+            { href: "/ai-usage", label: "AI usage", active: "ai-usage", description: "Credits, provider budgets and task history" },
+            { href: "/ai-workflows", label: "AI workflow drafts", active: "ai-workflows", description: "Versioned proposals with local preview" },
             { href: "/onboarding", label: "Getting Started", active: "onboarding", description: "Seven-step setup and readiness" },
           ]
         : []),
@@ -1634,7 +1638,7 @@ export function layout(opts: {
     ];
     const navIcons: Record<string, keyof typeof ICONS> = {
       "Overview": "grid", "Cases": "chart", "Queues": "inbox", "Mail": "archive",
-      "Compose": "send", "Billing": "card", "Getting Started": "grid", "Staff Configuration": "users", "Configuration": "gear",
+      "Compose": "send", "Billing": "card", "AI usage": "chart", "AI workflow drafts": "gear", "Getting Started": "grid", "Staff Configuration": "users", "Configuration": "gear",
       "Templates": "clip", "Security Console": "shield", "Settings": "gear", "Account": "users",
       "Platform": "shield",
     };

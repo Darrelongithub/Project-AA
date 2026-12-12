@@ -4,8 +4,8 @@
  *   npm run eval:synthetic
  *   npm run eval:synthetic -- --allow-send general_enquiry,fee_enquiry --json report.json
  *
- * Generates the deterministic 100-message synthetic corpus, evaluates the
- * product's deterministic classifier on the 30-message holdout, prints a
+ * Loads the frozen 100-message synthetic fixture, evaluates the product's
+ * deterministic classifier on the 30-message holdout, prints a
  * report and exits non-zero unless both bars are met:
  *   - holdout accuracy >= 90%
  *   - auto-send precision >= 95%
@@ -18,7 +18,7 @@ import * as fs from "node:fs";
 import {
   evaluateSyntheticCorpus,
   formatSyntheticReport,
-  generateSyntheticCorpus,
+  loadFrozenSyntheticCorpus,
   SYNTHETIC_AUTO_SEND_ALLOWLIST,
 } from "../src/eval/synthetic";
 
@@ -52,7 +52,7 @@ export function parseArgs(argv: string[]): CliOptions {
 
 export function run(argv: string[]): { report: ReturnType<typeof evaluateSyntheticCorpus>; exitCode: number } {
   const opts = parseArgs(argv);
-  const corpus = generateSyntheticCorpus();
+  const corpus = loadFrozenSyntheticCorpus();
   const report = evaluateSyntheticCorpus(corpus, { allowlist: opts.allowlist });
   process.stdout.write(`${formatSyntheticReport(report)}\n`);
   if (opts.json) {

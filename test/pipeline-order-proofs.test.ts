@@ -13,13 +13,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
 import { seedDefaults } from "../src/db/seed";
+import { AiCreditLedger } from "../src/ai/credits";
 import { hashPassword } from "../src/util/password";
 import { createApp } from "../src/web/server";
 import { loadConfig } from "../src/config";
 import { processEmail } from "../src/pipeline";
 import { buildAdapters, MockSender, MockVisionAdapter, type PipelineContext } from "../src/pipeline/adapters";
 import { makeHeuristicWatcher } from "../src/watcher";
-import { GeminiVisionAdapter } from "../src/extraction/gemini";
+import type { VisionAdapter } from "../src/extraction/gemini";
 import { extractAttachment } from "../src/extraction/extract";
 import { ocrImage, shutdownOcr } from "../src/extraction/ocr";
 import { makeScannedPdf, makeTextPdf } from "../src/simulation/pdfFactory";
@@ -28,6 +29,24 @@ import type { IncomingEmail } from "../src/types";
 
 const TEST_GEMINI_KEY = "AIzaSyDUMMY0123456789FakeProofOnly987654321";
 const TEST_MODEL = "gemini-3.8-flash";
+
+function approvedTestAiPolicy(): string {
+  const task = {
+    provider: "gemini", model: TEST_MODEL, promptVersion: "proof-prompt-v1", pipelineVersion: "proof-pipeline-v1",
+    customerCredits: 1, customerCreditCurrency: "KES", providerCurrency: "KES", worstCaseCostMinor: 10,
+    maxInputBytes: 2_000_000, maxOutputTokens: 200, timeoutMs: 5_000,
+  };
+  return JSON.stringify({
+    policy: {
+      enabled: true, ownerApproved: true, providerPricesVerified: true, providerBudgetCurrency: "KES",
+      maxProviderRequestsPerDay: 100, maxProviderRequestsPerOrganizationPerDay: 100,
+      maxInputBytesPerDay: 20_000_000, maxOutputTokensPerDay: 200_000,
+      maxConcurrentGlobal: 20, maxConcurrentPerOrganization: 10, maxDailyProviderSpendMinor: 100_000,
+      tasks: { classify_intent: task, extract_unresolved_fields: task },
+    },
+    creditPolicy: { approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES" },
+  });
+}
 
 type GeminiReplyMode = "probe" | "complaint" | "http_failure" | "off_list" | "vision";
 interface GeminiHttpCall {
@@ -43,9 +62,11 @@ let ocrResults: Array<string | null> = [];
 let originalGeminiEnv: string | undefined;
 let originalGeminiModelEnv: string | undefined;
 let originalModeEnv: string | undefined;
+let originalAiPolicyEnv: string | undefined;
 let server: ReturnType<ReturnType<typeof createApp>["listen"]> | null = null;
 let base = "";
 let repo: Repo;
+let extractionRepos: Repo[] = [];
 let ctx: PipelineContext;
 let admin: { cookie: string; csrf: string; status: number };
 
@@ -116,9 +137,16 @@ async function post(path: string, body: Record<string, string>): Promise<Respons
 }
 
 async function createAuthenticatedSettingsApp(): Promise<void> {
+  process.env.MODE = "live";
   repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
   configureTestOrganization(repo);
+  new AiCreditLedger(repo.db, {
+    approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES",
+  }).grant({
+    organizationId: 1, businessKey: "proof-ai-credit-grant", credits: 1_000, currency: "KES",
+    sourceType: "included", actor: { kind: "system" },
+  });
   repo.createStaff("proof-admin", "Proof Admin", hashPassword("proof-admin-pass-1"), "admin");
   // The model key is installation-wide and platform-only now.
   repo.setPlatformAdmin(repo.getStaffByUsername("proof-admin")!.id, true);
@@ -144,10 +172,10 @@ async function configureThroughSettings(): Promise<void> {
   }
   const saved = await post("/settings/gemini", { gemini_api_key: TEST_GEMINI_KEY, gemini_model: TEST_MODEL });
   expect(saved.status).toBe(302);
-  expect(decodeURIComponent(saved.headers.get("location") ?? "")).toMatch(/Gemini is live/i);
+  expect(decodeURIComponent(saved.headers.get("location") ?? "")).toMatch(/credential saved/i);
   expect(repo.getSecret("gemini_api_key", 1)).toBe(TEST_GEMINI_KEY);
   expect(ctx.adapters.categorizer).toBeTypeOf("function");
-  expect(geminiCalls).toHaveLength(1); // the Settings key probe, through the SDK HTTP boundary
+  expect(geminiCalls).toHaveLength(0); // saving a key never makes a billable probe call
 }
 
 function addComplaintIntakeRule(decision: "create" | "ignore", auditCode: string): void {
@@ -183,12 +211,15 @@ function chronologicalCaseAudit(applicantId: number) {
 }
 
 beforeEach(() => {
+  extractionRepos = [];
   originalGeminiEnv = process.env.GEMINI_API_KEY;
   originalGeminiModelEnv = process.env.GEMINI_MODEL;
   originalModeEnv = process.env.MODE;
+  originalAiPolicyEnv = process.env.AI_RUNTIME_POLICY_JSON;
   delete process.env.GEMINI_API_KEY;
   delete process.env.GEMINI_MODEL;
-  delete process.env.MODE;
+  process.env.MODE = "live";
+  process.env.AI_RUNTIME_POLICY_JSON = approvedTestAiPolicy();
   replyMode = "probe";
   geminiCalls = [];
   executionOrder = [];
@@ -201,12 +232,15 @@ afterEach(async () => {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
   await shutdownOcr();
+  for (const proofRepo of extractionRepos) proofRepo.db.close();
   if (originalGeminiEnv === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = originalGeminiEnv;
   if (originalGeminiModelEnv === undefined) delete process.env.GEMINI_MODEL;
   else process.env.GEMINI_MODEL = originalGeminiModelEnv;
   if (originalModeEnv === undefined) delete process.env.MODE;
   else process.env.MODE = originalModeEnv;
+  if (originalAiPolicyEnv === undefined) delete process.env.AI_RUNTIME_POLICY_JSON;
+  else process.env.AI_RUNTIME_POLICY_JSON = originalAiPolicyEnv;
 });
 
 describe("Gemini-first email categorization through authenticated Settings", () => {
@@ -233,15 +267,15 @@ describe("Gemini-first email categorization through authenticated Settings", () 
     // The same key becomes active only after it is deliberately saved in the
     // secret store. Removing that secret must not fall back to the still-set env.
     const saved = await post("/settings/gemini", { gemini_api_key: TEST_GEMINI_KEY, gemini_model: TEST_MODEL });
-    expect(decodeURIComponent(saved.headers.get("location") ?? "")).toMatch(/Gemini is live/i);
+    expect(decodeURIComponent(saved.headers.get("location") ?? "")).toMatch(/credential saved/i);
     expect(ctx.adapters.vision.constructor.name).toBe("BudgetedVisionAdapter");
-    expect(geminiCalls).toHaveLength(1); // explicit Settings probe only
+    expect(geminiCalls).toHaveLength(0); // saving the credential does not make a provider request
 
     const cleared = await post("/settings/gemini", { clear: "1" });
     expect(decodeURIComponent(cleared.headers.get("location") ?? "")).toContain("falls back to text/OCR only");
     expect(repo.getSecret("gemini_api_key", 1)).toBe("");
     expect(ctx.adapters.vision.constructor.name).toBe("MockVisionAdapter");
-    expect(geminiCalls).toHaveLength(1); // no environment-key fallback after removal
+    expect(geminiCalls).toHaveLength(0); // no environment-key fallback after removal
   });
 
   it("uses the saved real adapter before intake matching; audit records the model result", async () => {
@@ -271,7 +305,7 @@ describe("Gemini-first email categorization through authenticated Settings", () 
 
   it.each([
     ["http_failure", "outcome=failed", "label=general_enquiry"],
-    ["off_list", "outcome=rejected; label=approve_everything; confidence=0.99", "label=general_enquiry"],
+    ["off_list", "outcome=failed; reason=Gemini request failed: AI task did not return a result (no_valid_result)", "label=general_enquiry"],
   ] as const)("runs the regex fallback only after Gemini %s", async (mode, geminiAudit, fallbackAudit) => {
     await createAuthenticatedSettingsApp();
     await configureThroughSettings();
@@ -312,8 +346,22 @@ describe("Gemini-first email categorization through authenticated Settings", () 
   });
 });
 
-describe("PDF text, real offline OCR, then Gemini HTTP fallback", () => {
-  const localVision = () => new GeminiVisionAdapter(TEST_GEMINI_KEY, TEST_MODEL);
+async function gatewayVision(): Promise<VisionAdapter> {
+  const proofRepo = new Repo(openDb(":memory:"));
+  extractionRepos.push(proofRepo);
+  seedDefaults(proofRepo);
+  const { organizationId } = configureTestOrganization(proofRepo);
+  proofRepo.setSecret("gemini_api_key", TEST_GEMINI_KEY, 1);
+  new AiCreditLedger(proofRepo.db, {
+    approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES",
+  }).grant({
+    organizationId, businessKey: "proof-extraction-credits", credits: 1_000, currency: "KES",
+    sourceType: "included", actor: { kind: "system" },
+  });
+  return buildAdapters(loadConfig(), new MockSender(), proofRepo).vision;
+}
+
+describe("PDF text, real offline OCR, then bounded gateway vision fallback", () => {
   const trackedRealOcr = async (image: Buffer, ext?: "png" | "jpg"): Promise<string | null> => {
     executionOrder.push("ocr:start");
     const text = await ocrImage(image, ext);
@@ -327,7 +375,7 @@ describe("PDF text, real offline OCR, then Gemini HTTP fallback", () => {
     const pdf = await makeTextPdf(["SERVICE REQUEST FORM", "NAME: ALICE EXAMPLE", "CONSENT: YES"]);
     const result = await extractAttachment(
       { filename: "digital.pdf", mimeType: "application/pdf", content: pdf },
-      { vision: localVision(), ocr: trackedRealOcr }
+      { vision: await gatewayVision(), ocr: trackedRealOcr, organizationId: 1 }
     );
     expect(result.method).toBe("pdf_text");
     expect(result.text).toContain("ALICE EXAMPLE");
@@ -341,7 +389,7 @@ describe("PDF text, real offline OCR, then Gemini HTTP fallback", () => {
     const pdf = await makeScannedPdf(["SERVICE REQUEST FORM", "NAME: ALICE EXAMPLE", "CONSENT: YES"]);
     const result = await extractAttachment(
       { filename: "scanned.pdf", mimeType: "application/pdf", content: pdf },
-      { vision: localVision(), ocr: trackedRealOcr }
+      { vision: await gatewayVision(), ocr: trackedRealOcr, organizationId: 1 }
     );
     expect(result.method).toBe("ocr");
     expect(result.text).toContain("SERVICE REQUEST FORM");
@@ -357,7 +405,7 @@ describe("PDF text, real offline OCR, then Gemini HTTP fallback", () => {
     const pdf = await makeScannedPdf([]); // blank scanned page: real Tesseract returns no usable text
     const result = await extractAttachment(
       { filename: "unreadable-scan.pdf", mimeType: "application/pdf", content: pdf },
-      { vision: localVision(), ocr: trackedRealOcr }
+      { vision: await gatewayVision(), ocr: trackedRealOcr, organizationId: 1 }
     );
     expect(executionOrder.filter((event) => event === "ocr:start").length).toBeGreaterThan(0);
     expect(executionOrder.filter((event) => event === "ocr:complete").length).toBeGreaterThan(0);
@@ -369,6 +417,6 @@ describe("PDF text, real offline OCR, then Gemini HTTP fallback", () => {
     expect(result.method).toBe("gemini_vision");
     expect(result.text).toContain("GEMINI READER");
     expect(geminiCalls[0].apiKey).toBe(TEST_GEMINI_KEY);
-    expect(geminiCalls[0].prompt).toContain("Transcribe the visible text faithfully");
+    expect(geminiCalls[0].prompt).toContain("Read visible text and fields only");
   });
 });

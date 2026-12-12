@@ -5,7 +5,6 @@
 import { DEFAULT_INTAKE_HOTWORDS } from "./intake";
 import type { Repo } from "./db/repo";
 import { envInt } from "./util/envnum";
-import { DEFAULT_GEMINI_MODEL } from "./extraction/gemini";
 import * as dotenv from "dotenv";
 
 dotenv.config();
@@ -14,7 +13,6 @@ export interface AppConfig {
   mode: "mock" | "live";
   dbPath: string;
   port: number;
-  geminiModel: string;
   gmail?: {
     address: string;
     clientId: string;
@@ -44,7 +42,6 @@ export function loadConfig(): AppConfig {
     mode,
     dbPath: env.DB_PATH || "./data/email-sorter.sqlite",
     port: envInt(env.PORT, 8080),
-    geminiModel: env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
     gmail: gmailConfigured
       ? {
           address: env.GMAIL_ADDRESS!,

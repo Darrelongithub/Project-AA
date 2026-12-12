@@ -18,6 +18,8 @@ import type {
   EmailCategory,
   EmailRecord,
   ExtractionMethod,
+  ExtractionProvenanceMetadata,
+  ExtractionProvenanceSourceKind,
   ExtractedFields,
   Flag,
   LifecycleStage,
@@ -1779,6 +1781,53 @@ export class Repo {
   resolveRequirements(code: string | null, _intake: string | null, organizationId = 1): RequirementSetEntry[] {
     const type = code ? this.getCaseType(code, organizationId) : undefined;
     return type ? this.listDocumentDefinitions(type.id).map((definition) => ({ document_type: definition.key, label: definition.label, required: definition.required, blocking: definition.blocking })) : [];
+  }
+
+  /** Append content-free extraction provenance. Replays are idempotent; rows cannot be updated or deleted. */
+  recordExtractionProvenance(input: {
+    organizationId: number;
+    sourceEmailId: string;
+    attachmentIndex: number;
+    contentSha256: string;
+    configVersion: string;
+    extractionMethod: ExtractionMethod;
+    provenance: ExtractionProvenanceMetadata;
+    actorKind: "staff" | "workflow" | "system";
+  }): boolean {
+    const organizationId = this.requireOrganizationId(input.organizationId, "recordExtractionProvenance");
+    const sourceEmailId = input.sourceEmailId.trim();
+    const configVersion = input.configVersion.trim();
+    if (!sourceEmailId || sourceEmailId.length > 512 || /[\r\n\0]/.test(sourceEmailId) ||
+        !Number.isSafeInteger(input.attachmentIndex) || input.attachmentIndex < 0 || input.attachmentIndex > 1000 ||
+        !/^[a-f0-9]{64}$/i.test(input.contentSha256) ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(configVersion) ||
+        !["pdf_text", "ocr", "pdf_raster", "gemini_vision", "none"].includes(input.extractionMethod) ||
+        !["staff", "workflow", "system"].includes(input.actorKind)) {
+      throw new Error("Invalid extraction provenance identity or version.");
+    }
+    const metadata = input.provenance;
+    if (!metadata || typeof metadata !== "object") throw new Error("Invalid extraction provenance measurements.");
+    const expectedKinds: Record<Exclude<ExtractionMethod, "ocr">, ExtractionProvenanceSourceKind> = {
+      pdf_text: "pdf_text", pdf_raster: "page_raster_ocr", gemini_vision: "gemini_vision", none: "none",
+    };
+    const sourceKindValid = input.extractionMethod === "ocr"
+      ? metadata.sourceKind === "embedded_ocr" || metadata.sourceKind === "image_ocr"
+      : metadata.sourceKind === expectedKinds[input.extractionMethod];
+    const validCount = (value: number | null, max: number) => value === null || (Number.isSafeInteger(value) && value >= 0 && value <= max);
+    if (!metadata || !sourceKindValid || typeof metadata.aiUsed !== "boolean" ||
+        !validCount(metadata.pageCount, 100_000) || !validCount(metadata.pagesProcessed, 100_000) ||
+        !Number.isSafeInteger(metadata.ocrElapsedMs) || metadata.ocrElapsedMs < 0) {
+      throw new Error("Invalid extraction provenance measurements.");
+    }
+    const result = this.db.prepare(`INSERT OR IGNORE INTO extraction_provenance
+      (organization_id,source_email_id,attachment_index,content_sha256,extraction_config_version,extraction_method,
+       source_kind,page_count,pages_processed,ocr_elapsed_ms,ai_used,actor_kind)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      organizationId, sourceEmailId, input.attachmentIndex, input.contentSha256.toLowerCase(), configVersion,
+      input.extractionMethod, metadata.sourceKind, metadata.pageCount, metadata.pagesProcessed,
+      metadata.ocrElapsedMs, metadata.aiUsed ? 1 : 0, input.actorKind,
+    );
+    return Number(result.changes) === 1;
   }
 
   // ── Documents (features 5, 6, 9, 22) ─────────────────────────────────────

@@ -413,7 +413,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
     }
   });
 
-  it("Gemini bad key: failure is stored and visible; a restart keeps the state", async () => {
+  it("saving a Gemini credential makes no provider probe; a restart keeps only the saved credential", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "or4-"));
     const dbPath = path.join(tmp, "db.sqlite");
     const repo = new Repo(openDb(dbPath));
@@ -448,16 +448,18 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       });
       expect(res.status).toBe(302);
       const loc = decodeURIComponent(res.headers.get("location") || "");
-      expect(loc).toMatch(/failed/i);
-      expect(repo.getSetting("gemini_last_error", "")).not.toBe("");
+      expect(loc).toMatch(/credential saved/i);
+      expect(loc).toMatch(/no provider call was made/i);
+      expect(repo.getSetting("gemini_last_error", "")).toBe("");
       const html = await (await fetch(`${base}/platform`, { headers: { cookie } })).text();
-      expect(html).toContain("Last test failed");
+      expect(html).toContain("credential saved");
+      expect(html).toContain("Saving a credential never makes a provider probe call");
     } finally {
       server.close();
     }
-    // Restart: a fresh Repo over the same file still has the key + the error.
+    // Restart: a fresh Repo over the same file still has the key and no synthetic test error.
     const reborn = new Repo(openDb(dbPath));
     expect(reborn.getSecret("gemini_api_key", 1)).toBe("AIza-fake-key-not-real");
-    expect(reborn.getSetting("gemini_last_error", "")).not.toBe("");
+    expect(reborn.getSetting("gemini_last_error", "")).toBe("");
   }, 60_000);
 });
