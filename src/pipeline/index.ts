@@ -19,6 +19,7 @@
  * Automation here is strictly FACTUAL: receipts, missing-doc lists, status
  * answers. Anything ambiguous queues for a human. Never a decision.
  */
+import { createHash } from "node:crypto";
 import type {
   Classification,
   DerivedFlag,
@@ -42,6 +43,7 @@ import { categorizeEmail, classifyWithConfiguredCategories, priorityForCategory,
 import { emailTargetsKnownApplicant } from "../matching";
 import { classifyIntakeEmail, DEFAULT_INTAKE_HOTWORDS, intakeHotwordList } from "../intake";
 import { firstMatchingRule, rulesForCaseScope, replyStateOf, describeRule, type RuleAction, type RuleMatchInput, type WorkflowRule } from "../rules/workflow";
+import { WorkflowVersionRepository } from "../ai/workflow";
 import { extractPhone, inferIntake } from "../enrich";
 import { extractGenericFacts } from "../extraction/fields";
 import { checklistText, pickQueuedDraft, renderTemplate, type Draft, type DraftContext } from "../drafting";
@@ -124,7 +126,7 @@ function resolveIntakeTenant(
   };
 }
 
-export async function processEmail(
+async function processEmailResolved(
   email: IncomingEmail,
   ctx: PipelineContext,
   opts: PipelineOptions = DEFAULT_OPTS
@@ -1383,3 +1385,33 @@ async function processEmailInner(
 }
 
 
+
+/**
+ * Public pipeline entry point. The wrapper records the active immutable
+ * workflow version for each successfully claimed intake run; deterministic
+ * outcomes and evidence gates stay entirely inside processEmailResolved.
+ */
+export async function processEmail(
+  email: IncomingEmail,
+  ctx: PipelineContext,
+  opts: PipelineOptions = DEFAULT_OPTS
+): Promise<ProcessResult> {
+  const result = await processEmailResolved(email, ctx, opts);
+  const organizationId = email.organizationId;
+  if (Number.isSafeInteger(organizationId) && (organizationId ?? 0) > 0 && !result.skipped) {
+    try {
+      new WorkflowVersionRepository(ctx.repo.db).recordRun({
+        organizationId: organizationId!,
+        runKey: `pipeline:${organizationId}:${createHash("sha256").update(email.id).digest("hex")}`,
+        triggerKind: "email_intake",
+        status: "completed",
+        resultCode: "intake_processed",
+        actor: "workflow",
+      });
+    } catch (error) {
+      ctx.repo.audit(null, "system", "workflow_run_provenance_failed",
+        `reason=${error instanceof Error ? error.name : "unknown"}; message_id_hash=${createHash("sha256").update(email.id).digest("hex").slice(0, 16)}`);
+    }
+  }
+  return result;
+}

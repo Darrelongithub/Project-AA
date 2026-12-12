@@ -40,6 +40,9 @@ import { registerPage } from "./register-page";
 import { buildOnboardingChecklist, chooseWebForm, markTemplatesReviewed, recordSampleQueue, templateReviewDigest } from "../onboarding/progress";
 import { authorizedAiStaffContext } from "../ai/gateway";
 import { compileWorkflowDraft, previewWorkflow, validateWorkflowDefinition, WorkflowVersionRepository, type WorkflowPreview, type WorkflowReferences } from "../ai/workflow";
+import { WorkflowActivationError, WorkflowActivationService } from "../ai/workflow-activation";
+import { WorkflowInstructionHold } from "../ai/workflow-instructions";
+import { buildReplyDraftInput, draftAiReply, writeAiReplyDraft } from "../ai/reply-draft";
 import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_TEMPLATES, type ProcessTemplateId } from "../db/seed";
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
@@ -234,7 +237,17 @@ export function createApp(deps: WebDeps): Express {
     // never bypasses the owner-approved runtime policy or the trusted registry.
     geminiAvailable: geminiCredentials() !== null,
     geminiVisionEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.providers.has("gemini") && ctx.adapters.aiRuntime.config.policy.tasks.extract_unresolved_fields?.provider === "gemini"),
+    aiVisionEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.config.policy.tasks.extract_unresolved_fields && ctx.adapters.aiRuntime.providers.has(ctx.adapters.aiRuntime.config.policy.tasks.extract_unresolved_fields.provider)),
+    aiVisionProvider: ctx.adapters.aiRuntime?.config.policy.tasks.extract_unresolved_fields?.provider ?? null,
     geminiClassifierEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.providers.has("gemini") && ctx.adapters.aiRuntime.config.policy.tasks.classify_intent?.provider === "gemini"),
+    aiClassifierEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.config.policy.tasks.classify_intent && ctx.adapters.aiRuntime.providers.has(ctx.adapters.aiRuntime.config.policy.tasks.classify_intent.provider)),
+    aiClassifierProvider: ctx.adapters.aiRuntime?.config.policy.tasks.classify_intent?.provider ?? null,
+    aiReplyEnabled: Boolean(ctx.adapters.aiRuntime?.config.enabled && ctx.adapters.aiRuntime.config.policy.tasks.draft_reply && ctx.adapters.aiRuntime.providers.has(ctx.adapters.aiRuntime.config.policy.tasks.draft_reply.provider)),
+    aiProviderLabel: (() => {
+      const provider = ctx.adapters.aiRuntime?.config.policy.tasks.draft_reply?.provider;
+      if (!provider) return "not configured";
+      return provider === "gemini" || provider === "groq" ? provider : `FAKE PROVIDER (${provider})`;
+    })(),
     googleEmail: repo.getGoogleEmailForStaff(req.staff!.id),
   });
 
@@ -1280,6 +1293,72 @@ export function createApp(deps: WebDeps): Express {
       caseType: repo.caseTypeForCase(a.id)?.name,
     });
 
+  /** Gateway-backed AI text proposal. The only write is an approval-only outbox draft. */
+  app.post("/case/:id/ai-reply", requireLogin, requirePermission("send_automated"), csrfCheck, async (req, res) => {
+    setNoStore(res);
+    const id = Number(req.params.id);
+    const orgId = ownOrganizationId(req);
+    const requestKey = String(req.body.request_key ?? "").trim();
+    const action = String(req.body.action ?? "draft");
+    const templateKey = String(req.body.template_key ?? "").trim();
+    const hold = (reason: string, message: string) => {
+      repo.audit(id, req.staff!.username, "ai_reply_draft_hold", `reason=${reason.slice(0, 100)}; sent=0; approved=0`);
+      return res.redirect(backToCase(id, message));
+    };
+    if (!/^ai-reply-[a-f0-9]{32}$/i.test(requestKey) || !["draft", "regenerate"].includes(action) || !templateKey) {
+      return hold("draft_invalid_request", "Refresh the case page and submit a new AI draft request. Intake and template processing were not changed.");
+    }
+    const runtime = ctx.adapters.aiRuntime;
+    const taskPolicy = runtime?.config.policy.tasks.draft_reply;
+    if (!runtime || !runtime.config.enabled || !taskPolicy || !runtime.providers.has(taskPolicy.provider)) {
+      return hold("draft_disabled", "AI drafting is disabled by the owner-approved runtime policy. Intake and template drafts remain available.");
+    }
+    let input: ReturnType<typeof buildReplyDraftInput>;
+    try {
+      input = buildReplyDraftInput(repo, id, orgId, templateKey);
+    } catch {
+      return hold("draft_wrong_tenant", "Choose a case and template from this workspace. No draft was created and no mail was sent.");
+    }
+    if (action === "regenerate") {
+      const prior = String(req.body.regenerate_of ?? "").trim() || repo.queuedOutbox(id)?.source_ai_operation_id || "";
+      input.regenerationOf = /^[a-zA-Z0-9:_-]{8,180}$/.test(prior) ? prior : null;
+    }
+    try {
+      const result = await draftAiReply(runtime, {
+        context: authorizedAiStaffContext({
+          id: req.staff!.id, organization_id: orgId, role: req.staff!.role, active: req.staff!.active, permissionChecked: true,
+        }),
+        idempotencyKey: requestKey,
+        input,
+      });
+      if (result.status === "queued") {
+        return hold(`deferred_${result.reasonCode}`, `AI drafting is held for bounded encrypted replay (queue ${result.queueId}; ${result.reasonCode}). Intake and template processing continue; no mail was sent.`);
+      }
+      if (result.status === "uncertain") {
+        return hold(`draft_uncertain_${result.reasonCode}`, "The provider outcome is uncertain and held for reconciliation. No draft was written; intake and template processing continue.");
+      }
+      if (result.status === "held") {
+        return hold(`draft_held_${result.reasonCode}`, `AI drafting was held (${result.reasonCode}). Intake and template processing continue; no mail was sent.`);
+      }
+      if (result.status === "duplicate") {
+        return hold("draft_duplicate", `This AI draft request was already recorded (${result.priorStatus}); refresh for a new request. No additional charge was made.`);
+      }
+      if (result.status === "no_result") {
+        return hold(`draft_failure_${result.reasonCode}`, `No valid AI draft was produced (${result.reasonCode}). Intake and template processing continue; no mail was sent.`);
+      }
+      if (result.status !== "succeeded") {
+        return hold("draft_failure_unknown_status", "AI drafting did not complete. Intake and template processing are unchanged; no mail was sent.");
+      }
+      writeAiReplyDraft(repo, input, result.operationId, result.output.draft);
+      repo.audit(id, req.staff!.username, action === "regenerate" ? "ai_reply_regenerated" : "ai_reply_draft_created",
+        `operation=${result.operationId}; provider=${taskPolicy.provider}; model=${taskPolicy.model}; needs_approval=1; sent=0; approved=0${input.regenerationOf ? `; regeneration_of=${input.regenerationOf}` : ""}`);
+      return res.redirect(backToCase(id, "AI-generated draft saved for human approval. It was not sent, approved or used as a case outcome."));
+    } catch (error) {
+      const reason = error instanceof Error && /draft_source_deleted/.test(error.message) ? "draft_source_deleted" : "draft_failure_exception";
+      return hold(reason, "AI drafting did not complete. Intake and deterministic/template processing are unchanged; no mail was sent.");
+    }
+  });
+
   // ── Gmail-style mail window ─────────────────────────────────────────────────
   // Every conversation (received AND sent), grouped by thread, newest first.
   // Incoming mail arrives unread; opening a conversation reads it. Scoped by
@@ -1603,7 +1682,7 @@ export function createApp(deps: WebDeps): Express {
   app.get("/cases", requireLogin, (req, res) => {
     const ctx = c(req);
     res.send(registerPage({
-      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf,
+      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf, theme: ctx.theme,
       mailDelivers: ctx.mailDelivers, gmailConfigured: ctx.gmailConfigured,
     }, {
       stage: req.query.stage ? String(req.query.stage) : undefined,
@@ -1864,6 +1943,17 @@ export function createApp(deps: WebDeps): Express {
     res.redirect("/platform?msg=" + encodeURIComponent("Document AI credential saved. Provider calls remain gated by the approved runtime policy.") + "#installation");
   });
 
+  // Platform-managed Groq credential. No provider probe, no policy change.
+  app.post("/platform/groq", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const key = String(req.body.groq_api_key ?? "").trim();
+    if (!key) return res.send(platformView(req, undefined, undefined, "No key entered — the existing key was kept."));
+    repo.setSecret("groq_api_key", key, repo.primaryOrganizationId());
+    rebuildAdapters();
+    repo.audit(null, req.staff!.username, "platform_groq_key_changed", "installation-wide Groq credential saved; no provider request was made");
+    res.redirect("/platform?msg=" + encodeURIComponent("Groq credential saved. Provider calls remain gated by the approved runtime policy.") + "#installation");
+  });
+
   app.post("/platform/public-origin", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
     setNoStore(res);
     const raw = String(req.body.public_origin ?? "").trim();
@@ -2101,6 +2191,7 @@ export function createApp(deps: WebDeps): Express {
         : !taskPolicy ? "compile_task_not_configured"
           : !runtime.providers.has(taskPolicy.provider) ? "trusted_provider_missing" : null;
     const versions = new WorkflowVersionRepository(repo.db);
+    const activationService = new WorkflowActivationService(repo);
     const active = versions.activeVersion(orgId);
     const retryKey = typeof req.query.retry_key === "string" && /^workflow-draft-[a-f0-9]{32}$/i.test(req.query.retry_key)
       ? req.query.retry_key : `workflow-draft-${crypto.randomBytes(16).toString("hex")}`;
@@ -2109,6 +2200,8 @@ export function createApp(deps: WebDeps): Express {
       disabledReason,
       activeVersion: active?.version ?? null,
       requestKey: retryKey,
+      activationKey: `workflow-action-${crypto.randomBytes(16).toString("hex")}`,
+      activationHistory: activationService.activations(orgId, 12),
       references: workflowReferencesFor(orgId),
       versions: versions.listVersions(orgId, 30),
       ...(message ? { message } : {}),
@@ -2146,7 +2239,7 @@ export function createApp(deps: WebDeps): Express {
         references,
       });
       const result = compiled.result;
-      if (result.status === "queued") return back(`Draft request queued as metadata only (queue ${result.queueId}; ${result.reasonCode}). Re-enter the same description to retry; input was not saved.`, true);
+      if (result.status === "queued") return back(`Draft request held for encrypted, retention-aware replay (queue ${result.queueId}; ${result.reasonCode}). The authorized worker will recheck current policy and credits; no plaintext input was written to the operation ledger.`, true);
       if (result.status === "uncertain") return back(`Provider outcome is uncertain (${result.reasonCode}); the operation remains held for reconciliation and will not be replayed.`);
       if (result.status === "held") return back(`Draft request held (${result.reasonCode}). Check workspace status and AI usage.`);
       if (result.status === "duplicate") return back(`This draft request was already recorded (${result.priorStatus}); no saved provider output is replayed. Refresh for a new request.`);
@@ -2159,7 +2252,11 @@ export function createApp(deps: WebDeps): Express {
       });
       repo.audit(null, staff.username, "ai_workflow_draft_created", `version=${version.version}; operation=${result.operationId}; validated=1; activated=0`);
       return back(`Validated workflow saved as immutable draft version ${version.version}. It did not change live routing or send mail.`);
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkflowInstructionHold) {
+        repo.audit(null, staff.username, "workflow_instruction_hold", `reason=${error.code}; questions=${error.questions.length}; provider_called=0; activated=0`);
+        return back(`Instruction held for review (${error.code}). ${error.questions.join(" ")} No provider request was made and no rules changed.`);
+      }
       return back("Workflow drafting did not complete. No workflow rules were activated; check AI usage and ask the platform owner to review policy configuration.");
     }
   });
@@ -2198,6 +2295,54 @@ export function createApp(deps: WebDeps): Express {
     }, version.version);
     res.send(aiWorkflowPage(c(req), aiWorkflowPageData(req, undefined, { version: version.version, result })));
   });
+
+  // Explicit owner approval is the only path from immutable draft to live rules.
+  const handleWorkflowActivation = (action: "activate" | "rollback" | "deactivate") => (req: Request, res: Response): void => {
+    setNoStore(res);
+    const orgId = ownOrganizationId(req);
+    const requestKey = String(req.body.request_key ?? "").trim();
+    const expectedRaw = String(req.body.expected_active_version ?? "").trim();
+    const expected = expectedRaw === "" ? null : Number(expectedRaw);
+    const version = action === "deactivate" ? undefined : Number(req.body.version);
+    if (!/^workflow-action-[a-f0-9]{32}$/i.test(requestKey) || req.body.explicit_approval !== "1" ||
+        !("expected_active_version" in req.body) || (expected !== null && (!Number.isSafeInteger(expected) || expected < 1)) ||
+        (action !== "deactivate" && (!Number.isSafeInteger(version) || (version ?? 0) < 1))) {
+      res.status(400).type("text").send("workflow_activation_invalid_approval");
+      return;
+    }
+    const input = {
+      organizationId: orgId,
+      staffId: req.staff!.id,
+      staffRole: req.staff!.role,
+      actor: req.staff!.username,
+      ...(action !== "deactivate" ? { version: version! } : {}),
+      expectedActiveVersion: expected,
+      idempotencyKey: requestKey,
+      explicitApproval: true,
+      note: String(req.body.note ?? "").replace(/[\r\n\0]/g, " ").slice(0, 300),
+    };
+    const service = new WorkflowActivationService(repo);
+    try {
+      if (action === "activate") service.activate(input);
+      else if (action === "rollback") service.rollback(input);
+      else service.deactivate(input);
+      const message = action === "deactivate"
+        ? "AI workflow deactivated. Managed live rules were removed; unsent AI drafts were held for fresh human approval. No mail was sent."
+        : `Workflow version ${version} ${action === "rollback" ? "rolled back" : "activated"} transactionally. Unsent AI drafts were held; no mail was sent.`;
+      res.redirect(`/ai-workflows?msg=${encodeURIComponent(message)}`);
+    } catch (error) {
+      if (error instanceof WorkflowActivationError) {
+        const conflict = error.code.includes("conflict") || error.code === "rollback_never_activated";
+        const notFound = error.code.includes("not_found") || error.code.includes("wrong_tenant_reference");
+        res.status(conflict ? 409 : notFound ? 404 : 400).type("text").send(`workflow_${action}_blocked: ${error.code}`);
+        return;
+      }
+      res.status(400).type("text").send(`workflow_${action}_blocked: activation_failed`);
+    }
+  };
+  app.post("/ai-workflows/activate", requireLogin, requireRole("admin"), requirePermission("publish_rules"), csrfCheck, handleWorkflowActivation("activate"));
+  app.post("/ai-workflows/rollback", requireLogin, requireRole("admin"), requirePermission("publish_rules"), csrfCheck, handleWorkflowActivation("rollback"));
+  app.post("/ai-workflows/deactivate", requireLogin, requireRole("admin"), requirePermission("publish_rules"), csrfCheck, handleWorkflowActivation("deactivate"));
 
   // Configuration: requirements, replies, Gmail, intakes, templates, exports.
   // Case configuration moved to the STAFF area (round 3) — one home for

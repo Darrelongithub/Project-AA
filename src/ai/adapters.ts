@@ -9,7 +9,7 @@ import type { AiRuntime } from "./policy";
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
-function strictVision(value: unknown): VisionExtraction | null {
+export function strictVisionValidator(value: unknown): VisionExtraction | null {
   const item = record(value);
   const documentTypes = ["request_form", "id", "birth_cert", "passport_photo", "supporting_document", "unknown"];
   const fieldKeys = ["name", "idNumber", "issueDate", "dateOfBirth"];
@@ -49,7 +49,8 @@ export class GatewayVisionAdapter implements VisionAdapter {
       task: "extract_unresolved_fields",
       idempotencyKey: `vision:${taskPolicy.promptVersion}:${digest}`,
       input: { mimeType: att.mimeType, contentBase64: att.content.toString("base64") },
-      validateOutput: strictVision,
+      validateOutput: strictVisionValidator,
+      replay: { sourceKind: "case_attachment", sourceId: `attachment:${digest}` },
     });
     if (call.status === "succeeded") return call.output;
     if (call.status === "no_result") return null;
@@ -76,10 +77,16 @@ export function makeGatewayCategoryLabeler(runtime: AiRuntime): CategoryLabeler 
       input: { ...stableInput, categories },
       validateOutput: (value) => {
         const item = record(value);
-        if (!item || Object.keys(item).some((key) => !["label", "confidence"].includes(key)) ||
-            typeof item.label !== "string" || !categories.includes(item.label) || typeof item.confidence !== "number" ||
-            !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1) return null;
+        if (!item || Object.keys(item).some((key) => !["label", "confidence", "abstain"].includes(key)) ||
+            item.abstain === true || typeof item.label !== "string" || !categories.includes(item.label) ||
+            typeof item.confidence !== "number" || !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1) return null;
+        // `source: "gemini"` is the existing model-source enum, not a provider claim.
         return { label: item.label, confidence: item.confidence, source: "gemini" } as ConfiguredCategoryLabel;
+      },
+      replay: {
+        sourceKind: "case_message",
+        sourceId: typeof input.correlationId === "string" && input.correlationId.length <= 180 && !/[\r\n\0]/.test(input.correlationId)
+          ? input.correlationId : `message:${correlation}`,
       },
     });
     if (result.status === "succeeded") return result.output;

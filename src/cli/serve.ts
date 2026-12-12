@@ -36,6 +36,7 @@ import { onceAtATime } from "../util/once";
 import { log, logField } from "../util/log";
 import { runBillingSweep } from "../billing/service";
 import { describeFinding, preflight } from "../util/preflight";
+import { AiDeferredWorker } from "../ai/deferred";
 
 /** Is this process a restore drill? Then it must never reach the outside. */
 const restoreDrill = process.env.RESTORE_DRILL === "1";
@@ -123,6 +124,19 @@ async function main(): Promise<void> {
   const sender: EmailSender = restoreDrill ? new MockSender() : new GmailSender({ repo, envSecret });
   const adapters = buildAdapters(cfg, sender, repo);
   const ctx: PipelineContext = { repo, adapters, jsonlPath: cfg.logToFile ? "./logs/decisions.jsonl" : undefined };
+
+  // Optional in-process deferred worker. It never dispatches live provider work
+  // unless an approved policy and trusted platform-managed adapter are present.
+  if (adapters.aiRuntime?.config.enabled && adapters.aiRuntime.providers.size > 0) {
+    const deferredWorker = new AiDeferredWorker({ db: repo.db, repo, runtime: adapters.aiRuntime });
+    const interval = Number(process.env.AI_DEFERRED_WORKER_INTERVAL_MS ?? "30000");
+    const delay = Number.isSafeInteger(interval) && interval >= 1_000 && interval <= 900_000 ? interval : 30_000;
+    const timer = setInterval(() => {
+      void deferredWorker.processOnce().catch((error) => log(`serve: deferred AI pass failed: ${error instanceof Error ? error.name : "unknown"}`, "error"));
+    }, delay);
+    timer.unref();
+    log(`serve: deferred AI worker enabled; interval_ms=${delay}`);
+  }
 
   const locks = new ConnectionLocks();
   const deps: ConnectionSyncDeps = { repo, ctx, envSecret, locks };

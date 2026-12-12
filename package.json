@@ -11,6 +11,7 @@
     "simulate": "tsx src/cli/simulate.ts",
     "ingest": "tsx src/cli/ingest.ts",
     "queue": "tsx src/cli/queue.ts",
+    "ai:worker": "tsx src/cli/ai-worker.ts",
     "serve": "tsx src/cli/serve.ts",
     "escalate": "tsx src/cli/escalate.ts",
     "followups": "tsx src/cli/followups.ts",
@@ -35,12 +36,13 @@
     "secrets:encrypt": "tsx src/cli/encryptSecrets.ts"
   },
   "dependencies": {
-    "@google/generative-ai": "^0.21.0",
+    "@google/genai": "3.9.0",
     "better-sqlite3": "^11.3.0",
     "canvas": "^3.2.3",
     "dotenv": "^16.4.5",
     "express": "^4.22.3",
     "googleapis": "^182.0.0",
+    "groq-sdk": "1.6.0",
     "pdfjs-dist": "^6.3.289",
     "pdfkit": "^0.15.0",
     "sharp": "^0.35.5",

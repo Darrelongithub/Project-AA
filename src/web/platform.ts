@@ -65,6 +65,7 @@ export function platformPage(opts: PlatformPageOptions): string {
   const held = repo.listIntakeHolds(200).filter((row) => row.completedAt === null && row.discardedAt === null).slice(0, 50);
   const heldOpen = repo.countOpenIntakeHolds();
   const geminiConnected = repo.hasSecret("gemini_api_key", repo.primaryOrganizationId());
+  const groqConnected = repo.hasSecret("groq_api_key", repo.primaryOrganizationId());
   const publicOrigin = repo.getSetting("gmail_public_base_url", "").trim();
   const platformAdmins = repo.listStaff().filter((s) => Boolean(s.is_platform_admin));
 
@@ -187,6 +188,14 @@ export function platformPage(opts: PlatformPageOptions): string {
           <form method="post" action="/platform/gemini" class="inline" style="margin-top:8px">
             ${csrfField(csrf)}
             <input type="password" name="gemini_api_key" placeholder="new key (blank keeps current)" autocomplete="new-password" maxlength="200">
+            <button class="btn ghost" type="submit">Save credential</button>
+          </form>
+        </dd></div>
+        <div><dt>Groq API</dt><dd>${groqConnected ? badge("credential saved", "b-gray") : badge("not set", "b-gray")}
+          <div class="small muted">One platform-managed credential. Saving it never probes Groq or authorizes spend. Only the server-owned <span class="mono">AI_RUNTIME_POLICY_JSON</span> can approve exact models, task routes, budgets and dated data-processing terms.</div>
+          <form method="post" action="/platform/groq" class="inline" style="margin-top:8px">
+            ${csrfField(csrf)}
+            <input type="password" name="groq_api_key" placeholder="new key (blank keeps current)" autocomplete="new-password" maxlength="200">
             <button class="btn ghost" type="submit">Save credential</button>
           </form>
         </dd></div>

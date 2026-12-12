@@ -1,12 +1,19 @@
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { SUBSCRIPTION_PLAN } from "../billing/plans";
 import { enforcePlanLimits } from "../billing/usage";
 import { AiCreditLedger, type CreditAllocationOrder, type CreditPolicy } from "./credits";
 import { AiGateway, type AiProviderExecutor, type AiProviderRegistry, type AiRuntimePolicy } from "./gateway";
+import { parseProviderPolicies, providerPolicyApproved, type ProviderPolicyMap } from "./provider-policy";
+import { approvedModelCapability, isProductionProvider } from "./providers/models";
+import type { AiUsageHooks } from "./usage-hooks";
 
 export interface AiDeploymentConfig {
   policy: AiRuntimePolicy;
   creditPolicy: CreditPolicy;
+  providerPolicies: ProviderPolicyMap;
+  /** Stable digest of customer credit policy and per-task prices for deferred replay. */
+  pricingVersion: string;
   enabled: boolean;
   disabledReason: string | null;
 }
@@ -16,6 +23,7 @@ export interface AiRuntime {
   readonly credits: AiCreditLedger;
   readonly gateway: AiGateway;
   readonly providers: AiProviderRegistry;
+  readonly usageHooks?: AiUsageHooks;
 }
 
 const ALLOCATION_ORDERS: CreditAllocationOrder[] = [
@@ -28,7 +36,7 @@ const POLICY_KEYS = [
   "maxProviderRequestsPerDay", "maxProviderRequestsPerOrganizationPerDay", "maxInputBytesPerDay",
   "maxOutputTokensPerDay", "maxConcurrentGlobal", "maxConcurrentPerOrganization", "maxDailyProviderSpendMinor", "tasks",
 ];
-const DEPLOYMENT_KEYS = ["policy", "creditPolicy"];
+const DEPLOYMENT_KEYS = ["policy", "creditPolicy", "providerPolicies"];
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -47,7 +55,8 @@ function safeProvider(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(value);
 }
 function safeModel(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/.test(value);
+  // Exact production IDs include provider namespaces such as openai/gpt-oss-20b.
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,119}$/.test(value);
 }
 
 function disabledConfig(reason: string): AiDeploymentConfig {
@@ -68,9 +77,19 @@ function disabledConfig(reason: string): AiDeploymentConfig {
   return {
     policy,
     creditPolicy: { approved: false, currency: "XXX" },
+    providerPolicies: new Map(),
+    pricingVersion: "disabled",
     enabled: false,
     disabledReason: reason,
   };
+}
+
+function taskRouteApproved(providerPolicies: ProviderPolicyMap, provider: string, model: string, task: (typeof TASK_KEYS)[number]): boolean {
+  if (!providerPolicyApproved(providerPolicies, provider)) return false;
+  // Synthetic providers are usable only through an injected registry in tests;
+  // production provider adapters are pinned to exact model IDs and capabilities.
+  if (!isProductionProvider(provider)) return true;
+  return approvedModelCapability(provider, model, task, providerPolicies.get(provider)) !== null;
 }
 
 /** Strictly read a server-owned numeric policy. No safe/paid defaults are invented. */
@@ -83,6 +102,8 @@ export function parseAiDeploymentConfig(raw: string | undefined): AiDeploymentCo
   if (!root || !hasOnlyKeys(root, DEPLOYMENT_KEYS) || !object(root.policy) || !object(root.creditPolicy)) return disabledConfig("policy_invalid_shape");
   const rawPolicy = object(root.policy)!;
   const rawCredits = object(root.creditPolicy)!;
+  const providerPolicies = parseProviderPolicies(root.providerPolicies);
+  if (!providerPolicies) return disabledConfig("policy_invalid_provider_policies");
   if (!hasOnlyKeys(rawPolicy, POLICY_KEYS) || !hasOnlyKeys(rawCredits, ["approved", "allocationOrder", "currency"])) return disabledConfig("policy_unknown_fields");
   if (typeof rawPolicy.enabled !== "boolean" || typeof rawPolicy.ownerApproved !== "boolean" || typeof rawPolicy.providerPricesVerified !== "boolean") return disabledConfig("policy_missing_approval_flags");
   if (!safeCurrency(rawPolicy.providerBudgetCurrency) || !safeCurrency(rawCredits.currency)) return disabledConfig("policy_currency_missing");
@@ -111,6 +132,9 @@ export function parseAiDeploymentConfig(raw: string | undefined): AiDeploymentCo
       return disabledConfig(`policy_incomplete_task_${task}`);
     }
     if (taskConfig.customerCreditCurrency !== rawCredits.currency) return disabledConfig(`policy_credit_currency_mismatch_${task}`);
+    if (!taskRouteApproved(providerPolicies!, taskConfig.provider as string, taskConfig.model as string, task)) {
+      return disabledConfig(`policy_provider_or_model_not_approved_${task}`);
+    }
     if (taskConfig.workflowVersionId !== undefined && taskConfig.workflowVersionId !== null && (!safeNumber(taskConfig.workflowVersionId) || taskConfig.workflowVersionId < 1)) return disabledConfig(`policy_invalid_workflow_version_${task}`);
     let fallback: NonNullable<AiRuntimePolicy["tasks"][typeof task]>["fallback"] = undefined;
     if (taskConfig.fallback !== undefined) {
@@ -120,6 +144,9 @@ export function parseAiDeploymentConfig(raw: string | undefined): AiDeploymentCo
           !safeNumber(rawFallback.worstCaseCostMinor) || rawFallback.worstCaseCostMinor < 1 ||
           (rawFallback.reason !== "rate_limited" && rawFallback.reason !== "provider_unavailable")) return disabledConfig(`policy_invalid_fallback_${task}`);
       if (rawFallback.provider === taskConfig.provider) return disabledConfig(`policy_same_provider_fallback_${task}`);
+      if (!taskRouteApproved(providerPolicies!, rawFallback.provider as string, rawFallback.model as string, task)) {
+        return disabledConfig(`policy_fallback_provider_or_model_not_approved_${task}`);
+      }
       fallback = rawFallback as NonNullable<typeof fallback>;
     }
     tasks[task] = {
@@ -158,11 +185,27 @@ export function parseAiDeploymentConfig(raw: string | undefined): AiDeploymentCo
     currency: rawCredits.currency,
   };
   const enabled = policy.enabled && policy.ownerApproved && policy.providerPricesVerified && creditPolicy.approved && Boolean(creditPolicy.allocationOrder);
-  return { policy, creditPolicy, enabled, disabledReason: enabled ? null : "approval_or_price_gate_blocked" };
+  const prices = Object.fromEntries(TASK_KEYS.map((task) => [task, tasks[task] ? {
+    customerCredits: tasks[task]!.customerCredits,
+    customerCreditCurrency: tasks[task]!.customerCreditCurrency,
+    worstCaseCostMinor: tasks[task]!.worstCaseCostMinor,
+    providerCurrency: tasks[task]!.providerCurrency,
+  } : null]));
+  const pricingVersion = createHash("sha256").update(JSON.stringify({ creditPolicy, prices })).digest("hex").slice(0, 32);
+  return {
+    policy, creditPolicy, providerPolicies: providerPolicies!, pricingVersion, enabled,
+    disabledReason: enabled ? null : "approval_or_price_gate_blocked",
+  };
 }
 
 export function loadAiDeploymentConfig(env: NodeJS.ProcessEnv = process.env): AiDeploymentConfig {
   return parseAiDeploymentConfig(env.AI_RUNTIME_POLICY_JSON);
+}
+
+/** Bounded retention for encrypted deferred inputs; invalid values fail to 24h. */
+export function deferredRetentionHours(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.AI_DEFERRED_RETENTION_HOURS ?? "24");
+  return Number.isSafeInteger(raw) && raw >= 1 && raw <= 168 ? raw : 24;
 }
 
 export function createAiRuntime(input: {
@@ -170,11 +213,17 @@ export function createAiRuntime(input: {
   config?: AiDeploymentConfig;
   providers?: AiProviderRegistry;
   isWorkspacePaused?: (organizationId: number) => boolean;
+  usageHooks?: AiUsageHooks;
 }): AiRuntime {
   const config = input.config ?? loadAiDeploymentConfig();
   const providers = input.providers ?? new Map<string, AiProviderExecutor>();
   const credits = new AiCreditLedger(input.db, config.creditPolicy);
   const monthlyRequestLimit = enforcePlanLimits() ? SUBSCRIPTION_PLAN.limits.monthlyAiCalls : undefined;
-  const gateway = new AiGateway(input.db, credits, config.policy, providers, input.isWorkspacePaused, monthlyRequestLimit);
-  return { config, credits, gateway, providers };
+  const gateway = new AiGateway(input.db, credits, config.policy, providers, input.isWorkspacePaused, monthlyRequestLimit, {
+    providerPolicies: config.providerPolicies,
+    pricingVersion: config.pricingVersion,
+    usageHooks: input.usageHooks,
+    deferredRetentionHours: deferredRetentionHours(),
+  });
+  return { config, credits, gateway, providers, ...(input.usageHooks ? { usageHooks: input.usageHooks } : {}) };
 }

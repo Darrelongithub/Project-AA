@@ -307,3 +307,57 @@ CREATE TRIGGER IF NOT EXISTS ai_provider_attempts_no_delete BEFORE DELETE ON ai_
 CREATE TRIGGER IF NOT EXISTS ai_operation_reconciliations_no_update BEFORE UPDATE ON ai_operation_reconciliations BEGIN SELECT RAISE(ABORT, 'AI operation reconciliations are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS ai_operation_reconciliations_no_delete BEFORE DELETE ON ai_operation_reconciliations BEGIN SELECT RAISE(ABORT, 'AI operation reconciliations are append-only'); END;
 `;
+
+/**
+ * Agent 1 runtime v2 additions. Kept at user_version 4: every statement is
+ * guarded or idempotent, so an existing database receives the same shape as a
+ * fresh one without colliding with Agent 2/3 migration work.
+ */
+export const AI_RUNTIME_V2_TABLES = `
+CREATE TABLE IF NOT EXISTS workflow_active_versions (
+  organization_id INTEGER PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  workflow_version_id INTEGER NOT NULL REFERENCES workflow_versions(id) ON DELETE CASCADE,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS ai_deferred_inputs (
+  job_id INTEGER PRIMARY KEY REFERENCES ai_task_queue(id) ON DELETE CASCADE,
+  encrypted_input TEXT NOT NULL,
+  input_sha256 TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at TEXT NOT NULL
+);
+`;
+
+export const AI_RUNTIME_V2_ADDITIONS: ReadonlyArray<readonly [string, string, string]> = [
+  ["workflow_rules", "source_workflow_version_id", "INTEGER REFERENCES workflow_versions(id) ON DELETE SET NULL"],
+  ["outbox", "source_ai_operation_id", "TEXT"],
+  ["outbox", "source_workflow_version_id", "INTEGER REFERENCES workflow_versions(id) ON DELETE SET NULL"],
+  ["ai_task_queue", "workflow_version_id", "INTEGER"],
+  ["ai_task_queue", "prompt_version", "TEXT"],
+  ["ai_task_queue", "pipeline_version", "TEXT"],
+  ["ai_task_queue", "provider", "TEXT"],
+  ["ai_task_queue", "model", "TEXT"],
+  ["ai_task_queue", "pricing_version", "TEXT"],
+  ["ai_task_queue", "customer_credits", "INTEGER"],
+  ["ai_task_queue", "customer_credit_currency", "TEXT"],
+  ["ai_task_queue", "source_kind", "TEXT"],
+  ["ai_task_queue", "source_id", "TEXT"],
+  ["ai_task_queue", "source_sha256", "TEXT"],
+  ["ai_task_queue", "regeneration_of", "TEXT"],
+  ["ai_task_queue", "lease_owner", "TEXT"],
+  ["ai_task_queue", "lease_until", "TEXT"],
+  ["ai_task_queue", "attempt_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["ai_task_queue", "max_attempts", "INTEGER NOT NULL DEFAULT 3"],
+  ["ai_task_queue", "next_attempt_at", "TEXT"],
+  ["ai_task_queue", "expires_at", "TEXT"],
+  ["ai_task_queue", "last_error_code", "TEXT"],
+];
+
+export const AI_RUNTIME_V2_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_ai_queue_fair ON ai_task_queue(organization_id,status,next_attempt_at,id);
+CREATE INDEX IF NOT EXISTS idx_ai_queue_lease ON ai_task_queue(status,lease_until);
+CREATE INDEX IF NOT EXISTS idx_ai_deferred_inputs_expiry ON ai_deferred_inputs(expires_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_rules_source ON workflow_rules(organization_id,source_workflow_version_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_ai_source ON outbox(source_ai_operation_id);
+`;

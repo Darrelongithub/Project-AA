@@ -2,6 +2,7 @@
  * Page renderers — every page is built server-side from the database.
  * Single source of truth: nothing is rendered that isn't in the DB.
  */
+import { randomBytes } from "node:crypto";
 import { envInt } from "../util/envnum";
 import { resolveLookbackDays } from "../ingestion/sync";
 import { missingConnectionParts } from "../ingestion/connections";
@@ -41,7 +42,16 @@ interface Ctx {
   geminiAvailable?: boolean;
   /** Does the current deployment policy and trusted registry permit Gemini vision/classification? */
   geminiVisionEnabled?: boolean;
+  aiVisionEnabled?: boolean;
+  aiVisionProvider?: string | null;
   geminiClassifierEnabled?: boolean;
+  /** Provider-neutral status for the optional gateway-backed classifier. */
+  aiClassifierEnabled?: boolean;
+  aiClassifierProvider?: string | null;
+  /** Gateway-backed drafting is enabled by the owner-approved runtime policy. */
+  aiReplyEnabled?: boolean;
+  /** Clearly distinguishes synthetic/fake providers from a live provider. */
+  aiProviderLabel?: string;
   /** Verified Google identity linked to this account, if any. */
   googleEmail?: string | null;
 }
@@ -51,6 +61,8 @@ export interface AiWorkflowPageData {
   disabledReason: string | null;
   activeVersion: number | null;
   requestKey: string;
+  activationKey: string;
+  activationHistory: Array<{ id: number; action: string; version: number | null; actor: string; note: string; created_at: string }>;
   references: WorkflowReferences;
   versions: WorkflowVersion[];
   message?: string;
@@ -1144,6 +1156,7 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
   // ── Evidence requirements: needed vs supplied, at a glance ──────────────
   const reqByType = new Map(requirements.map((r) => [r.document_type, r]));
   const csrf = `<input type="hidden" name="_csrf" value="${esc(c.csrf)}">`;
+  const aiReplyKey = `ai-reply-${randomBytes(16).toString("hex")}`;
 
   // ── Axes: which variant of the checklist this case is measured against ───
   const orgAxes = c.repo.listOrganizationDocumentAxes(a.organization_id ?? 1);
@@ -1431,6 +1444,20 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
           <button class="btn">Send “${esc(s.name)}” set</button>
         </form>`).join("")}</div>`
         : `<p class="small muted">No document sets yet — define them in the document library.</p>`}
+    </div>` : ""}
+
+    ${c.aiReplyEnabled ? `<div class="ops-card" id="ai-reply">
+      <h2>AI-assisted reply draft <span class="badge b-orange">human approval required</span></h2>
+      <p class="small muted">Gateway provider: <b>${esc(c.aiProviderLabel ?? "configured provider")}</b>. A fake/synthetic provider proves wiring only, not model accuracy. The model receives a bounded conversation and tenant-approved template facts; code selects the recipient. Generated text is saved as a queued draft and is never sent or approved automatically.</p>
+      <form method="post" action="/case/${a.id}/ai-reply">
+        ${csrf}<input type="hidden" name="request_key" value="${esc(aiReplyKey)}">
+        <input type="hidden" name="regenerate_of" value="${esc(outbox?.source_ai_operation_id ?? "")}">
+        <div class="formrow">
+          <div><label>Approved template</label><select name="template_key">${templates.map((t) => `<option value="${esc(t.key)}">${esc(t.name)}</option>`).join("")}</select></div>
+          <div><label>Action</label><select name="action"><option value="draft">Create draft</option><option value="regenerate">Regenerate (new explicit charge)</option></select></div>
+        </div>
+        <button class="btn ghost" type="submit">Create AI draft for human review</button>
+      </form>
     </div>` : ""}
 
     ${outbox ? `<div class="ops-card draft-card">
@@ -1927,7 +1954,7 @@ export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
 </div>
 <div class="card">
   <h2>Queued or held task metadata</h2>
-  <p class="small muted">Task input is not persisted for retries. A queued task must be resubmitted by its authorized caller; interrupted or uncertain work goes to human reconciliation instead of replay.</p>
+  <p class="small muted">Eligible held work uses encrypted, bounded input replay with a retention deadline. Unknown provider outcomes are never blindly redispatched; interrupted work goes to human reconciliation. Expired inputs and terminal jobs are purged.</p>
   <div class="tablewrap"><table><thead><tr><th>Queue ID</th><th>Task</th><th>Status</th><th>Reason</th><th>Input size</th><th>Created</th></tr></thead><tbody>${queued}</tbody></table></div>
 </div>`);
 }
@@ -1936,6 +1963,8 @@ export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
 export function aiWorkflowPage(c: Ctx, data: AiWorkflowPageData): string {
   const types = data.references.caseTypeCodes.map((code) => `<option value="${esc(code)}">${esc(code)}</option>`).join("");
   const categories = data.references.categoryKeys.map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join("");
+  const versionOptions = data.versions.map((version) => `<option value="${version.version}">Version ${version.version}</option>`).join("");
+  const activationRows = data.activationHistory.map((row) => `<tr><td class="small">${esc(fmtDate(row.created_at))}</td><td>${esc(row.action)}</td><td>${row.version ?? "—"}</td><td class="small">${esc(row.actor)}</td><td class="small">${esc(row.note)}</td></tr>`).join("");
   const versionRows = data.versions.length ? data.versions.map((version) => {
     let snapshot = "Invalid stored workflow snapshot";
     try { snapshot = JSON.stringify(JSON.parse(version.content_json), null, 2); } catch { /* fail closed in display */ }
@@ -1972,7 +2001,7 @@ export function aiWorkflowPage(c: Ctx, data: AiWorkflowPageData): string {
     : `AI workflow compilation is disabled${data.disabledReason ? ` (${data.disabledReason})` : ""}; no provider request will be made.`;
   return head(c, "AI workflows", "ai-workflows", `
 <h1>AI workflow drafts</h1>
-<div class="sub">Rules-first proposals with tenant-owned references, deterministic previews, immutable versions, and no automatic activation.</div>
+<div class="sub">Rules-first proposals with tenant-owned references, deterministic previews, immutable versions, and explicit audited activation.</div>
 ${data.message ? `<div class="flash ok" style="position:static;margin-bottom:16px">${esc(data.message)}</div>` : ""}
 ${preview}
 <div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
@@ -1989,9 +2018,29 @@ ${preview}
     <button class="btn" ${data.enabled ? "" : "disabled"}>Compile draft</button>
   </form>
 </div>
+<div class="card" id="workflow-activation">
+  <h2>Explicit activation · deactivation · rollback</h2>
+  <p class="small muted">The active version is ${data.activeVersion ? `version ${data.activeVersion}` : "none"}. Activation republishes one immutable version into the existing rule engine in one transaction; structured-form rules are preserved. Preview never sends, activation never sends, and unsent AI drafts are held for fresh human approval after any policy change.</p>
+  <form method="post" action="/ai-workflows/activate">
+    <input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="request_key" value="${esc(data.activationKey)}">
+    <input type="hidden" name="expected_active_version" value="${data.activeVersion ?? ""}">
+    <div class="formrow">
+      <div><label>Immutable version</label><select name="version">${versionOptions || `<option value="">No versions yet</option>`}</select></div>
+      <div><label>Approval note (optional)</label><input name="note" maxlength="300" placeholder="Owner-approved change"></div>
+    </div>
+    <label class="small"><input type="checkbox" name="explicit_approval" value="1" required> I explicitly approve this live rule change for my workspace.</label>
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+      <button class="btn" type="submit" ${data.versions.length ? "" : "disabled"}>Activate selected version</button>
+      <button class="btn ghost" type="submit" formaction="/ai-workflows/rollback" ${data.versions.length ? "" : "disabled"}>Rollback to selected version</button>
+      <button class="btn ghost danger" type="submit" formaction="/ai-workflows/deactivate">Deactivate</button>
+    </div>
+  </form>
+  <h3 style="margin-top:18px">Append-only activation history</h3>
+  <div class="tablewrap"><table><thead><tr><th>When</th><th>Action</th><th>Version</th><th>Actor</th><th>Note</th></tr></thead><tbody>${activationRows || `<tr><td colspan="5" class="muted small">No activation has been recorded.</td></tr>`}</tbody></table></div>
+</div>
 <div class="card">
   <h2>Immutable versions (${data.versions.length})</h2>
-  <p class="small muted">A successful proposal is saved as an immutable draft after validation. Saving or previewing a version does not change the existing configuration or route mail differently. Use Configuration → Rules for the live rules; no activation is exposed here.</p>
+  <p class="small muted">A successful proposal is saved as an immutable draft after validation. Saving or previewing a version does not change live routing. Activation above is the only path from a draft to the existing Configuration → Rules engine.</p>
   ${versionRows}
 </div>`);
 }
@@ -2423,6 +2472,7 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   const gClientSecret = connection?.client_secret.trim() ? "saved" : "";
   const gRefresh = connection?.refresh_token.trim() ? "saved" : "";
   const geminiKeySaved = repo.hasSecret("gemini_api_key", 1);
+  const groqKeySaved = repo.hasSecret("groq_api_key", 1);
   const platformOperator = c.user.is_platform_owner === true || c.user.is_platform_admin === true;
   const connected = Boolean(connection && connection.disabled !== "1" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
   // AUX-2: a plain-`http://` redirect URI on a NON-LOOPBACK host can never
@@ -2509,10 +2559,18 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
 </div>
 
 <div class="card" id="gemini">
-  <h2>Document reading (Gemini) ${geminiKeySaved
-    ? `<span class="badge ${c.geminiVisionEnabled ? "b-green" : "b-orange"}">${c.geminiVisionEnabled ? "approved policy enabled" : "credential saved · AI disabled"}</span>`
-    : `<span class="badge b-gray">OCR only</span>`}</h2>
-  <p class="small muted">Document AI is an installation-wide credential (a key from <span class="mono">aistudio.google.com</span>): one key serves every institution, so it is managed in the platform console — never by an individual institution. Saving a key alone does not enable provider calls; a separately approved, bounded runtime policy is required.${platformOperator ? "" : " Ask the platform operator to change it."}</p>
+  <h2>Document reading (${c.aiVisionProvider === "groq" ? "Groq" : "Gemini"}) ${c.aiVisionEnabled
+    ? `<span class="badge b-green">approved policy enabled</span>`
+    : geminiKeySaved || groqKeySaved
+      ? `<span class="badge b-orange">credential saved · AI disabled</span>`
+      : `<span class="badge b-gray">OCR only</span>`}</h2>
+  <p class="small muted">Document AI is an installation-wide credential: one platform-managed key serves every institution, so it is managed in the platform console — never by an individual institution. Gemini keys come from <span class="mono">aistudio.google.com</span>; Groq keys come from the Groq console. Saving a key alone does not enable provider calls; a separately approved, bounded runtime policy is required.${platformOperator ? "" : " Ask the platform operator to change it."}</p>
+  ${platformOperator ? `<p><a class="btn ghost" href="/platform#installation">Manage in the platform console</a></p>` : ""}
+</div>
+
+<div class="card" id="groq">
+  <h2>Groq provider ${groqKeySaved ? `<span class="badge b-gray">credential saved · policy gated</span>` : `<span class="badge b-gray">not set</span>`}</h2>
+  <p class="small muted">Groq uses one installation-wide, platform-managed credential. It is configured in the platform console, never by an individual institution. A saved key does not probe Groq, authorize spend, or select a model; exact task models and budgets come only from the server-owned runtime policy.</p>
   ${platformOperator ? `<p><a class="btn ghost" href="/platform#installation">Manage in the platform console</a></p>` : ""}
 </div>
 </div>`;
@@ -2685,11 +2743,12 @@ function categoriesCard(c: Ctx): string {
   const csrf = `<input type="hidden" name="_csrf" value="${esc(c.csrf)}">`;
   const categoryRows = c.repo.listEmailCategories(c.user.organization_id ?? 1);
   const geminiKeySaved = Boolean(c.geminiAvailable);
-  const classifierEnabled = Boolean(c.geminiClassifierEnabled);
+  const classifierEnabled = Boolean(c.aiClassifierEnabled ?? c.geminiClassifierEnabled);
+  const classifierProvider = c.aiClassifierProvider === "groq" ? "Groq" : "Gemini";
   return `<div class="card" id="categories">
   <h2>Message categories</h2>
   <p class="small muted" style="margin-top:-6px">The labels an incoming message may be given. ${classifierEnabled
-    ? "The owner-approved runtime policy permits optional Gemini suggestions from <b>this list only</b> when a tenant has categories configured; an answer that is not on it is rejected and deterministic routing remains authoritative."
+    ? `The owner-approved runtime policy permits optional ${classifierProvider} suggestions from <b>this list only</b> when a tenant has categories configured; an answer that is not on it is rejected and deterministic routing remains authoritative.`
     : geminiKeySaved
       ? "A Gemini credential is saved, but no approved classifier policy is active; categorization remains deterministic keyword matching."
       : "No Gemini key is saved (see Connections below), so categorization is deterministic keyword matching."}

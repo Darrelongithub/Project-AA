@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { conditionMatches, type RuleAction, type RuleCondition, type RuleMatchInput } from "../rules/workflow";
 import type { AiAuthorizationContext, AiTaskResult } from "./gateway";
+import { screenWorkflowInstruction, WorkflowInstructionHold } from "./workflow-instructions";
 import type { AiRuntime } from "./policy";
 
 export const WORKFLOW_SCHEMA_VERSION = "workflow-rules-v1";
@@ -235,11 +236,17 @@ export async function compileWorkflowDraft(runtime: AiRuntime, input: {
     throw new Error("Workflow description must contain 1–8000 UTF-8 bytes.");
   }
   const references = normalizeWorkflowReferences(input.references);
+  const screen = screenWorkflowInstruction(input.description, references);
+  if (!screen.ok) throw new WorkflowInstructionHold(screen.code, screen.questions);
   const result = await runtime.gateway.run({
     context: input.context,
     task: "compile_workflow",
     idempotencyKey: input.idempotencyKey,
     input: { description: input.description, references },
+    replay: {
+      sourceKind: "operator_instruction",
+      sourceId: `workflow:${createHash("sha256").update(input.description).digest("hex").slice(0, 32)}`,
+    },
     validateOutput: (value) => {
       if (!record(value)) return null;
       try {

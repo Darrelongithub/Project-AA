@@ -31,6 +31,9 @@ function providerPolicy(): ReturnType<typeof parseAiDeploymentConfig> {
       tasks: { compile_workflow: task },
     },
     creditPolicy: { approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES" },
+    providerPolicies: {
+      "test-provider": { approved: true, purpose: "synthetic workflow route test", effectiveDate: "2026-12-12", termsVersion: "synthetic-test-v1", zeroDataRetention: true },
+    },
   }));
 }
 

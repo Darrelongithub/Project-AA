@@ -19,6 +19,7 @@ export interface RegisterCtx {
   user: StaffUser;
   institution: string;
   csrf: string;
+  theme?: "light" | "dark";
   /** Does this installation actually deliver mail, or only record drafts? */
   mailDelivers?: boolean;
   gmailConfigured?: boolean;
@@ -473,13 +474,14 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
     csrf: c.csrf,
     body,
     pageScript: REGISTER_JS,
+    theme: c.theme,
   });
 }
 
 /** Minimal page wrapper: the register owns the viewport, so no console chrome. */
-function shell(opts: { title: string; csrf: string; body: string; pageScript: string }): string {
+function shell(opts: { title: string; csrf: string; body: string; pageScript: string; theme?: "light" | "dark" }): string {
   return `<!doctype html>
-<html lang="en" class="reg-shell">
+<html lang="en" class="reg-shell" data-theme="${opts.theme === "light" ? "light" : "dark"}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
