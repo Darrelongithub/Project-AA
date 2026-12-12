@@ -21,6 +21,7 @@
     "backup:restore": "tsx src/cli/restore.ts",
     "billing:reconcile": "tsx src/cli/billingReconcile.ts",
     "readiness": "tsx src/cli/readiness.ts",
+    "mailbox:invariants": "tsx src/cli/mailboxInvariants.ts",
     "restore": "tsx src/cli/restore.ts",
     "start": "node dist/src/cli/serve.js",
     "purge-mock": "tsx src/cli/purgeMock.ts",

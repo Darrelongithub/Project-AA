@@ -1,6 +1,7 @@
-# Project AA — Production Readiness & Launch Audit
+# Historical snapshot — Project AA Production Readiness & Launch Audit
 
 **Date:** 9 December 2026
+**Status:** Historical assessment of the code at that date; not a statement of current routes or readiness. For current Gmail readiness checks, see `docs/activation-email-contract.md` and `docs/saas-operations-runbook.md`.
 **Scope:** Infrastructure, multi-tenancy, security, operations and commercial readiness — *not* functional feature correctness (that is being tested separately).
 **Method:** Direct inspection of the checked-in implementation (`src/`, `scripts/`, `.github/`), the migration path in `src/db/db.ts`, and the automated gates. Documentation claims were verified against code; where a document and the code disagree, the code is treated as the truth.
 **Automated evidence at time of audit:** `npm run typecheck` clean; `npm test` → 109 files / 956 tests passed, 1 skipped; `npm audit --omit=dev` → 0 vulnerabilities; CI workflow runs typecheck → tests → synthetic eval → simulate → stress → build → compiled boot → audit. Tests are synthetic/in-process: they are evidence of code-level behaviour, not of live Gmail, live Paystack, or production load.

@@ -1,6 +1,8 @@
-# Activation merge reconciliation
+# Historical activation merge reconciliation note
 
-Base for this branch was `4e4c954eddef47114ccab7bba97d451bce14d42f`.
+This is a historical report for the merge candidate described below, not the current release status. Current changes and verification must be checked against the active branch and its tests.
+
+Base for that branch was `4e4c954eddef47114ccab7bba97d451bce14d42f`.
 The conflict resolution incorporates `main` at `e5985ed` and preserves its
 newer per-organization connection, session-bound OAuth state, suspension,
 platform-permission, secret encryption, intake-hold and backup work. The

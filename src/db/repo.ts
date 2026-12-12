@@ -81,6 +81,8 @@ export interface MailConnection {
   disabled: string;
   generation: number;
   last_sync_at: string | null;
+  last_sync_attempt_at: string | null;
+  last_sync_success_at: string | null;
   last_sync_error: string;
   last_sync_error_at: string | null;
   backfill_through_days: number;
@@ -2677,13 +2679,25 @@ export class Repo {
   ): void {
     const owner = this.requireOrganizationId(organizationId, "recordMailSync");
     const error = "error" in outcome ? (outcome.error ?? "").slice(0, 300) : "";
-    this.db.prepare(`UPDATE organization_mail_connections SET
-        last_sync_at = ?,
-        last_sync_error = ?,
-        last_sync_error_at = ${error ? "datetime('now')" : "NULL"},
-        updated_at = datetime('now')
-      WHERE organization_id = ? AND generation = ?`)
-      .run(outcome.at, error, owner, generation);
+    if (error) {
+      this.db.prepare(`UPDATE organization_mail_connections SET
+          last_sync_attempt_at = ?,
+          last_sync_error = ?,
+          last_sync_error_at = ?,
+          updated_at = datetime('now')
+        WHERE organization_id = ? AND generation = ?`)
+        .run(outcome.at, error, outcome.at, owner, generation);
+    } else {
+      this.db.prepare(`UPDATE organization_mail_connections SET
+          last_sync_at = ?,
+          last_sync_attempt_at = ?,
+          last_sync_success_at = ?,
+          last_sync_error = '',
+          last_sync_error_at = NULL,
+          updated_at = datetime('now')
+        WHERE organization_id = ? AND generation = ?`)
+        .run(outcome.at, outcome.at, outcome.at, owner, generation);
+    }
   }
 
   /** Remember the deepest one-off backfill this connection has completed. */

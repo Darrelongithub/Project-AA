@@ -1,7 +1,9 @@
-# Production-readiness remediation — December 2026
+# Historical production-readiness remediation snapshot — December 2026
 
-This documents exactly what the audit (`docs/production-readiness-audit-2026-12.md`) changed, what was
-tested, what the results were, and what is deliberately **still** open. Nothing here is a mock or a
+This records changes and test results at its original review point. It is not current release evidence and does not describe the latest code by itself. Consult current source/tests and the dated readiness note before release decisions.
+
+At that review point, it documented what the audit (`docs/production-readiness-audit-2026-12.md`) changed, what was
+tested, what the results were, and what was deliberately **still** open. Nothing here is a mock or a
 staged success: every route below is wired to the real repository and database, and every test runs the
 real Express app over HTTP.
 
