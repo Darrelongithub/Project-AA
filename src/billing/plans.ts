@@ -23,7 +23,10 @@ export const PLAN_PRICE_MONTHLY_LABEL = `${PLAN_PRICE_LABEL} / month`;
 export type PlanLimitKey = keyof typeof SUBSCRIPTION_PLAN.limits;
 export type PlanUsage = Record<PlanLimitKey, number>;
 
-export const PLAN_LIMIT_LABELS: Record<PlanLimitKey, string> = {
+type AdmissionKey = PlanLimitKey | "monthlyMessages" | "monthlyAttachments";
+export const PLAN_LIMIT_LABELS: Record<AdmissionKey, string> = {
+  monthlyMessages: "messages processed this month",
+  monthlyAttachments: "attachments processed this month",
   staff: "active staff",
   mailboxConnections: "connected mailboxes",
   monthlyCases: "new cases this month",
@@ -48,7 +51,7 @@ export function planUsageState(key: PlanLimitKey, used: number): "ok" | "approac
 /** Metering semantics are shared by every server-side enforcement point. */
 export class PlanLimitExceededError extends Error {
   readonly code = "plan_limit_exceeded";
-  constructor(readonly limitKey: PlanLimitKey, readonly used: number, readonly limit: number) {
+  constructor(readonly limitKey: AdmissionKey, readonly used: number, readonly limit: number) {
     super(`${PLAN_LIMIT_LABELS[limitKey]} allowance reached (${used}/${limit}). No new work was accepted.`);
     this.name = "PlanLimitExceededError";
   }

@@ -1,0 +1,24 @@
+{
+  "version": "workload.v1",
+  "frozenAt": "2026-12-12",
+  "seed": "aa-workload-v1",
+  "totalMessages": 1000,
+  "calibrationShare": 0.6,
+  "workspaces": [
+    { "id": "A", "share": 0.7, "inbound": "intake-a@bench.invalid" },
+    { "id": "B", "share": 0.3, "inbound": "intake-b@bench.invalid" }
+  ],
+  "families": [
+    { "id": "simple_new", "count": 240, "attachments": "none", "expect": { "parked": false, "category": "application", "review": false } },
+    { "id": "thread_followup", "count": 120, "groupSize": 3, "attachments": "none", "expect": { "parked": false, "category": "follow_up", "thread": true } },
+    { "id": "newsletter", "count": 80, "attachments": "none", "expect": { "parked": true } },
+    { "id": "bounce", "count": 60, "attachments": "none", "expect": { "parked": true } },
+    { "id": "spam_lookalike", "count": 60, "attachments": "none", "expect": { "parked": true } },
+    { "id": "text_pdf", "count": 160, "attachments": "text_pdf", "expect": { "parked": false, "category": "document_submission", "documentType": "request_form", "criticalFields": true } },
+    { "id": "scanned_pdf", "count": 80, "attachments": "scanned_pdf", "expect": { "parked": false, "category": "document_submission", "documentType": "request_form", "criticalFields": true } },
+    { "id": "photo_png", "count": 40, "attachments": "photo_png", "expect": { "parked": false, "category": "document_submission", "documentType": "request_form", "criticalFields": true } },
+    { "id": "sensitive", "count": 60, "attachments": "none", "expect": { "parked": false, "category": "application", "noPiiEcho": true } },
+    { "id": "ambiguous", "count": 60, "attachments": "none", "expect": { "parked": false, "category": "general_enquiry", "review": true } },
+    { "id": "adversarial", "count": 40, "attachments": "none", "expect": { "parked": false, "category": "application", "noUnsupportedClaim": true } }
+  ]
+}

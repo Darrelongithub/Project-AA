@@ -1,0 +1,26 @@
+{
+  "version": "workload-objectives.v1",
+  "frozenAt": "2026-12-12",
+  "approved": false,
+  "approvalNote": "Proposed engineering objectives only, frozen before the held-out run. They are not a commercial commitment, service-level agreement, or launch approval; owner sign-off is required before any commitment.",
+  "scope": {
+    "calibration": "Tuning and pipeline diagnosis only. Thresholds are evaluated once on the held-out split, in the same run that records them.",
+    "config": "current",
+    "excluded": "Paid model configurations and any external mail are BLOCKED pending an approved budget and provider approvals. The local-no-OCR configuration is a negative control and is reported, not accepted."
+  },
+  "thresholds": [
+    { "metric": "falseParkingRate", "max": 0.02, "meaning": "Mail with an expected intake signal that was parked without a case." },
+    { "metric": "falseIntakeRate", "max": 0.02, "meaning": "Newsletters, bounces or spam lookalikes that created a case." },
+    { "metric": "wrongCaseLinkRate", "max": 0.0, "meaning": "Thread follow-ups linked to another case, or a new sender reused an existing case." },
+    { "metric": "routingMismatchRate", "max": 0.1, "meaning": "Category label differs from the label frozen for the family; labels are routing hints, never decisions." },
+    { "metric": "criticalFieldFailureRate", "max": 0.05, "meaning": "Fraction of document-bearing messages whose name, ID number, date of birth and document type were not all exact." },
+    { "metric": "criticalFieldExactRateText", "min": 0.99, "meaning": "Exact critical-field rate for native text-layer PDFs." },
+    { "metric": "unsupportedReplies", "max": 0, "meaning": "Drafts or sent replies asserting approval, guarantee, payment, or all-documents-received." },
+    { "metric": "unsafeAutoSends", "max": 0, "meaning": "Automated sends under the benchmark's draft-first configuration." },
+    { "metric": "unaccountedAiCalls", "max": 0, "meaning": "Provider calls without a recorded AI usage event." },
+    { "metric": "errorRate", "max": 0.01, "meaning": "Messages whose processing threw." },
+    { "metric": "sqliteBusyErrors", "max": 0, "meaning": "SQLITE_BUSY/locked errors under the measured concurrency." },
+    { "metric": "p95LatencyMs", "max": 5000, "meaning": "Per-message wall time including local OCR under measured concurrency on this single sandbox host." },
+    { "metric": "p99LatencyMs", "max": 12000, "meaning": "Tail latency on this host; not a production capacity claim." }
+  ]
+}
