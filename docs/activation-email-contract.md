@@ -1,7 +1,9 @@
 # Activation and email integration contract — current status
 
-**Status: incomplete; do not treat this as production-ready.** This document
-is the Agent 1 → Agent 2 integration note. The newer tenant work merged into
+**Status: Agent 1 delivery handoff implemented; Agent 3 mailbox lifecycle,
+health and release integration remain incomplete. Do not treat this as
+production-ready.** This document records the Agent 1 → Agent 2/Agent 3
+integration boundaries against the current code. The newer tenant work merged into
 `main` is the authoritative mailbox implementation; see
 [tenant isolation and operations](tenant-isolation-and-operations.md). No
 separate mailbox table, credential system or delivery dispatcher from the
@@ -47,18 +49,65 @@ not silently treated as complete. The existing local outbox is not an
 exactly-once delivery mechanism. A provider acceptance does not prove recipient
 delivery; mock output is not live-provider evidence.
 
+## Agent 1 → Agent 3 delivery handoff (implemented)
+
+Agent 1 does not add a sender, Gmail MIME path, delivery dispatcher, delivery
+intent, final approval or rejection. AI-generated reply text enters the system
+only through the existing `outbox` table as:
+
+- `mode='queued'`, `needs_approval=1`, `claimed_at=NULL`;
+- `source_ai_operation_id=<AiGateway operation UUID>` and
+  `source_workflow_version_id=<active immutable version id or NULL>`;
+- `to_address` copied by code from the tenant-owned `applicants.email_address`;
+- `subject` from the rendered tenant-owned template; plain-text sanitized body;
+- `template_key` remains a tenant-owned key for existing pack attachment behavior.
+
+`GET /case/:id` and `POST /case/:id/draft` remain the human review/release
+surfaces. Agent 3 may add delivery-intent/outbox columns but must preserve the
+source columns above and recheck suspension, sender health, `needs_approval`,
+`approve_automation`, claimed-draft lease, internal-note markers and template
+auto-send gates at send time. On workflow activation, deactivation or rollback,
+Agent 1 resets unsent AI drafts to `needs_approval=1`, clears `claimed_at` and
+audits `workflow_policy_changed_held_draft`; Agent 3's delivery worker must treat
+that as a hold, never a send authorization. No provider outcome or model
+confidence creates a delivery intent or final case outcome. This is a mergeable
+contract, not a record that Agent 3 has accepted it.
+
 ## Migration and rollback
 
-Schema version 4 includes the earlier OAuth-purpose migration and adds explicit per-connection last-attempt and last-success sync timestamps. On upgrade it backfills attempt evidence from legacy `last_sync_at` and infers a success timestamp only where no legacy sync error was recorded; the global Gmail sync settings were already retired by the prior migration. Private CLI readiness now reads organization connection rows and does not let legacy global settings mask tenant health. Before deployment, back up the database and its external
-secrets key. To roll back, restore the pre-upgrade backup with its matching
-application version; decrementing `user_version` does not reverse a migration.
-No production migration was performed.
+`PRAGMA user_version` remains **4**. Agent 1's guarded additive migration runs
+on every boot and creates `workflow_active_versions`, `ai_deferred_inputs`,
+new nullable `ai_task_queue` recovery columns, `workflow_rules.source_workflow_version_id`,
+`outbox.source_ai_operation_id`, `outbox.source_workflow_version_id` and their
+indexes. Fresh and existing databases receive the same shape; existing rows keep
+`NULL` source columns. Schema version 4 also includes the earlier OAuth-purpose
+migration and explicit per-connection last-attempt and last-success sync
+timestamps. On upgrade it backfills attempt evidence from legacy `last_sync_at`
+and infers a success timestamp only where no legacy sync error was recorded;
+the global Gmail sync settings were already retired by the prior migration.
+Private CLI readiness now reads organization connection rows and does not let
+legacy global settings mask tenant health.
+
+Before deployment, back up the database and its external secrets key. To roll
+back, restore the pre-upgrade backup with its matching application version;
+decrementing `user_version` does not reverse a migration. Purge
+`ai_deferred_inputs` on rollback because the old build does not understand its
+retention rule. No production migration was performed.
 
 ## Remaining verification
 
-Mock/unit tests do not replace a browser journey or live Google validation.
+Agent 1 added real Chromium browser flows with a clearly labelled FAKE
+PROVIDER: creating an approval-only AI draft and explicitly activating an
+immutable workflow version through the UI. Those flows prove wiring and
+human-only release gates; they do not prove live mail delivery, model accuracy
+or provider quality. The compiled server was also booted in mock mode with AI
+off, and `node dist/src/cli/ai-worker.js -- --once` reported
+`policy_not_configured; no provider work`.
+
 Gmail's restricted-scope verification and potential security assessment,
 consent audience, Testing-mode refresh-token expiry, canonical callback URL,
-cookies and key recovery must be assessed privately by the operator before any
-live deployment. Live validation remains **BLOCKED** without privately
-configured credentials and authorized controlled recipients.
+cookies, key recovery, delivery-intent ledger and uncertain-send review remain
+Agent 3 work and must be assessed privately by the operator before any live
+deployment. Live Google/Groq/Gemini validation remains **BLOCKED** without
+privately configured credentials, approved data-processing terms and an
+explicitly authorized spend budget and controlled recipients.

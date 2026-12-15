@@ -11,6 +11,8 @@ import type { AppConfig } from "../config";
 import { BudgetedVisionAdapter, MockVisionAdapter } from "../extraction/gemini";
 import { loadAiDeploymentConfig, createAiRuntime } from "../ai/policy";
 import { GeminiProviderExecutor } from "../ai/providers/gemini";
+import { GroqProviderExecutor } from "../ai/providers/groq";
+import { providerPolicyApproved } from "../ai/provider-policy";
 import { GatewayVisionAdapter, makeGatewayCategoryLabeler } from "../ai/adapters";
 
 export { MockVisionAdapter };
@@ -129,13 +131,23 @@ export function resolveGeminiCredentials(repo?: Repo): { apiKey: string } | null
   return apiKey ? { apiKey } : null;
 }
 
+/** Platform-managed Groq credential; environment variables are never read. */
+export function resolveGroqCredentials(repo?: Repo): { apiKey: string } | null {
+  const apiKey = repo?.getSecret("groq_api_key", 1).trim() || "";
+  return apiKey ? { apiKey } : null;
+}
+
 export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo): Adapters {
-  const credentials = resolveGeminiCredentials(repo);
+  const gemini = resolveGeminiCredentials(repo);
+  const groq = resolveGroqCredentials(repo);
   const deployment = loadAiDeploymentConfig();
-  const hasEnabledProviderWork = cfg.mode === "live" && Boolean(credentials) && deployment.enabled;
+  const hasEnabledProviderWork = cfg.mode === "live" && Boolean(gemini || groq) && deployment.enabled;
   const providerRegistry = new Map<string, import("../ai/gateway").AiProviderExecutor>();
-  if (hasEnabledProviderWork && credentials) {
-    providerRegistry.set("gemini", new GeminiProviderExecutor(credentials.apiKey).execute);
+  if (hasEnabledProviderWork && gemini && providerPolicyApproved(deployment.providerPolicies, "gemini")) {
+    providerRegistry.set("gemini", new GeminiProviderExecutor(gemini.apiKey).execute);
+  }
+  if (hasEnabledProviderWork && groq && providerPolicyApproved(deployment.providerPolicies, "groq")) {
+    providerRegistry.set("groq", new GroqProviderExecutor(groq.apiKey).execute);
   }
   const aiRuntime = repo ? createAiRuntime({
     db: repo.db,
@@ -143,10 +155,10 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
     providers: providerRegistry,
     isWorkspacePaused: (organizationId) => repo.isOrganizationSuspended(organizationId) || repo.getOrganizationSetting(organizationId, "ai_paused", "0") === "1",
   }) : undefined;
-  const canCallGemini = Boolean(aiRuntime && deployment.enabled && providerRegistry.has("gemini"));
+  const canCall = (provider?: string): boolean => Boolean(aiRuntime && deployment.enabled && provider && providerRegistry.has(provider));
   const visionPolicy = deployment.policy.tasks.extract_unresolved_fields;
   const categoryPolicy = deployment.policy.tasks.classify_intent;
-  const useVision = canCallGemini && visionPolicy?.provider === "gemini";
+  const useVision = canCall(visionPolicy?.provider);
 
   let vision: VisionAdapter = useVision && aiRuntime
     ? new GatewayVisionAdapter(aiRuntime)
@@ -158,10 +170,10 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
     vision = new BudgetedVisionAdapter(vision, repo.visionCacheStore(), undefined, undefined, undefined, visionPolicy.model, true);
   }
 
-  // The optional Gemini watcher is deliberately not enabled by this runtime:
+  // The optional model watcher is deliberately not enabled by this runtime:
   // deterministic checks and mandatory human review remain authoritative.
   const watcher: Watcher = makeHeuristicWatcher();
-  const categorizer = canCallGemini && categoryPolicy?.provider === "gemini" && aiRuntime
+  const categorizer = canCall(categoryPolicy?.provider) && aiRuntime
     ? makeGatewayCategoryLabeler(aiRuntime)
     : undefined;
 

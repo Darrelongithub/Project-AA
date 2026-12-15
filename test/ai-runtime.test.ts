@@ -59,6 +59,10 @@ function approvedDeploymentJson(): string {
       tasks: { classify_intent: taskPolicy() },
     },
     creditPolicy: CREDIT_POLICY,
+    providerPolicies: {
+      "test-provider": { approved: true, purpose: "synthetic gateway test", effectiveDate: "2026-12-12", termsVersion: "synthetic-test-v1", zeroDataRetention: true },
+      "secondary-provider": { approved: true, purpose: "synthetic fallback test", effectiveDate: "2026-12-12", termsVersion: "synthetic-test-v1", zeroDataRetention: true },
+    },
   });
 }
 

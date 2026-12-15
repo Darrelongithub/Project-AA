@@ -183,7 +183,7 @@ export const ORGANIZATION_SETTING_DEFAULTS: Record<string, string> = {
 };
 
 /** PPR P0-1: the only keys that may live in the secrets store. */
-export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "gmail_client_secret", "gmail_refresh_token", WEBHOOK_KEY_SECRET];
+export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "gmail_client_secret", "gmail_refresh_token", WEBHOOK_KEY_SECRET];
 
 /**
  * Secrets that belong to the SERVICE rather than to one customer's mailbox —
@@ -191,7 +191,7 @@ export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "gmail_client_s
  * tenant (organization 1), and are readable as "unset" during the one window
  * where no tenant exists yet: before first-run setup creates the first one.
  */
-export const PLATFORM_SECRET_KEYS: readonly string[] = ["gemini_api_key"];
+export const PLATFORM_SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key"];
 export const GENERIC_STAGE_PRESET: Array<{ id: string; label: string }> = [
   { id: "application_received", label: "Received" },
   { id: "documents_received", label: "Information received" },
@@ -3318,10 +3318,17 @@ export class Repo {
 
   // ── Outbox / human queue ─────────────────────────────────────────────────
 
-  addOutbox(o: { applicant_id: number; to_address: string; subject: string; body: string; mode: "auto" | "queued"; template_key?: string; needs_approval?: number }): void {
+  addOutbox(o: {
+    applicant_id: number; to_address: string; subject: string; body: string; mode: "auto" | "queued";
+    template_key?: string; needs_approval?: number;
+    source_ai_operation_id?: string | null; source_workflow_version_id?: number | null;
+  }): void {
     this.db
-      .prepare("INSERT INTO outbox (applicant_id, to_address, subject, body, mode, template_key, needs_approval) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(o.applicant_id, o.to_address, o.subject, o.body, o.mode, o.template_key ?? "", o.needs_approval ? 1 : 0);
+      .prepare(`INSERT INTO outbox
+        (applicant_id, to_address, subject, body, mode, template_key, needs_approval, source_ai_operation_id, source_workflow_version_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(o.applicant_id, o.to_address, o.subject, o.body, o.mode, o.template_key ?? "", o.needs_approval ? 1 : 0,
+        o.source_ai_operation_id ?? null, o.source_workflow_version_id ?? null);
   }
 
   latestOutbox(applicantId: number): { subject: string; body: string; mode: string } | undefined {
@@ -3374,9 +3381,13 @@ export class Repo {
   }
 
   /** Latest QUEUED draft awaiting a human [Send]/[Edit]/[Discard] decision. */
-  queuedOutbox(applicantId: number): { id: number; subject: string; body: string; template_key?: string; needs_approval?: number } | undefined {
+  queuedOutbox(applicantId: number): {
+    id: number; subject: string; body: string; template_key?: string; needs_approval?: number;
+    source_ai_operation_id?: string | null; source_workflow_version_id?: number | null;
+  } | undefined {
     return this.db
-      .prepare("SELECT id, subject, body, template_key, needs_approval FROM outbox WHERE applicant_id = ? AND mode = 'queued' ORDER BY id DESC LIMIT 1")
+      .prepare(`SELECT id, subject, body, template_key, needs_approval, source_ai_operation_id, source_workflow_version_id
+        FROM outbox WHERE applicant_id = ? AND mode = 'queued' ORDER BY id DESC LIMIT 1`)
       .get(applicantId) as never;
   }
 

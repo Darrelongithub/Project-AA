@@ -17,6 +17,14 @@ export function testCreditEnv(organizationId: number, staffId: number, overrides
         customerCredits: 3, customerCreditCurrency: "KES", providerCurrency: "USD", worstCaseCostMinor: 5,
         maxInputBytes: 1000, maxOutputTokens: 50, timeoutMs: 2000 } },
     }, creditPolicy: { approved: true, currency: "KES", allocationOrder: "expiry_then_included_then_purchased" },
+    // The runtime contract requires a dated approved data policy for every
+    // task provider, synthetic ones included; this is not a live approval.
+    providerPolicies: {
+      "test-provider": {
+        approved: true, purpose: "synthetic credit fixture — not a live provider approval",
+        effectiveDate: "2026-01-01", termsVersion: "synthetic-fixture-v1", zeroDataRetention: true,
+      },
+    },
   });
   const terms: CreditTerms = {
     version: "fixture-v1", currency: "KES", ownerApproval: "synthetic-owner", legalApproval: "synthetic-legal",

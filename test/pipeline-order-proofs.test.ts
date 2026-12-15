@@ -45,6 +45,9 @@ function approvedTestAiPolicy(): string {
       tasks: { classify_intent: task, extract_unresolved_fields: task },
     },
     creditPolicy: { approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES" },
+    providerPolicies: {
+      gemini: { approved: true, purpose: "synthetic HTTP-boundary pipeline proof", effectiveDate: "2026-12-12", termsVersion: "synthetic-test-v1", zeroDataRetention: true },
+    },
   });
 }
 

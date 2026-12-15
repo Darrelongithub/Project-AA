@@ -45,6 +45,9 @@ function approvedVisionRuntimePolicy(): string {
       tasks: { extract_unresolved_fields: visionTask },
     },
     creditPolicy: { approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES" },
+    providerPolicies: {
+      gemini: { approved: true, purpose: "synthetic HTTP-boundary vision test", effectiveDate: "2026-12-12", termsVersion: "synthetic-test-v1", zeroDataRetention: true },
+    },
   });
 }
 

@@ -1,6 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { AiCreditLedger, InsufficientCreditsError, type CreditActor } from "./credits";
+import { encryptSecret, secretsEncryptionAvailable } from "../util/secretbox";
+import { approvedModelCapability, isProductionProvider } from "./providers/models";
+import { providerPolicyApproved, type ProviderPolicyMap } from "./provider-policy";
+import type { AiUsageHooks } from "./usage-hooks";
 
 export const AI_TASKS = ["compile_workflow", "classify_intent", "extract_unresolved_fields", "draft_reply"] as const;
 export type AiTask = (typeof AI_TASKS)[number];
@@ -112,6 +116,17 @@ export interface AiProviderCall {
 export type AiProviderExecutor = (call: AiProviderCall) => Promise<AiProviderResult>;
 export type AiOutputValidator<T> = (value: unknown) => T | null;
 
+export type AiDeferredSourceKind = "case" | "case_message" | "case_attachment" | "operator_instruction";
+
+/** Recovery metadata for an encrypted, retention-aware deferred replay. */
+export interface AiTaskReplay {
+  sourceKind: AiDeferredSourceKind;
+  /** Tenant-owned durable row id, or a stable hash for transient operator text. */
+  sourceId: string;
+  /** Optional prior logical operation this request explicitly regenerates. */
+  regenerationOf?: string;
+}
+
 export interface AiTaskRequest<T> {
   context: AiAuthorizationContext;
   task: AiTask;
@@ -119,6 +134,7 @@ export interface AiTaskRequest<T> {
   idempotencyKey: string;
   input: unknown;
   validateOutput: AiOutputValidator<T>;
+  replay?: AiTaskReplay;
 }
 
 /** Provider implementations are assembled by trusted server bootstrap only. */
@@ -143,6 +159,32 @@ export interface AiQueuedTask {
   operation_id: string | null;
   created_at: string;
   updated_at: string;
+  workflow_version_id?: number | null;
+  prompt_version?: string | null;
+  pipeline_version?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  pricing_version?: string | null;
+  customer_credits?: number | null;
+  customer_credit_currency?: string | null;
+  source_kind?: AiDeferredSourceKind | null;
+  source_id?: string | null;
+  source_sha256?: string | null;
+  regeneration_of?: string | null;
+  lease_owner?: string | null;
+  lease_until?: string | null;
+  attempt_count?: number;
+  max_attempts?: number;
+  next_attempt_at?: string | null;
+  expires_at?: string | null;
+  last_error_code?: string | null;
+}
+
+export interface AiGatewayOptions {
+  providerPolicies?: ProviderPolicyMap;
+  pricingVersion?: string;
+  usageHooks?: AiUsageHooks;
+  deferredRetentionHours?: number;
 }
 
 export class AiAuthorizationError extends Error {
@@ -226,7 +268,54 @@ export class AiGateway {
     private readonly providers: AiProviderRegistry,
     private readonly isWorkspacePaused: (organizationId: number) => boolean = () => false,
     private readonly monthlyOrganizationRequestLimit?: number,
+    private readonly options: AiGatewayOptions = {},
   ) {}
+
+  private assertApprovedProvider(provider: string, model: string, task: AiTask): void {
+    const policies = this.options.providerPolicies;
+    if (!policies) return; // direct unit construction uses a synthetic registry
+    if (!providerPolicyApproved(policies, provider)) {
+      throw new AiGatewayDisabledError("The provider's dated data-processing policy is not approved.");
+    }
+    if (isProductionProvider(provider) && !approvedModelCapability(provider, model, task, policies.get(provider))) {
+      throw new AiGatewayDisabledError("The exact provider model is not approved for this task capability.");
+    }
+  }
+
+  private currentTask(operationId: string): AiTask {
+    const row = this.db.prepare("SELECT task FROM ai_operations WHERE operation_id=?").get(operationId) as { task?: string } | undefined;
+    return AI_TASKS.includes(row?.task as AiTask) ? row!.task as AiTask : "classify_intent";
+  }
+
+  private emitUsage(input: {
+    organizationId: number; operationId: string; task: AiTask; policy: ApprovedTaskPolicy;
+    outcome: "settled" | "released" | "uncertain"; usageState: "known" | "unknown";
+    providerCostMinor: number | null; reasonCode: string; at: string;
+  }): void {
+    const hooks = this.options.usageHooks;
+    if (!hooks) return;
+    try {
+      hooks.emit({
+        organizationId: input.organizationId,
+        operationId: input.operationId,
+        task: input.task,
+        provider: input.policy.provider,
+        model: input.policy.model,
+        promptVersion: input.policy.promptVersion,
+        pipelineVersion: input.policy.pipelineVersion,
+        pricingVersion: this.options.pricingVersion ?? "unknown",
+        customerCredits: input.policy.customerCredits,
+        currency: input.policy.customerCreditCurrency,
+        usageState: input.usageState,
+        providerCostMinor: input.providerCostMinor,
+        outcome: input.outcome,
+        reasonCode: input.reasonCode,
+        at: input.at,
+      });
+    } catch {
+      // Hooks are observational; a subscriber failure must not corrupt the ledger.
+    }
+  }
 
   async run<T>(request: AiTaskRequest<T>, now = new Date()): Promise<AiTaskResult<T>> {
     const organizationId = request.context.organizationId;
@@ -250,6 +339,8 @@ export class AiGateway {
     if (taskPolicy.providerCurrency !== this.policy.providerBudgetCurrency || !taskPolicy.provider || !taskPolicy.model || !taskPolicy.promptVersion || !taskPolicy.pipelineVersion) {
       throw new AiGatewayDisabledError("Provider/model/version and budget currency policy are incomplete or inconsistent.");
     }
+    this.assertApprovedProvider(taskPolicy.provider, taskPolicy.model, request.task);
+    if (taskPolicy.fallback) this.assertApprovedProvider(taskPolicy.fallback.provider, taskPolicy.fallback.model, request.task);
     const primaryExecutor = this.providers.get(taskPolicy.provider);
     if (!primaryExecutor) throw new AiGatewayDisabledError("The approved provider has no trusted server adapter.");
     if (taskPolicy.fallback) {
@@ -312,14 +403,18 @@ export class AiGateway {
           );
         this.db.prepare(`UPDATE ai_operations SET status='running',started_at=? WHERE operation_id=?`)
           .run(nowIso, operationId);
+        // A deferred worker holds a safe pre-dispatch lease with status
+        // 'running' and no operation id. Bind that lease to this operation so
+        // an interrupted dispatch is recoverable as uncertain, never as a safe
+        // replay. Structured-form rows with an operation id are untouched.
         this.db.prepare(`UPDATE ai_task_queue SET status='running',reason_code='reserved',operation_id=?,updated_at=?
-          WHERE organization_id=? AND task=? AND idempotency_key=? AND status='queued'`)
+          WHERE organization_id=? AND task=? AND idempotency_key=? AND status IN ('queued','running') AND operation_id IS NULL`)
           .run(operationId, nowIso, organizationId, request.task, idempotencyKey);
         return { duplicate: false as const, operationId, priorStatus: "" as const };
       }).immediate();
     } catch (error) {
       if (error instanceof AiBudgetExceededError || error instanceof InsufficientCreditsError) {
-        return this.enqueue(request, idempotencyKey, inputBytes, error instanceof AiBudgetExceededError ? error.code : "insufficient_credits", now);
+        return this.enqueue(request, taskPolicy, idempotencyKey, inputBytes, error instanceof AiBudgetExceededError ? error.code : "insufficient_credits", now);
       }
       throw error;
     }
@@ -435,7 +530,7 @@ export class AiGateway {
   /** Mark old in-flight tasks uncertain after a restart; never replay them blindly. */
   markStaleOperationsUncertain(before: Date): number {
     const cutoff = before.toISOString();
-    return this.db.transaction(() => {
+    const staleRows = this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT organization_id,operation_id FROM ai_operations
         WHERE status IN ('reserved','running') AND COALESCE(started_at,created_at)<?`).all(cutoff) as Array<{ organization_id: number; operation_id: string }>;
       for (const row of rows) {
@@ -447,9 +542,30 @@ export class AiGateway {
           .run(row.operation_id);
         this.db.prepare(`UPDATE ai_task_queue SET status='needs_review',reason_code='worker_interrupted',updated_at=datetime('now') WHERE operation_id=?`)
           .run(row.operation_id);
+        this.db.prepare(`DELETE FROM ai_deferred_inputs WHERE job_id IN
+          (SELECT id FROM ai_task_queue WHERE operation_id=?)`).run(row.operation_id);
       }
-      return rows.length;
+      return rows;
     }).immediate();
+    if (this.options.usageHooks) {
+      for (const row of staleRows) {
+        const op = this.db.prepare(`SELECT task,provider,model,prompt_version,pipeline_version,customer_credits_reserved,customer_credit_currency
+          FROM ai_operations WHERE operation_id=?`).get(row.operation_id) as Record<string, unknown> | undefined;
+        if (!op) continue;
+        this.emitUsage({
+          organizationId: row.organization_id, operationId: row.operation_id, task: op.task as AiTask,
+          policy: {
+            provider: String(op.provider), model: String(op.model), promptVersion: String(op.prompt_version),
+            pipelineVersion: String(op.pipeline_version), customerCredits: Number(op.customer_credits_reserved ?? 0),
+            customerCreditCurrency: String(op.customer_credit_currency ?? "XXX"), providerCurrency: "XXX",
+            worstCaseCostMinor: 0, maxInputBytes: 0, maxOutputTokens: 0, timeoutMs: 0,
+          },
+          outcome: "uncertain", usageState: "unknown", providerCostMinor: null,
+          reasonCode: "worker_interrupted", at: new Date().toISOString(),
+        });
+      }
+    }
+    return staleRows.length;
   }
 
   /** Reconcile without editing attempts; resolution is a separate append-only journal. */
@@ -463,7 +579,10 @@ export class AiGateway {
   }): void {
     if (!Number.isSafeInteger(input.organizationId) || input.organizationId < 1) throw new AiAuthorizationError("Invalid reconciliation organization");
     const operation = this.db.prepare("SELECT * FROM ai_operations WHERE operation_id=? AND organization_id=?")
-      .get(input.operationId, input.organizationId) as { status: string; cost_currency: string | null; customer_credit_currency: string; task: AiTask } | undefined;
+      .get(input.operationId, input.organizationId) as {
+        status: string; cost_currency: string | null; customer_credit_currency: string; task: AiTask;
+        provider: string; model: string; prompt_version: string; pipeline_version: string; customer_credits_reserved: number;
+      } | undefined;
     if (!operation || !["uncertain", "running", "reserved"].includes(operation.status)) throw new AiAuthorizationError("Only a pending tenant-owned AI operation can be reconciled.");
     const usage = this.safeUsage(input.usage, operation.cost_currency ?? undefined);
     const action = input.outcome;
@@ -496,32 +615,97 @@ export class AiGateway {
       }
       this.db.prepare(`UPDATE ai_task_queue SET status=?,reason_code=?,updated_at=datetime('now') WHERE operation_id=?`)
         .run(noResult ? "completed" : "needs_review", action, input.operationId);
+      this.db.prepare(`DELETE FROM ai_deferred_inputs WHERE job_id IN
+        (SELECT id FROM ai_task_queue WHERE operation_id=?)`).run(input.operationId);
     }).immediate();
+    this.emitUsage({
+      organizationId: input.organizationId, operationId: input.operationId, task: operation.task,
+      policy: {
+        provider: operation.provider, model: operation.model, promptVersion: operation.prompt_version,
+        pipelineVersion: operation.pipeline_version, customerCredits: operation.customer_credits_reserved,
+        customerCreditCurrency: operation.customer_credit_currency, providerCurrency: operation.cost_currency ?? "XXX",
+        worstCaseCostMinor: 0, maxInputBytes: 0, maxOutputTokens: 0, timeoutMs: 0,
+      },
+      outcome: action === "manual_hold" ? "uncertain" : "released",
+      usageState: usage && this.usageHasCounts(usage) ? "known" : "unknown",
+      providerCostMinor: usage?.actualCostMinor ?? null,
+      reasonCode: safeIdentifier(input.reasonCode, "reconciliation reason").slice(0, 100),
+      at: new Date().toISOString(),
+    });
   }
 
-  private enqueue<T>(request: AiTaskRequest<T>, idempotencyKey: string, inputBytes: number, reasonCode: string, now: Date): AiTaskResult<T> {
+  private enqueue<T>(request: AiTaskRequest<T>, taskPolicy: ApprovedTaskPolicy, idempotencyKey: string,
+    inputBytes: number, reasonCode: string, now: Date): AiTaskResult<T> {
     const actor = request.context.actor;
     if (actor.kind === "provider") throw new AiAuthorizationError("Provider callbacks cannot enqueue customer AI work.");
+    const serialized = JSON.stringify(request.input);
+    if (typeof serialized !== "string") throw new AiGatewayDisabledError("AI input is not serializable.");
+    const sourceSha256 = createHash("sha256").update(serialized).digest("hex");
+    const replay = request.replay;
+    const sourceKind: AiDeferredSourceKind = replay && ["case", "case_message", "case_attachment", "operator_instruction"].includes(replay.sourceKind)
+      ? replay.sourceKind : "operator_instruction";
+    const sourceId = replay?.sourceId && replay.sourceId.length <= 180 && !/[\r\n\0]/.test(replay.sourceId)
+      ? replay.sourceId : `transient:${sourceSha256.slice(0, 32)}`;
+    const regenerationOf = replay?.regenerationOf && replay.regenerationOf.length <= 180 && !/[\r\n\0]/.test(replay.regenerationOf)
+      ? replay.regenerationOf : null;
+    const retentionHours = this.options.deferredRetentionHours ?? 24;
+    const expiresAt = new Date(now.getTime() + retentionHours * 3_600_000).toISOString();
+    const nowIso = now.toISOString();
+    let encrypted: string | null = null;
+    if (secretsEncryptionAvailable()) {
+      try { encrypted = encryptSecret(serialized); } catch { encrypted = null; }
+    }
+    if (!encrypted) {
+      const durable = this.db.prepare(`SELECT q.id FROM ai_task_queue q JOIN ai_deferred_inputs i ON i.job_id=q.id
+        WHERE q.organization_id=? AND q.task=? AND q.idempotency_key=? AND q.status='queued'`)
+        .get(request.context.organizationId, request.task, idempotencyKey) as { id: number } | undefined;
+      if (durable) return { status: "queued", queueId: durable.id, reasonCode };
+      return { status: "held", operationId: "", reasonCode: "deferred_input_key_missing" };
+    }
+    const keyId = encrypted.split(".")[1] ?? "";
+    if (!/^[0-9a-f]{8}$/.test(keyId)) return { status: "held", operationId: "", reasonCode: "deferred_input_key_missing" };
+
     const row = this.db.transaction(() => {
-      const existing = this.db.prepare(`SELECT id,status,reason_code FROM ai_task_queue
+      const existing = this.db.prepare(`SELECT id,status,reason_code,operation_id FROM ai_task_queue
         WHERE organization_id=? AND task=? AND idempotency_key=?`)
-        .get(request.context.organizationId, request.task, idempotencyKey) as { id: number; status: AiQueuedTask["status"]; reason_code: string } | undefined;
+        .get(request.context.organizationId, request.task, idempotencyKey) as { id: number; status: AiQueuedTask["status"]; reason_code: string; operation_id: string | null } | undefined;
       if (existing?.status === "cancelled") throw new AiAuthorizationError("This queued AI task was cancelled and cannot be replayed.");
+      // A worker may have claimed a SAFE pre-dispatch lease (no operation id).
+      // Another budget/credit hold must return it to the fair queue, not turn a
+      // recoverable retry into an uncertain hold.
+      if (existing?.status === "running" && existing.operation_id === null) {
+        this.db.prepare(`UPDATE ai_task_queue SET status='queued',reason_code=?,updated_at=?,lease_owner=NULL,
+          lease_until=NULL,next_attempt_at=? WHERE id=? AND status='running' AND operation_id IS NULL`)
+          .run(reasonCode.slice(0, 100), nowIso, nowIso, existing.id);
+        return { id: existing.id, status: "queued" as const, reasonCode };
+      }
       if (existing?.status === "running" || existing?.status === "completed" || existing?.status === "needs_review") {
         return { id: existing.id, status: existing.status, reasonCode: existing.reason_code };
       }
+      let jobId = existing?.id;
       if (existing) {
-        this.db.prepare(`UPDATE ai_task_queue SET status='queued',reason_code=?,updated_at=? WHERE id=? AND status='queued'`)
-          .run(reasonCode.slice(0, 100), now.toISOString(), existing.id);
-        return { id: existing.id, status: "queued" as const, reasonCode };
+        this.db.prepare(`UPDATE ai_task_queue SET status='queued',reason_code=?,updated_at=?,next_attempt_at=?,expires_at=?
+          WHERE id=? AND status='queued'`).run(reasonCode.slice(0, 100), nowIso, nowIso, expiresAt, existing.id);
+      } else {
+        const inserted = this.db.prepare(`INSERT INTO ai_task_queue
+          (organization_id,task,idempotency_key,actor_kind,actor_staff_id,input_bytes,status,reason_code,created_at,updated_at,
+           workflow_version_id,prompt_version,pipeline_version,provider,model,pricing_version,customer_credits,customer_credit_currency,
+           source_kind,source_id,source_sha256,regeneration_of,lease_owner,lease_until,attempt_count,max_attempts,next_attempt_at,expires_at,last_error_code)
+          VALUES (?,?,?,?,?,?,'queued',?,?,?, ?,?,?,?,?,?,?,?, ?,?,?,?, NULL,NULL,0,3,?,?,?)`).run(
+            request.context.organizationId, request.task, idempotencyKey, actor.kind, actor.staffId ?? null,
+            inputBytes, reasonCode.slice(0, 100), nowIso, nowIso,
+            taskPolicy.workflowVersionId ?? null, taskPolicy.promptVersion, taskPolicy.pipelineVersion,
+            taskPolicy.provider, taskPolicy.model, this.options.pricingVersion ?? "unknown",
+            taskPolicy.customerCredits, taskPolicy.customerCreditCurrency,
+            sourceKind, sourceId, sourceSha256, regenerationOf, nowIso, expiresAt, reasonCode.slice(0, 100),
+          );
+        jobId = Number(inserted.lastInsertRowid);
       }
-      const inserted = this.db.prepare(`INSERT INTO ai_task_queue
-        (organization_id,task,idempotency_key,actor_kind,actor_staff_id,input_bytes,status,reason_code,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,'queued',?,?,?)`).run(
-          request.context.organizationId, request.task, idempotencyKey, actor.kind, actor.staffId ?? null,
-          inputBytes, reasonCode.slice(0, 100), now.toISOString(), now.toISOString(),
-        );
-      return { id: Number(inserted.lastInsertRowid), status: "queued" as const, reasonCode };
+      this.db.prepare(`INSERT INTO ai_deferred_inputs (job_id,encrypted_input,input_sha256,key_id,created_at,expires_at)
+        VALUES (?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
+          encrypted_input=excluded.encrypted_input,input_sha256=excluded.input_sha256,key_id=excluded.key_id,expires_at=excluded.expires_at`)
+        .run(jobId, encrypted, sourceSha256, keyId, nowIso, expiresAt);
+      return { id: jobId!, status: "queued" as const, reasonCode };
     }).immediate();
     if (row.status === "queued") return { status: "queued", queueId: row.id, reasonCode: row.reasonCode };
     return { status: "held", operationId: "", reasonCode: row.reasonCode || row.status };
@@ -709,7 +893,14 @@ export class AiGateway {
         .run(knownCost === null ? "unknown" : "settled", knownCost, now.toISOString(), operationId);
       this.db.prepare(`UPDATE ai_task_queue SET status='completed',reason_code='succeeded',updated_at=? WHERE operation_id=?`)
         .run(now.toISOString(), operationId);
+      this.db.prepare(`DELETE FROM ai_deferred_inputs WHERE job_id IN
+        (SELECT id FROM ai_task_queue WHERE operation_id=?)`).run(operationId);
     }).immediate();
+    this.emitUsage({
+      organizationId, operationId, task: this.currentTask(operationId), policy: taskPolicy,
+      outcome: "settled", usageState: usageKnown ? "known" : "unknown",
+      providerCostMinor: knownCost, reasonCode: "succeeded", at: now.toISOString(),
+    });
   }
 
   private finishNoResult(organizationId: number, operationId: string, taskPolicy: ApprovedTaskPolicy, reasonCode: string,
@@ -723,7 +914,14 @@ export class AiGateway {
         .run(knownCost === null ? "unknown" : "settled", knownCost, now.toISOString(), operationId);
       this.db.prepare(`UPDATE ai_task_queue SET status='completed',reason_code=?,updated_at=? WHERE operation_id=?`)
         .run(reasonCode.slice(0, 100), now.toISOString(), operationId);
+      this.db.prepare(`DELETE FROM ai_deferred_inputs WHERE job_id IN
+        (SELECT id FROM ai_task_queue WHERE operation_id=?)`).run(operationId);
     }).immediate();
+    this.emitUsage({
+      organizationId, operationId, task: this.currentTask(operationId), policy: taskPolicy,
+      outcome: "released", usageState, providerCostMinor: knownCost,
+      reasonCode: reasonCode.slice(0, 100), at: now.toISOString(),
+    });
   }
 
   private markUncertain(organizationId: number, operationId: string, errorCode: string): void {
@@ -734,5 +932,20 @@ export class AiGateway {
       .run(errorCode.slice(0, 100), operationId, organizationId);
     this.db.prepare(`UPDATE ai_task_queue SET status='needs_review',reason_code=?,updated_at=datetime('now') WHERE operation_id=?`)
       .run(errorCode.slice(0, 100), operationId);
+    this.db.prepare(`DELETE FROM ai_deferred_inputs WHERE job_id IN
+      (SELECT id FROM ai_task_queue WHERE operation_id=?)`).run(operationId);
+    const op = this.db.prepare(`SELECT task,provider,model,prompt_version,pipeline_version,customer_credits_reserved,customer_credit_currency,cost_currency
+      FROM ai_operations WHERE operation_id=?`).get(operationId) as Record<string, unknown> | undefined;
+    if (op) this.emitUsage({
+      organizationId, operationId, task: op.task as AiTask,
+      policy: {
+        provider: String(op.provider), model: String(op.model), promptVersion: String(op.prompt_version),
+        pipelineVersion: String(op.pipeline_version), customerCredits: Number(op.customer_credits_reserved ?? 0),
+        customerCreditCurrency: String(op.customer_credit_currency ?? "XXX"), providerCurrency: String(op.cost_currency ?? "XXX"),
+        worstCaseCostMinor: 0, maxInputBytes: 0, maxOutputTokens: 0, timeoutMs: 0,
+      },
+      outcome: "uncertain", usageState: "unknown", providerCostMinor: null,
+      reasonCode: errorCode.slice(0, 100), at: new Date().toISOString(),
+    });
   }
 }
