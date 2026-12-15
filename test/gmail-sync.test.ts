@@ -89,6 +89,7 @@ describe("backfill route + settings card", () => {
   function boot(): void {
     backfillCalls = [];
     repo.createOrganization({ name: "Example Service Cooperative", refPrefix: "ORG" });
+    repo.saveMailConnection(1, { address: "office@example.org", clientId: "sync-client", clientSecret: "sync-secret", refreshToken: "sync-token", lifecycleState: "connected" });
     repo.createStaff("admin", "Sync Admin", hashPassword("admin123"), "admin");
     const sender = new MockSender();
     const ctx: PipelineContext = { repo, adapters: { vision: null as never, watcher: null as never, sender } };
@@ -151,7 +152,7 @@ describe("backfill route + settings card", () => {
 
   it("the settings card shows the fetch window and a backfill control when connected", async () => {
     admin = await webLogin(base, "admin", "admin123");
-    repo.saveMailConnection(1, { address: "office@example.org", clientId: "x", clientSecret: "y", refreshToken: "z" });
+    repo.saveMailConnection(1, { address: "office@example.org", clientId: "x", clientSecret: "y", refreshToken: "z", lifecycleState: "connected" });
     const html = await (await fetch(`${base}/settings`, { headers: { cookie: admin.cookie } })).text();
     expect(html).toMatch(/last 14 days/i);
     expect(html).toMatch(/Pull older mail/i);

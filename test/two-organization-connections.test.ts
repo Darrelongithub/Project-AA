@@ -29,6 +29,7 @@ let a: { cookie: string; csrf: string };
 let b: { cookie: string; csrf: string };
 let orgA = 0;
 let orgB = 0;
+let profileAddress = "intake@beta.example";
 
 async function post(session: { cookie: string; csrf: string }, path: string, body: Record<string, string>): Promise<Response> {
   return fetch(`${base}${path}`, {
@@ -49,13 +50,24 @@ function httpGet(path: string, cookieHeader: string): Promise<{ status: number; 
   return new Promise((resolve, reject) => {
     http.get({ host: "127.0.0.1", port, path, headers: { Cookie: cookieHeader } }, (res) => {
       res.resume();
-      resolve({
-        status: res.statusCode ?? 0,
-        location: String(res.headers.location ?? ""),
-        setCookie: String(res.headers["set-cookie"] ?? ""),
-      });
+      resolve({ status: res.statusCode ?? 0, location: String(res.headers.location ?? ""), setCookie: String(res.headers["set-cookie"] ?? "") });
     }).on("error", reject);
   });
+}
+
+async function startOAuth(session: { cookie: string }): Promise<{ state: string; browser: string }> {
+  const start = await httpGet("/settings/gmail/connect", session.cookie);
+  const browser = /oauth_browser=([a-f0-9]+)/.exec(start.setCookie)?.[1] ?? "";
+  return { state: new URL(start.location, base).searchParams.get("state")!, browser };
+}
+
+function stubGoogleGrant(scopes = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", refreshToken = "sandbox-refresh-token"): void {
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+    const url = String(input);
+    const body = url.includes("tokeninfo") ? { scope: scopes }
+      : { refresh_token: refreshToken, access_token: "sandbox-access-token", expires_in: 3600 };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  }));
 }
 
 /** A connection A that must survive everything done to B. */
@@ -77,7 +89,8 @@ beforeEach(async () => {
 
   const sender = new MockSender();
   const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender } };
-  const app = createApp({ repo, ctx });
+  profileAddress = "intake@beta.example";
+  const app = createApp({ repo, ctx, gmailProfileVerifier: async () => ({ emailAddress: profileAddress, messagesTotal: 0 }) });
   await new Promise<void>((resolve) => { server = app.listen(0, "127.0.0.1", () => resolve()); });
   base = `http://127.0.0.1:${(server!.address() as { port: number }).port}`;
   a = await webLogin(base, "alpha-admin", "alpha-pass-1");
@@ -120,9 +133,13 @@ describe("two institutions, two mailboxes", () => {
     const row = repo.db.prepare("SELECT organization_id FROM oauth_transactions ORDER BY created_at DESC LIMIT 1").get() as { organization_id: number | null };
     expect(row.organization_id).toBe(orgB);
 
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ refresh_token: "beta-fresh-token" }), {
-      status: 200, headers: { "content-type": "application/json" },
-    })));
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      const body = url.includes("tokeninfo")
+        ? { scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send" }
+        : { refresh_token: "beta-fresh-token", access_token: "sandbox-access-token", expires_in: 3600 };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }));
     const callback = await httpGet(`/settings/gmail/callback?state=${state}&code=code-for-beta`, `${b.cookie}; oauth_browser=${browser}`);
     expect(callback.status).toBe(302);
     expect(repo.getGmailConnection(orgB)?.refreshToken).toBe("beta-fresh-token");
@@ -141,12 +158,94 @@ describe("two institutions, two mailboxes", () => {
     expect(JSON.stringify(repo.getGmailConnection(orgB))).toBe(betaBefore);
   });
 
+  it("stores the verified Gmail profile address, scopes and verification timestamp, replacing typed address", async () => {
+    repo.saveMailConnection(orgB, { address: "typed@beta.example", clientId: "beta-client", clientSecret: "beta-secret" });
+    profileAddress = "actual@beta.example";
+    const flow = await startOAuth(b);
+    stubGoogleGrant(undefined, "beta-verified-token");
+    const callback = await httpGet(`/settings/gmail/callback?state=${flow.state}&code=verified-code`, `${b.cookie}; oauth_browser=${flow.browser}`);
+    expect(callback.status).toBe(302);
+    const saved = repo.getMailConnection(orgB)!;
+    expect(saved.address).toBe("actual@beta.example");
+    expect(saved.refresh_token).toBe("beta-verified-token");
+    expect(saved.lifecycle_state).toBe("connected");
+    expect(saved.granted_scopes).toContain("gmail.readonly");
+    expect(saved.granted_scopes).toContain("gmail.send");
+    expect(saved.verified_at).toBeTruthy();
+    expect(repo.getMailConnection(orgA)).toBeNull();
+  });
+
+  it("refuses a verified profile address bound to another organization without partial persistence", async () => {
+    connectA();
+    repo.saveMailConnection(orgB, { address: "typed@beta.example", clientId: "beta-client", clientSecret: "beta-secret" });
+    profileAddress = "intake@alpha.example";
+    const flow = await startOAuth(b);
+    stubGoogleGrant(undefined, "cross-tenant-token");
+    const callback = await httpGet(`/settings/gmail/callback?state=${flow.state}&code=verified-code`, `${b.cookie}; oauth_browser=${flow.browser}`);
+    expect(decodeURIComponent(callback.location)).toMatch(/already connected to another organization/i);
+    expect(repo.getMailConnection(orgB)?.refresh_token).toBe("");
+    expect(repo.getMailConnection(orgB)?.address).toBe("typed@beta.example");
+    expect((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_cross_tenant'").get() as { n: number }).n).toBe(1);
+    expect(repo.getMailConnection(orgA)?.refresh_token).toBe("alpha-token");
+  });
+
+  it("refuses scope-deficient grants before calling profile verification or saving credentials", async () => {
+    repo.saveMailConnection(orgB, { address: "typed@beta.example", clientId: "beta-client", clientSecret: "beta-secret" });
+    const before = JSON.stringify(repo.getMailConnection(orgB));
+    const flow = await startOAuth(b);
+    stubGoogleGrant("https://www.googleapis.com/auth/gmail.readonly", "scope-deficient-token");
+    const callback = await httpGet(`/settings/gmail/callback?state=${flow.state}&code=verified-code`, `${b.cookie}; oauth_browser=${flow.browser}`);
+    expect(decodeURIComponent(callback.location)).toMatch(/did not grant both required permissions/i);
+    expect(JSON.stringify(repo.getMailConnection(orgB))).toBe(before);
+    expect((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_scope'").get() as { n: number }).n).toBe(1);
+  });
+
+  it("stops for owner review when Google returns an unexpected Gmail scope identifier", async () => {
+    repo.saveMailConnection(orgB, { address: "typed@beta.example", clientId: "beta-client", clientSecret: "beta-secret" });
+    const before = JSON.stringify(repo.getMailConnection(orgB));
+    const flow = await startOAuth(b);
+    stubGoogleGrant("https://www.googleapis.com/auth/gmail.modify", "unexpected-scope-token");
+    const callback = await httpGet(`/settings/gmail/callback?state=${flow.state}&code=unexpected-scope`, `${b.cookie}; oauth_browser=${flow.browser}`);
+    expect(decodeURIComponent(callback.location)).toMatch(/unexpected Gmail permission identifier/i);
+    expect(JSON.stringify(repo.getMailConnection(orgB))).toBe(before);
+    expect((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_scope_strings_unexpected'").get() as { n: number }).n).toBe(1);
+  });
+
+  it("refuses a profile-less OAuth grant without saving any credential", async () => {
+    repo.saveMailConnection(orgB, { address: "typed@beta.example", clientId: "beta-client", clientSecret: "beta-secret" });
+    const before = JSON.stringify(repo.getMailConnection(orgB));
+    profileAddress = "";
+    const flow = await startOAuth(b);
+    stubGoogleGrant(undefined, "profileless-token");
+    const callback = await httpGet(`/settings/gmail/callback?state=${flow.state}&code=profileless-code`, `${b.cookie}; oauth_browser=${flow.browser}`);
+    expect(decodeURIComponent(callback.location)).toMatch(/could not verify the mailbox address/i);
+    expect(JSON.stringify(repo.getMailConnection(orgB))).toBe(before);
+    expect((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_profile'").get() as { n: number }).n).toBe(1);
+  });
+
+  it("manual credentials cannot reuse a different tenant's address or refresh token", async () => {
+    connectA();
+    const before = JSON.stringify(repo.getMailConnection(orgA));
+    await post(b, "/settings/gmail/credentials", {
+      gmail_address: "intake@alpha.example", gmail_client_id: "beta-client",
+      gmail_client_secret: "beta-secret", gmail_refresh_token_manual: "alpha-token",
+    });
+    expect(repo.getMailConnection(orgB)).toBeNull();
+    expect(JSON.stringify(repo.getMailConnection(orgA))).toBe(before);
+    expect((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_cross_tenant'").get() as { n: number }).n).toBe(1);
+  });
+
   it("disconnecting B leaves A connected and able to send", async () => {
     connectA();
     repo.saveGmailConnection(orgB, {
       address: "intake@beta.example", clientId: "beta-client", clientSecret: "beta-secret", refreshToken: "beta-token",
     });
     const before = JSON.stringify(repo.getGmailConnection(orgA));
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes("oauth2.googleapis.com/revoke")
+        ? new Response(null, { status: 200 })
+        : nativeFetch(input, init)));
 
     const out = await post(b, "/settings/gmail/disconnect", {});
     expect(out.status).toBe(302);

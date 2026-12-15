@@ -55,6 +55,7 @@ beforeAll(async () => {
   seedDefaults(repo);
   // The installation has its own tenant (created during first-run setup).
   repo.createOrganization({ name: "Sync Tenant", refPrefix: "SYN" });
+  repo.saveMailConnection(1, { address: "sync@example.test", clientId: "sync-client", clientSecret: "sync-secret", refreshToken: "sync-token", lifecycleState: "connected" });
   repo.createStaff("admin", "Sync Admin", hashPassword("admin123"), "admin");
   const sender = new MockSender();
   const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender } };

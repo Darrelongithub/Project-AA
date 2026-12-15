@@ -36,7 +36,8 @@
  * fall-through to organization 1.
  */
 import type { MailConnection, Repo } from "../db/repo";
-import { GmailClient } from "./gmailClient";
+import { SUBSCRIPTION_PLAN } from "../billing/plans";
+import { GmailClient, classifyGmailError } from "./gmailClient";
 import { ingestNewEmails } from ".";
 import type { PipelineContext } from "../pipeline/adapters";
 import type { PipelineOptions } from "../pipeline";
@@ -47,6 +48,110 @@ import { BACKFILL_WINDOWS, resolveLookbackDays } from "./sync";
 /** How many mailboxes are polled at once. Deliberately small: a mailbox that
  *  hangs costs (concurrency × timeout), not the whole tick. */
 export const DEFAULT_SYNC_CONCURRENCY = 3;
+
+/** Owner-approved count contract. Pause, outages and organization suspension
+ * retain a connected slot; a confirmed revoke/disconnect does not. */
+export const MAILBOX_COUNTING_CONTRACT = [
+  { condition: "usable authorized connection", counts: 1 },
+  { condition: "admin-disabled pause", counts: 1 },
+  { condition: "transient outage or sync failure", counts: 1 },
+  { condition: "organization suspension", counts: 1 },
+  { condition: "revoked/invalid grant before confirmation", counts: 1 },
+  { condition: "invalid_grant observed or explicit revoke confirmed", counts: 0 },
+  { condition: "same-organization address replacement", counts: 1 },
+  { condition: "disconnect or revoke-confirmed", counts: 0 },
+  { condition: "incomplete connection or no refresh token", counts: 0 },
+] as const;
+
+export function mailboxConnectionIsCounted(connection: Pick<MailConnection, "lifecycle_state" | "address" | "client_id" | "client_secret" | "refresh_token"> | null): boolean {
+  const envSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || "";
+  return Boolean(connection && connection.lifecycle_state === "connected" && connection.address.trim()
+    && connection.client_id.trim() && (connection.client_secret.trim() || envSecret) && connection.refresh_token.trim());
+}
+
+export type MailboxLifecycleEvent = "connect" | "reconnect" | "replace_address" | "pause" | "resume" | "disable" | "revoke_confirmed" | "disconnect" | "manual_save";
+
+export interface MailboxLifecycleInput {
+  actor: string;
+  address?: string;
+  clientId?: string;
+  clientSecret?: string;
+  refreshToken?: string;
+  publicBaseUrl?: string;
+  grantedScopes?: string;
+  verifiedAt?: string;
+  reason?: string;
+}
+
+/**
+ * The single runtime-to-billing lifecycle authority. Each transition and its
+ * assignment reconciliation share one SQLite IMMEDIATE transaction; every
+ * transition advances the generation and records a secret-free audit event.
+ */
+export function transitionMailboxConnection(repo: Repo, organizationId: number, event: MailboxLifecycleEvent, input: MailboxLifecycleInput): MailConnection | null {
+  const owner = Number(organizationId);
+  if (!Number.isSafeInteger(owner) || owner < 1 || !repo.getOrganization(owner)) throw new Error("A valid organization id is required");
+  return repo.db.transaction(() => {
+    const existing = repo.getMailConnection(owner);
+    let result: MailConnection | null = existing;
+    const actor = input.actor || "system";
+    const currentAddress = existing?.address.trim().toLowerCase() ?? "";
+    if (["connect", "reconnect", "replace_address"].includes(event)) {
+      const address = (input.address ?? existing?.address ?? "").trim();
+      const refreshToken = (input.refreshToken ?? existing?.refresh_token ?? "").trim();
+      if (!address || !refreshToken || !(input.clientId ?? existing?.client_id ?? "").trim()) {
+        throw new Error("A mailbox address, OAuth client ID and refresh token are required");
+      }
+      const replacing = Boolean(existing && currentAddress && currentAddress !== address.toLowerCase());
+      if (process.env.BILLING_ENFORCEMENT === "enforce" && !mailboxConnectionIsCounted(existing)
+        && SUBSCRIPTION_PLAN.limits.mailboxConnections < 1) {
+        throw new Error("Mailbox allowance reached. Disconnect another mailbox before connecting.");
+      }
+      result = repo.saveMailConnection(owner, {
+        address,
+        clientId: input.clientId,
+        clientSecret: input.clientSecret,
+        refreshToken,
+        publicBaseUrl: input.publicBaseUrl,
+        disabled: "",
+        lifecycleState: "connected",
+        grantedScopes: input.grantedScopes ?? existing?.granted_scopes ?? "",
+        verifiedAt: input.verifiedAt ?? existing?.verified_at ?? null,
+        lifecycleReason: "authorized",
+      });
+      repo.audit(null, actor, `gmail_${event}`, `organization ${owner}: ${replacing ? "verified mailbox address replaced" : "mailbox authorization verified"}`);
+    } else if (event === "manual_save") {
+      result = repo.saveMailConnection(owner, {
+        address: input.address,
+        clientId: input.clientId,
+        clientSecret: input.clientSecret,
+        refreshToken: input.refreshToken,
+        publicBaseUrl: input.publicBaseUrl,
+        disabled: "",
+        lifecycleState: "needs_verification",
+        grantedScopes: "",
+        verifiedAt: null,
+        lifecycleReason: "manual_credentials_require_google_verification",
+      });
+      repo.audit(null, actor, "gmail_credentials_saved", `organization ${owner}: credentials saved; provider identity and scopes require verification`);
+    } else if (event === "pause" || event === "disable" || event === "resume") {
+      if (!existing) throw new Error(`Cannot ${event} a mailbox connection that does not exist`);
+      repo.setMailConnectionDisabled(owner, event !== "resume");
+      result = repo.getMailConnection(owner);
+      repo.audit(null, actor, `gmail_${event === "resume" ? "resumed" : "paused"}`, `organization ${owner}: mailbox slot retained`);
+    } else if (event === "revoke_confirmed") {
+      if (!existing) return null;
+      repo.saveMailConnection(owner, { disabled: "1", lifecycleState: "needs_reconnect", lifecycleReason: "invalid_grant_confirmed" });
+      result = repo.getMailConnection(owner);
+      repo.audit(null, actor, "gmail_revoked_confirmed", `organization ${owner}: reconnect required; mailbox slot released`);
+    } else if (event === "disconnect") {
+      repo.disconnectMailConnection(owner);
+      result = repo.getMailConnection(owner);
+      repo.audit(null, actor, "gmail_disconnected", `organization ${owner}: local credentials cleared; mailbox slot released`);
+    }
+    return result;
+  }).immediate();
+}
 
 /** One organization's credentials, complete. Null when anything is missing. */
 export interface ConnectionCredentials {
@@ -68,7 +173,7 @@ export function connectionCredentials(
   connection: MailConnection | null,
   env: { clientSecret?: string } = { clientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() }
 ): ConnectionCredentials | null {
-  if (!connection) return null;
+  if (!connection || connection.lifecycle_state !== "connected") return null;
   const address = connection.address.trim();
   const clientId = connection.client_id.trim();
   const clientSecret = connection.client_secret.trim() || (env.clientSecret ?? "").trim();
@@ -84,6 +189,8 @@ export function missingConnectionParts(
   env: { clientSecret?: string } = {}
 ): string[] {
   const missing: string[] = [];
+  if (connection?.lifecycle_state === "needs_reconnect") missing.push("Google authorization — reconnect required");
+  else if (connection?.lifecycle_state === "needs_verification") missing.push("Google identity and permissions — verify with Connect with Google");
   if (!connection?.address.trim()) missing.push("mailbox address");
   if (!connection?.client_id.trim()) missing.push("client id");
   if (!(connection?.client_secret.trim() || (env.clientSecret ?? "").trim())) missing.push("client secret");
@@ -96,8 +203,8 @@ export function connectionIsConnected(
   connection: MailConnection | null,
   env: { clientSecret?: string } = {}
 ): boolean {
-  if (!connection || connection.disabled === "1") return false;
-  return connectionCredentials(connection, env) !== null;
+  if (!connection || connection.disabled === "1" || connection.disabled === "true") return false;
+  return mailboxConnectionIsCounted(connection) && connectionCredentials(connection, env) !== null;
 }
 
 /**
@@ -233,9 +340,19 @@ export async function syncOrganizationMailbox(
       results = await ingestNewEmails(client, ctx, lookback, opts.pipelineOptions, organizationId);
     } catch (error) {
       const err = error as Error;
-      repo.recordMailSync(organizationId, connection.generation, { at: new Date().toISOString(), error: err.message });
-      repo.audit(null, "system", "mail_sync_failed", `organization ${organizationId}: ${err.message.slice(0, 200)}`);
-      log(`connections: organization #${organizationId} sync failed — ${logField(err.message)}`, "error");
+      const classified = classifyGmailError(error);
+      const at = new Date().toISOString();
+      const safeMessage = classified.outcome === "revoked_token"
+        ? "Google authorization is no longer valid; reconnect required."
+        : err.message.slice(0, 300);
+      repo.recordMailSync(organizationId, connection.generation, { at, error: safeMessage });
+      if (classified.outcome === "revoked_token") {
+        transitionMailboxConnection(repo, organizationId, "revoke_confirmed", { actor: "system", reason: classified.code });
+        log(`connections: organization #${organizationId} authorization revoked; reconnect required`, "warn");
+      } else {
+        repo.audit(null, "system", "mail_sync_failed", `organization ${organizationId}: ${classified.code}`);
+        log(`connections: organization #${organizationId} sync failed — ${logField(err.message)}`, "error");
+      }
       return { organizationId, ran: true, error: err, processed: 0 };
     }
     repo.recordMailSync(organizationId, connection.generation, { at: new Date().toISOString(), clearError: true });

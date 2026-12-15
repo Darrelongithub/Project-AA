@@ -89,7 +89,19 @@ export interface MailConnection {
   last_sync_error_at: string | null;
   backfill_through_days: number;
   connected_at: string | null;
+  /** Authoritative lifecycle state: connected, needs_reconnect, or disconnected. */
+  lifecycle_state: "connected" | "needs_reconnect" | "disconnected" | "needs_verification";
+  granted_scopes: string;
+  verified_at: string | null;
+  lifecycle_reason: string;
   updated_at: string;
+}
+
+export class MailConnectionOwnershipError extends Error {
+  constructor(readonly kind: "address" | "refresh_token") {
+    super(`This mailbox ${kind === "address" ? "address" : "refresh token"} is already bound to another organization`);
+    this.name = "MailConnectionOwnershipError";
+  }
 }
 
 export interface OAuthTransaction {
@@ -121,6 +133,10 @@ export interface GmailConnectionStatus {
   refreshTokenStored: boolean;
   disabled: boolean;
   complete: boolean;
+  lifecycleState: MailConnection["lifecycle_state"];
+  lifecycleReason: string;
+  verifiedAt: string | null;
+  grantedScopes: string;
   lastSyncAt: string | null;
   lastError: string;
   updatedAt: string | null;
@@ -520,7 +536,11 @@ export class Repo {
       clientSecretStored,
       refreshTokenStored,
       disabled,
-      complete: Boolean(row.address && row.client_id && clientSecretStored && refreshTokenStored && !disabled),
+      complete: Boolean(row.lifecycle_state === "connected" && row.address && row.client_id && clientSecretStored && refreshTokenStored),
+      lifecycleState: row.lifecycle_state,
+      lifecycleReason: row.lifecycle_reason,
+      verifiedAt: row.verified_at,
+      grantedScopes: row.granted_scopes,
       lastSyncAt: row.last_sync_at,
       lastError: row.last_sync_error ?? "",
       updatedAt: row.updated_at ?? null,
@@ -2646,6 +2666,20 @@ export class Repo {
       .map(openMailSecrets);
   }
 
+  /** Keep the compatibility billing registry transactionally mirrored from the
+   * authoritative lifecycle row; billing usage itself reads the lifecycle. */
+  private synchronizeMailboxBillingMirror(organizationId: number): void {
+    const row = this.db.prepare(`SELECT address, client_id, client_secret, refresh_token, lifecycle_state FROM organization_mail_connections WHERE organization_id=?`)
+      .get(organizationId) as { address: string; client_id: string; client_secret: string; refresh_token: string; lifecycle_state: string } | undefined;
+    this.db.prepare("UPDATE organization_mailbox_connections SET active=0 WHERE organization_id=?").run(organizationId);
+    if (!row || row.lifecycle_state !== "connected" || !row.address.trim() || !row.client_id.trim()
+      || !(row.client_secret.trim() || process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim())
+      || !row.refresh_token.trim()) return;
+    this.db.prepare(`INSERT INTO organization_mailbox_connections (organization_id,mailbox_address,active)
+      VALUES (?,?,1) ON CONFLICT(organization_id,mailbox_address) DO UPDATE SET active=1, connected_at=datetime('now')`)
+      .run(organizationId, row.address.trim().toLowerCase());
+  }
+
   /**
    * Save the parts of a connection an administrator typed. Only the named
    * organization's row is written; a blank secret field keeps the stored value
@@ -2660,9 +2694,14 @@ export class Repo {
       refreshToken?: string | null;
       publicBaseUrl?: string | null;
       disabled?: string | null;
+      lifecycleState?: MailConnection["lifecycle_state"];
+      grantedScopes?: string | null;
+      verifiedAt?: string | null;
+      lifecycleReason?: string | null;
     }
   ): MailConnection {
     const owner = this.requireOrganizationId(organizationId, "saveMailConnection");
+    return this.db.transaction(() => {
     const existing = this.getMailConnection(owner);
     const pick = (next: string | null | undefined, current: string): string =>
       next === undefined || next === null ? current : next.trim();
@@ -2672,9 +2711,50 @@ export class Repo {
     if (address && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) {
       throw new Error("The mailbox address is not a valid email address");
     }
+    const refreshToken = pick(input.refreshToken, existing?.refresh_token ?? "");
+    const clientId = pick(input.clientId, existing?.client_id ?? "");
+    const clientSecretValue = pick(input.clientSecret, existing?.client_secret ?? "");
+    const credentialIdentityChanged = Boolean(existing && (
+      address.toLowerCase() !== existing.address.trim().toLowerCase() || clientId !== existing.client_id
+      || clientSecretValue !== existing.client_secret || refreshToken !== existing.refresh_token
+    ));
+    const lifecycleState = input.lifecycleState ?? (existing
+      ? existing.lifecycle_state === "connected" && credentialIdentityChanged ? "needs_verification" : existing.lifecycle_state
+      : address && clientId && clientSecretValue && refreshToken ? "connected" : "needs_verification");
+    const grantedScopes = input.grantedScopes === undefined
+      ? credentialIdentityChanged ? "" : existing?.granted_scopes ?? ""
+      : input.grantedScopes;
+    const verifiedAt = input.verifiedAt === undefined
+      ? credentialIdentityChanged ? null : existing?.verified_at ?? null
+      : input.verifiedAt;
+    const lifecycleReason = input.lifecycleReason === undefined
+      ? credentialIdentityChanged ? "credentials_changed_require_google_verification" : existing?.lifecycle_reason ?? "verification_required"
+      : input.lifecycleReason;
+    const claimHash = (kind: "address" | "refresh_token", value: string): string => crypto.createHash("sha256")
+      .update(`gmail-connection-claim-v1:${kind}:${kind === "address" ? value.trim().toLowerCase() : value}`)
+      .digest("hex");
+    const claimOwner = (kind: "address" | "refresh_token", value: string): number | undefined => {
+      if (!value) return undefined;
+      return (this.db.prepare(`SELECT organization_id FROM organization_mail_connection_claims WHERE claim_type=? AND claim_hash=?`)
+        .get(kind, claimHash(kind, value)) as { organization_id: number } | undefined)?.organization_id;
+    };
+    const nextAddressOwner = claimOwner("address", address);
+    const nextTokenOwner = claimOwner("refresh_token", refreshToken);
+    if (nextAddressOwner !== undefined && nextAddressOwner !== owner) throw new MailConnectionOwnershipError("address");
+    if (nextTokenOwner !== undefined && nextTokenOwner !== owner) throw new MailConnectionOwnershipError("refresh_token");
+    // Mailbox identity and the grant are global ownership keys. Never permit
+    // a tenant to adopt another tenant's address or refresh token, including
+    // through the manual-credential route.
+    const owners = this.listMailConnections().filter((row) => row.organization_id !== owner);
+    if (address && owners.some((row) => row.address.trim().toLowerCase() === address.toLowerCase())) {
+      throw new MailConnectionOwnershipError("address");
+    }
+    if (refreshToken && owners.some((row) => row.refresh_token === refreshToken)) {
+      throw new MailConnectionOwnershipError("refresh_token");
+    }
     this.db.prepare(`INSERT INTO organization_mail_connections
-        (organization_id, address, client_id, client_secret, refresh_token, public_base_url, disabled, connected_at, generation, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+        (organization_id, address, client_id, client_secret, refresh_token, public_base_url, disabled, connected_at, generation, lifecycle_state, granted_scopes, verified_at, lifecycle_reason, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(organization_id) DO UPDATE SET
         address = excluded.address,
         client_id = excluded.client_id,
@@ -2683,19 +2763,42 @@ export class Repo {
         public_base_url = excluded.public_base_url,
         disabled = excluded.disabled,
         connected_at = COALESCE(organization_mail_connections.connected_at, excluded.connected_at),
+        lifecycle_state = excluded.lifecycle_state,
+        granted_scopes = excluded.granted_scopes,
+        verified_at = excluded.verified_at,
+        lifecycle_reason = excluded.lifecycle_reason,
         -- Credential changes start a new generation: a poll already in flight
         -- under the previous credentials is stale news, not this row's state.
         generation = organization_mail_connections.generation + 1,
         updated_at = datetime('now')`)
-      .run(owner, address, pick(input.clientId, existing?.client_id ?? ""),
+      .run(owner, address, clientId,
         // A provided secret is encrypted here or the write fails; an omitted
         // one keeps the ciphertext that is already stored.
-        sealMailSecret(input.clientSecret, existing?.client_secret ?? ""),
-        sealMailSecret(input.refreshToken, existing?.refresh_token ?? ""),
+        sealMailSecret(clientSecretValue, ""),
+        sealMailSecret(refreshToken, ""),
         pick(input.publicBaseUrl, existing?.public_base_url ?? ""),
         input.disabled === undefined || input.disabled === null ? existing?.disabled ?? "" : input.disabled.trim(),
-        existing?.connected_at ?? nowIso());
+        existing?.connected_at ?? nowIso(),
+        lifecycleState,
+        grantedScopes,
+        verifiedAt,
+        lifecycleReason);
+    const storeClaim = (kind: "address" | "refresh_token", value: string) => {
+      if (value.trim()) this.db.prepare(`INSERT OR IGNORE INTO organization_mail_connection_claims (claim_type,claim_hash,organization_id)
+        VALUES (?,?,?)`).run(kind, claimHash(kind, value), owner);
+    };
+    // Preserve prior verified ownership before a replace or credential change.
+    if (existing?.lifecycle_state === "connected") {
+      storeClaim("address", existing.address);
+      storeClaim("refresh_token", existing.refresh_token);
+    }
+    if (lifecycleState === "connected") {
+      storeClaim("address", address);
+      storeClaim("refresh_token", refreshToken);
+    }
+    this.synchronizeMailboxBillingMirror(owner);
     return this.getMailConnection(owner)!;
+    }).immediate();
   }
 
   /** Pause or resume ONE organization's connection without touching another. */
@@ -2705,16 +2808,25 @@ export class Repo {
     if (!row) throw new Error(`setMailConnectionDisabled: organization ${owner} has no mailbox connection`);
     this.db.prepare("UPDATE organization_mail_connections SET disabled = ?, generation = generation + 1, updated_at = datetime('now') WHERE organization_id = ?")
       .run(disabled ? "1" : "", owner);
+    this.synchronizeMailboxBillingMirror(owner);
   }
 
   /** Forget ONE organization's connection: credentials and grant, nothing else. */
   disconnectMailConnection(organizationId: number): boolean {
     const owner = this.requireOrganizationId(organizationId, "disconnectMailConnection");
-    const changed = this.db.prepare(`UPDATE organization_mail_connections SET
-        refresh_token = '', client_secret = '', disabled = '1', generation = generation + 1,
-        last_sync_error = '', last_sync_error_at = NULL, updated_at = datetime('now')
-      WHERE organization_id = ?`).run(owner).changes;
-    return changed > 0;
+    return this.db.transaction(() => {
+      const existing = this.getMailConnection(owner);
+      if (existing?.address.trim()) this.db.prepare(`INSERT OR IGNORE INTO organization_mail_connection_claims (claim_type,claim_hash,organization_id)
+        VALUES ('address',?,?)`).run(crypto.createHash("sha256").update(`gmail-connection-claim-v1:address:${existing.address.trim().toLowerCase()}`).digest("hex"), owner);
+      if (existing?.refresh_token.trim()) this.db.prepare(`INSERT OR IGNORE INTO organization_mail_connection_claims (claim_type,claim_hash,organization_id)
+        VALUES ('refresh_token',?,?)`).run(crypto.createHash("sha256").update(`gmail-connection-claim-v1:refresh_token:${existing.refresh_token}`).digest("hex"), owner);
+      const changed = this.db.prepare(`UPDATE organization_mail_connections SET
+          refresh_token = '', client_secret = '', disabled = '1', lifecycle_state = 'disconnected', lifecycle_reason = 'explicit_disconnect', generation = generation + 1,
+          last_sync_error = '', last_sync_error_at = NULL, updated_at = datetime('now')
+        WHERE organization_id = ?`).run(owner).changes;
+      this.synchronizeMailboxBillingMirror(owner);
+      return changed > 0;
+    }).immediate();
   }
 
   /**

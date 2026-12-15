@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { mailboxAllowance } from "./mailbox-meter";
+import { mailboxConnectionIsCounted } from "../ingestion/connections";
 import { PlanLimitExceededError, SUBSCRIPTION_PLAN, type PlanLimitKey, type PlanUsage } from "./plans";
 
 export interface PlanUsageSnapshot {
@@ -67,7 +68,12 @@ function normalizedMailboxAddress(mailboxAddress: string): string {
 export function assertMailboxConnectionCapacity(db: Database.Database, organizationId: number, mailboxAddress: string): void {
   assertOrganizationId(organizationId);
   const address = normalizedMailboxAddress(mailboxAddress);
-  if (!enforcePlanLimits() || mailboxAllowance(db, organizationId).includes(address)) return;
+  const current = db.prepare(`SELECT lifecycle_state,address,client_id,client_secret,refresh_token FROM organization_mail_connections WHERE organization_id=?`).get(organizationId) as {
+    lifecycle_state: "connected" | "needs_reconnect" | "disconnected" | "needs_verification";
+    address: string; client_id: string; client_secret: string; refresh_token: string;
+  } | undefined;
+  // Address replacement for this same organization reuses its held slot.
+  if (!enforcePlanLimits() || mailboxAllowance(db, organizationId).includes(address) || mailboxConnectionIsCounted(current ?? null)) return;
   assertPlanCapacity(db, organizationId, "mailboxConnections");
 }
 

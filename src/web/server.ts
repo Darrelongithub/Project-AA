@@ -10,7 +10,9 @@ import * as crypto from "crypto";
 import { FAVICON_BASE64, LOGO_BASE64, LOGO_WHITE_BASE64 } from "./logo";
 import { FONT_GEIST_MONO_WOFF2, FONT_GEIST_WOFF2, FONT_MANROPE_WOFF2 } from "./fonts";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
-import { Repo } from "../db/repo";
+import { MailConnectionOwnershipError, Repo } from "../db/repo";
+import { GmailClient, classifyGmailError } from "../ingestion/gmailClient";
+import { transitionMailboxConnection } from "../ingestion/connections";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { workspaceCreditUsage } from "./credit-usage";
@@ -31,7 +33,7 @@ import { categorizeEmail } from "../categorize";
 import { queueOf, QUEUES, type QueueKey } from "../rules/queues";
 import { getInboundAttachment } from "../intake/attachments";
 import { PlanLimitExceededError, PLAN_LIMIT_LABELS } from "../billing/plans";
-import { getPlanUsage, enforcePlanLimits, assertPlanCapacity, assertMailboxConnectionCapacity, recordMailboxConnection, disconnectMailbox } from "../billing/usage";
+import { getPlanUsage, enforcePlanLimits, assertPlanCapacity, assertMailboxConnectionCapacity } from "../billing/usage";
 
 import {
   accountPage, applicantsPage, casePage, composePage, composeWindowPage, configPage, dashboardPage, loginPage, mailPage, mailThreadPage, resetPasswordPage, setupPage,
@@ -77,6 +79,8 @@ export interface WebDeps {
   organizationBackfill?: (organizationId: number, days: number) => Promise<OnceResult<Error | null>>;
   /** Per-organization connectivity test: this administrator's own mailbox only. */
   organizationConnectionTest?: (organizationId: number) => Promise<{ ok: boolean; error: Error | null; messageCount: number }>;
+  /** Injectable Gmail profile call for local OAuth/Gmail sandbox tests. */
+  gmailProfileVerifier?: (input: { address: string; clientId: string; clientSecret: string; refreshToken: string; accessToken: string }) => Promise<{ emailAddress: string; messagesTotal: number }>;
   /** True when the running process has live environment Gmail credentials. */
   gmailConfigured?: boolean;
   gmailAddress?: string;
@@ -2911,21 +2915,22 @@ export function createApp(deps: WebDeps): Express {
   app.post("/settings/gmail/credentials", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
     const orgId = ownOrganizationId(req);
     try {
-      // Saving credentials is this organization's explicit reconnect action.
-      repo.saveMailConnection(orgId, {
+      transitionMailboxConnection(repo, orgId, "manual_save", {
+        actor: req.staff!.username,
         address: String(req.body.gmail_address ?? ""),
         clientId: String(req.body.gmail_client_id ?? ""),
         clientSecret: String(req.body.gmail_client_secret ?? "").trim() || undefined,
         refreshToken: String(req.body.gmail_refresh_token_manual ?? "").trim() || undefined,
         publicBaseUrl: String(req.body.gmail_public_base_url ?? ""),
-        disabled: "",
       });
     } catch (error) {
+      if (error instanceof MailConnectionOwnershipError) {
+        repo.audit(null, req.staff!.username, "gmail_connect_rejected_cross_tenant", `organization ${orgId}: attempted to reuse an address or grant already bound elsewhere`);
+        return res.redirect(settingsBack("These Gmail credentials are already assigned to another organization and were not saved."));
+      }
       return res.redirect(settingsBack(`Gmail credentials were not saved: ${(error as Error).message}`));
     }
-    repo.audit(null, req.staff!.username, "gmail_credentials_saved",
-      `organization ${orgId}: stored this organization's own OAuth credentials`);
-    res.redirect(settingsBack("Gmail credentials saved for this organization — now press “Connect with Google”."));
+    res.redirect(settingsBack("Credentials saved for this organization, but are not counted or used until Google verifies the mailbox and required access. Press “Connect with Google”."));
   });
 
   app.get("/settings/gmail/connect", requireLogin, requireRole("admin"), (req, res) => {
@@ -2982,9 +2987,6 @@ export function createApp(deps: WebDeps): Express {
     const orgId = ownOrganizationId(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const browserToken = parseCookies(req.headers.cookie)[OAUTH_BROWSER_COOKIE] ?? "";
-    // Single-use, expiring, and bound to this browser, this administrator, this
-    // SESSION and this ORGANIZATION. Any mismatch spends the state and is
-    // refused — including a callback replayed from another tenant's session.
     const transaction = repo.consumeOAuthTransaction({
       state, browserToken, staffId: req.staff!.id,
       organizationId: orgId, sessionToken: req.sessionId ?? null,
@@ -2994,86 +2996,97 @@ export function createApp(deps: WebDeps): Express {
         `organization ${orgId}: OAuth state did not match this browser, session and organization`);
       return res.redirect(settingsBack("OAuth state could not be verified for this browser, administrator session and organization. Start connecting again."));
     }
-    if (transaction.organizationId !== orgId) {
-      // A connect started in one institution can never land in another.
-      repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
-      return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
-    }
-    if (transaction.organizationId !== orgId) {
-      // A connect started in one institution can never land in another.
-      repo.audit(null, req.staff!.username, "gmail_connect_rejected", `transaction for organization ${transaction.organizationId ?? "?"} used in ${orgId}`);
-      return res.redirect(settingsBack("That authorisation belongs to a different institution. Start connecting again from Settings."));
-    }
     if (req.query.error) {
       const err = String(req.query.error);
       const desc = req.query.error_description ? ` — ${String(req.query.error_description)}` : "";
-      const hint =
-        err === "redirect_uri_mismatch"
-          ? " The redirect URI must match the Google console byte-for-byte (scheme, host, port — http vs https counts)."
-          : err === "access_denied"
-            ? " While the consent screen is “In testing”, only listed test users can approve, and the client type must be “Web application”."
-            : "";
-      return res.redirect(settingsBack(`Google returned an error: ${err}${desc}${hint}`));
+      const hint = err === "redirect_uri_mismatch"
+        ? " The redirect URI must match the Google console byte-for-byte (scheme, host, port and http/https)."
+        : err === "access_denied" ? " While consent is in testing, only listed test users can approve access." : "";
+      return res.redirect(settingsBack(`Google returned an authorization error: ${err}${desc}.${hint}`));
     }
     const code = typeof req.query.code === "string" ? req.query.code : "";
     if (!code || code.length > 2048) return res.redirect(settingsBack("Google did not return a valid authorization code."));
-    const envCid2 = (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "");
-    const envSec2 = (process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || "");
-    // The same credentials the authorize step used: this organization's own
-    // client first, the installation's shared client only as the fallback.
-    const connection = repo.getMailConnection(orgId);
-    const clientId = connection?.client_id.trim() || envCid2;
-    const clientSecret = connection?.client_secret.trim() || envSec2;
+    const envCid = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.GMAIL_OAUTH_CLIENT_ID?.trim() || "";
+    const envSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || "";
+    const current = repo.getMailConnection(orgId);
+    const clientId = current?.client_id.trim() || envCid;
+    const clientSecret = current?.client_secret.trim() || envSecret;
+    if (!clientId || !clientSecret) return res.redirect(settingsBack("The OAuth client is incomplete. Add its client ID and secret, then connect again."));
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
+    const requiredScopes = [
+      "https://www.googleapis.com/auth/gmail.readonly",
+      "https://www.googleapis.com/auth/gmail.send",
+    ];
     try {
-      const resp = await fetch("https://oauth2.googleapis.com/token", {
+      const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          code, client_id: clientId, client_secret: clientSecret,
-          redirect_uri: redirectUri, grant_type: "authorization_code",
-        }).toString(),
+        body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }).toString(),
         signal: AbortSignal.timeout(10_000),
       });
-      const json = (await resp.json()) as { refresh_token?: string; error_description?: string };
-      if (!resp.ok || !json.refresh_token) {
-        await resp.text?.().catch?.(() => undefined);
-        return res.redirect(settingsBack(
-          `Google did not return a refresh token${json.error_description ? ` (${json.error_description})` : ""}. Press “Connect with Google” again and approve access.`
-        ));
+      const token = await tokenResponse.json() as { refresh_token?: string; access_token?: string; expires_in?: number };
+      if (!tokenResponse.ok || !token.refresh_token || !token.access_token) {
+        return res.redirect(settingsBack("Google did not provide a complete refreshable grant. Try connecting again and approve access."));
       }
-      // Meter the mailbox against this organization only, then store the OAuth
-      // grant on its own connection row. No other tenant's connection is read.
-      const mailboxAddress = connection?.address.trim() ?? "";
-      let newUsageAssignment = false;
-      if (mailboxAddress) {
-        try {
-          assertMailboxConnectionCapacity(repo.db, orgId, mailboxAddress);
-          const prior = repo.db.prepare(`SELECT active FROM organization_mailbox_connections
-            WHERE organization_id=? AND mailbox_address=?`).get(orgId, mailboxAddress.toLowerCase()) as { active: number } | undefined;
-          recordMailboxConnection(repo.db, orgId, mailboxAddress);
-          newUsageAssignment = prior?.active !== 1;
-        } catch (error) {
-          if (error instanceof PlanLimitExceededError) {
-            return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before completing this connection."));
-          }
-          throw error;
-        }
+
+      // Ask Google's tokeninfo endpoint for the actual granted scope set. Do not
+      // infer grants from the request URL or the administrator-typed address.
+      const infoResponse = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token.access_token)}`, {
+        method: "GET", signal: AbortSignal.timeout(10_000),
+      });
+      const tokenInfo = infoResponse.ok ? await infoResponse.json() as { scope?: string } : {};
+      const grantedScopes = typeof tokenInfo.scope === "string" ? [...new Set(tokenInfo.scope.trim().split(/\s+/).filter(Boolean))].sort() : [];
+      const scopeIdentifiersUnexpected = grantedScopes.some((scope) =>
+        (/gmail\.(readonly|send)$/i.test(scope) || /\/auth\/gmail\./i.test(scope)) && !requiredScopes.includes(scope));
+      if (scopeIdentifiersUnexpected) {
+        repo.audit(null, req.staff!.username, "gmail_connect_scope_strings_unexpected", `organization ${orgId}: Google permission identifiers differed from the expected values; connection stopped for owner review`);
+        return res.redirect(settingsBack("Google returned an unexpected Gmail permission identifier. Nothing was saved; an owner must review the permission mapping before retrying."));
       }
-      let saved: ReturnType<Repo["saveMailConnection"]>;
-      try {
-        saved = repo.saveMailConnection(orgId, { refreshToken: json.refresh_token, disabled: "" });
-      } catch (error) {
-        if (newUsageAssignment && mailboxAddress) disconnectMailbox(repo.db, orgId, mailboxAddress);
-        throw error;
+      if (!infoResponse.ok || requiredScopes.some((scope) => !grantedScopes.includes(scope))) {
+        repo.audit(null, req.staff!.username, "gmail_connect_rejected_scope", `organization ${orgId}: Google did not grant the required Gmail read and send access`);
+        return res.redirect(settingsBack("Google did not grant both required permissions to read and send Gmail. No mailbox credentials were saved; reconnect and approve both permissions."));
       }
-      repo.audit(null, req.staff!.username, "gmail_connected", `organization ${orgId}: ${saved.address || "(address not set)"}`);
-      res.redirect(settingsBack("Gmail connected for this organization — live sorting starts within a minute."));
+
+      const profile = deps.gmailProfileVerifier
+        ? await deps.gmailProfileVerifier({ address: current?.address ?? "", clientId, clientSecret, refreshToken: token.refresh_token, accessToken: token.access_token })
+        : await new GmailClient({
+          address: current?.address ?? "", clientId, clientSecret, refreshToken: token.refresh_token,
+          accessToken: token.access_token,
+          accessTokenExpiry: Date.now() + Math.max(60, Number(token.expires_in ?? 3600)) * 1000,
+        }).getProfile();
+      const verifiedAddress = String(profile.emailAddress ?? "").trim().toLowerCase();
+      if (!verifiedAddress || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(verifiedAddress)) {
+        repo.audit(null, req.staff!.username, "gmail_connect_rejected_profile", `organization ${orgId}: Gmail returned no usable profile address`);
+        return res.redirect(settingsBack("Google could not verify the mailbox address. No credentials were saved; reconnect with the mailbox you intend to use."));
+      }
+      const event = !current ? "connect" : current.address.trim().toLowerCase() === verifiedAddress ? "reconnect" : "replace_address";
+      assertMailboxConnectionCapacity(repo.db, orgId, verifiedAddress);
+      const saved = transitionMailboxConnection(repo, orgId, event, {
+        actor: req.staff!.username,
+        address: verifiedAddress,
+        clientId,
+        clientSecret,
+        refreshToken: token.refresh_token,
+        publicBaseUrl: current?.public_base_url,
+        grantedScopes: grantedScopes.join(" "),
+        verifiedAt: new Date().toISOString(),
+      });
+      repo.audit(null, req.staff!.username, "gmail_profile_verified", `organization ${orgId}: Gmail profile and required scopes verified`);
+      return res.redirect(settingsBack(`Gmail verified for ${saved?.address ?? verifiedAddress}. Required read and send access is confirmed.`));
     } catch (error) {
-      const errorName = error instanceof Error ? error.name : "unknown";
-      repo.audit(null, req.staff!.username, "gmail_connect_failed", `organization ${orgId}: ${errorName}`);
-      log(`gmail_oauth_exchange_failed organizationId=${orgId} staffId=${req.staff!.id} error=${errorName}`, "error");
-      res.redirect(settingsBack("Google token exchange failed. Check the OAuth client and redirect URI, then try again."));
+      if (error instanceof MailConnectionOwnershipError) {
+        repo.audit(null, req.staff!.username, "gmail_connect_rejected_cross_tenant", `organization ${orgId}: verified address or grant is already bound elsewhere`);
+        return res.redirect(settingsBack("That Gmail address or authorization is already connected to another organization. Nothing was saved."));
+      }
+      if (error instanceof PlanLimitExceededError) {
+        return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before connecting this one."));
+      }
+      // Preserve a safe, non-secret audit trail without serializing provider
+      // request objects, which can contain credentials.
+      const classified = classifyGmailError(error);
+      repo.audit(null, req.staff!.username, "gmail_connect_failed", `organization ${orgId}: ${classified.code}`);
+      log(`gmail_connect_verification_failed organizationId=${orgId} outcome=${classified.outcome}`, "error");
+      return res.redirect(settingsBack("Google could not verify this Gmail connection. Check the OAuth setup and required permissions, then try again."));
     }
   });
 
@@ -3090,24 +3103,29 @@ export function createApp(deps: WebDeps): Express {
         return res.redirect(settingsBack("Set a valid mailbox address before testing this connection."));
       }
     }
+    if (!connection || connection.lifecycle_state !== "connected") {
+      return res.redirect(settingsBack(connection?.lifecycle_state === "needs_reconnect"
+        ? "Not connected: Google authorization needs reconnecting. This mailbox no longer holds a counted slot."
+        : "Not connected: complete Google verification first; manual credentials alone do not verify mailbox identity or permissions."));
+    }
     if (!deps.organizationConnectionTest) {
       return res.redirect(settingsBack("Connection testing is unavailable — this server was started without live mail sync."));
     }
     const result = await deps.organizationConnectionTest(orgId);
     if (!result.ok) {
-      const message = result.error?.message ?? "unknown error";
-      // The failure is recorded ON the connection, so the card keeps showing it
-      // after a reload and the next poll does not silently look healthy.
-      repo.recordMailSync(orgId, connection?.generation ?? 1, { at: new Date().toISOString(), error: message.slice(0, 300) });
-      repo.audit(null, req.staff!.username, "gmail_test_failed", `organization ${orgId}: ${message.slice(0, 200)}`);
-      return res.redirect(settingsBack(`Gmail test connection failed for this organization: ${message}`));
-    }
-    if (mailboxAddress) {
-      try { recordMailboxConnection(repo.db, orgId, mailboxAddress); }
-      catch (error) {
-        if (error instanceof PlanLimitExceededError) return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before testing this connection."));
-        return res.redirect(settingsBack("The mailbox connection could not be recorded. Check its address and try again."));
+      const classified = classifyGmailError(result.error);
+      const message = classified.outcome === "revoked_token"
+        ? "Google authorization is no longer valid; reconnect required."
+        : result.error?.message ?? "Connection could not be verified.";
+      repo.recordMailSync(orgId, connection.generation, { at: new Date().toISOString(), error: message.slice(0, 300) });
+      if (classified.outcome === "revoked_token") {
+        transitionMailboxConnection(repo, orgId, "revoke_confirmed", { actor: req.staff!.username, reason: classified.code });
+      } else {
+        repo.audit(null, req.staff!.username, "gmail_test_failed", `organization ${orgId}: ${classified.code}`);
       }
+      return res.redirect(settingsBack(classified.outcome === "revoked_token"
+        ? "Not connected: Google authorization was revoked or expired. Reconnect this mailbox to restore service; its mailbox slot has been released."
+        : `Gmail test connection failed for this organization: ${message}`));
     }
     repo.recordMailSync(orgId, repo.getMailConnection(orgId)?.generation ?? 1, { at: new Date().toISOString(), clearError: true });
     repo.audit(null, req.staff!.username, "gmail_tested", `organization ${orgId}: test connection succeeded`);
@@ -3118,15 +3136,27 @@ export function createApp(deps: WebDeps): Express {
     ));
   });
 
-  app.post("/settings/gmail/disconnect", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+  app.post("/settings/gmail/disconnect", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
     const orgId = ownOrganizationId(req);
-    // Disconnects THIS organization's connection only: its grant and client
-    // secret are dropped, every other tenant's connection is untouched.
-    const changed = repo.disconnectMailConnection(orgId);
-    disconnectMailbox(repo.db, orgId);
-    repo.audit(null, req.staff!.username, "gmail_disconnected",
-      changed ? `organization ${orgId}: mailbox disconnected` : `organization ${orgId}: no connection existed`);
-    res.redirect(settingsBack("Gmail disconnected for this organization — live fetching stopped for this organization only."));
+    const prior = repo.getMailConnection(orgId);
+    const refreshToken = prior?.refresh_token.trim() ?? "";
+    if (refreshToken) {
+      try {
+        const revoked = await fetch("https://oauth2.googleapis.com/revoke", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token: refreshToken }).toString(),
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!revoked.ok) throw new Error("remote_revoke_rejected");
+      } catch {
+        // Remote revocation is best-effort; the local tenant disconnect always
+        // completes, and the audit intentionally contains no token/provider body.
+        repo.audit(null, req.staff!.username, "gmail_remote_revoke_failed", `organization ${orgId}: provider revoke failed; local disconnect completed`);
+      }
+    }
+    transitionMailboxConnection(repo, orgId, "disconnect", { actor: req.staff!.username });
+    res.redirect(settingsBack("Gmail disconnected for this organization — local credentials were removed and its mailbox slot was released."));
   });
 
   // Manual "Sync now": poll THIS ORGANIZATION's mailbox immediately instead of
@@ -3137,14 +3167,7 @@ export function createApp(deps: WebDeps): Express {
       return res.redirect(settingsBack("No live mailbox — this server was started without mailbox sync."));
     }
     const connection = repo.getMailConnection(orgId);
-    const mailboxAddress = connection?.address.trim() ?? "";
-    if (mailboxAddress) {
-      try { recordMailboxConnection(repo.db, orgId, mailboxAddress); }
-      catch (error) {
-        if (error instanceof PlanLimitExceededError) return res.redirect(settingsBack("Mailbox allowance reached. Disconnect another mailbox before syncing."));
-        return res.redirect(settingsBack("The configured mailbox could not be assigned. Check its address before syncing."));
-      }
-    }
+    if (connection?.lifecycle_state !== "connected") return res.redirect(settingsBack("Google verification is required before syncing this mailbox."));
     const pass = await deps.organizationSync(orgId);
     if (!pass.ran) {
       return res.redirect(settingsBack("A sync for this organization is already running — give it a few seconds, then try again."));
@@ -3169,15 +3192,8 @@ export function createApp(deps: WebDeps): Express {
       return res.redirect(`/settings?msg=${encodeURIComponent("Backfill is unavailable — the server was started without live mailbox sync.")}#connections`);
     }
     const connection = repo.getMailConnection(orgId);
-    const mailboxAddress = connection?.address.trim() ?? "";
-    if (mailboxAddress) {
-      try { recordMailboxConnection(repo.db, orgId, mailboxAddress); }
-      catch (error) {
-        const message = error instanceof PlanLimitExceededError
-          ? "Mailbox allowance reached. Disconnect another mailbox before backfilling."
-          : "The configured mailbox could not be assigned. Check its address before backfilling.";
-        return res.redirect(`/settings?msg=${encodeURIComponent(message)}#connections`);
-      }
+    if (connection?.lifecycle_state !== "connected") {
+      return res.redirect(`/settings?msg=${encodeURIComponent("Google verification is required before backfilling this mailbox.")}#connections`);
     }
     const pass = await deps.organizationBackfill(orgId, days);
     if (!pass.ran) {
