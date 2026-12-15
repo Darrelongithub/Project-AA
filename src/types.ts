@@ -620,3 +620,44 @@ export interface DecisionLogEntry {
   auto_sent: boolean;
   timestamp?: string;
 }
+
+// ── Delivery intent ledger ──────────────────────────────────────────────────
+
+/**
+ * Outcome of one logical outbound send attempt (mailbox delivery).
+ *
+ * - `intent_recorded`    — written BEFORE the provider call starts; only
+ *                          visible if the process dies mid-send.
+ * - `provider_accepted`  — the provider confirmed delivery (2xx + id).
+ * - `provider_rejected`  — the provider answered with a definitive refusal;
+ *                          resending is safe.
+ * - `held_ambiguous`     — the outcome is unknown (timeout, network drop,
+ *                          provider 5xx). A human must check the mailbox
+ *                          and resolve before anything is resent.
+ */
+export type DeliveryAttemptState =
+  | "intent_recorded"
+  | "provider_accepted"
+  | "provider_rejected"
+  | "held_ambiguous";
+
+export type DeliveryReconciliationResolution = "accepted" | "rejected";
+
+export interface DeliveryAttemptRow {
+  id: number;
+  organization_id: number;
+  applicant_id: number;
+  outbox_id: number | null;
+  idempotency_key: string;
+  state: DeliveryAttemptState;
+  to_address: string;
+  subject: string;
+  provider_message_id: string | null;
+  provider_thread_id: string | null;
+  error_code: string | null;
+  ambiguous: number;
+  actor_kind: string;
+  actor_ref: string;
+  created_at: string;
+  updated_at: string;
+}

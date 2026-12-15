@@ -62,13 +62,7 @@ import { WEBHOOK_PATH_PREFIX, ingestWebhook, redactIngestKey } from "./webhook";
 import { envInt } from "../util/envnum";
 import { emailBanner, organizationName, organizationSender, organizationTheme, organizationSignature, formatSignatureHtml, formatSignatureText, bodyAlreadySigned, setOrgSetting } from "../branding";
 import type { PackFile } from "../pack";
-
-class MailDeliveryUnavailableError extends Error {
-  constructor(message = "Mail is not connected.") {
-    super(message);
-    this.name = "MailDeliveryUnavailableError";
-  }
-}
+import { deliverWithLedger, MailDeliveryUnavailableError, blockedDeliveryMessage, type DeliveryOutcome } from "../delivery/ledger";
 
 export interface WebDeps {
   repo: Repo;
@@ -111,11 +105,12 @@ export function createApp(deps: WebDeps): Express {
   // PPR P1-5: every outgoing send carries the organization's sender identity
   // (From display name / Reply-To) — one wrapper so no send path can forget it.
   const sendOrgMail = (
-    a: { email_address: string; thread_id: string; organization_id?: number | null },
+    a: { id: number; email_address: string; thread_id: string; organization_id?: number | null },
     subject: string,
     body: string,
-    extras: { banner?: { mime: string; base64: string } | null; attachments?: Array<{ filename: string; mimeType: string; content: Buffer }> }
-  ): Promise<void> => {
+    extras: { banner?: { mime: string; base64: string } | null; attachments?: Array<{ filename: string; mimeType: string; content: Buffer }> },
+    delivery: { idempotencyKey: string; actor: string; outboxId?: number | null }
+  ): Promise<DeliveryOutcome> => {
     const orgId = a.organization_id;
     if (orgId === undefined || orgId === null) throw new MailDeliveryUnavailableError();
     if (repo.isOrganizationSuspended(orgId)) {
@@ -134,13 +129,31 @@ export function createApp(deps: WebDeps): Express {
     // only in HTML (signatureHtml) and keep plain body clean for the text part via extras.
     const useHtmlBanner = extras.banner != null && extras.banner !== undefined;
     const bodyWithSig = signatureText && !alreadySigned && !useHtmlBanner ? body + signatureText : body;
-    return ctx.adapters.sender.send(a.email_address, subject, bodyWithSig, a.thread_id, {
+    // Every staff send goes through the delivery-intent ledger: an intent row
+    // is written before the provider call, definitive refusals are released
+    // for retry, and acceptance-unknown outcomes are HELD for a human — never
+    // blindly resent.
+    return deliverWithLedger({
+      repo,
+      sender: ctx.adapters.sender,
       organizationId: orgId,
-      ...organizationSender(repo, orgId),
-      ...extras,
-      ...(signatureHtml && !alreadySigned ? { signatureHtml } : {}),
-      ...(signatureText && !alreadySigned ? { signatureText } : {}),
-    }, orgId);
+      applicantId: a.id,
+      to: a.email_address,
+      subject,
+      body: bodyWithSig,
+      threadId: a.thread_id,
+      extras: {
+        organizationId: orgId,
+        ...organizationSender(repo, orgId),
+        ...extras,
+        ...(signatureHtml && !alreadySigned ? { signatureHtml } : {}),
+        ...(signatureText && !alreadySigned ? { signatureText } : {}),
+      },
+      actorKind: "staff",
+      actorRef: delivery.actor,
+      idempotencyKey: delivery.idempotencyKey,
+      outboxId: delivery.outboxId ?? null,
+    });
   };
   const authName = (): string => repo.getOrganization(1)?.name?.trim() || organizationName(repo, 1);
 
@@ -1064,20 +1077,50 @@ export function createApp(deps: WebDeps): Express {
     }
     const draftTpl = draft.template_key ? repo.getTemplate(draft.template_key, organizationId(req)) : undefined;
     const pack = packForTemplate(draftTpl?.attach_pack, id, req.staff!.username);
+    // The draft id is the logical identity of this send: a double click or a
+    // retried request after a refusal reuses `draft:<id>` (and the ledger only
+    // allows a new attempt after a definitive provider rejection).
     try {
-      await sendOrgMail(a, subject, body, {
+      const outcome = await sendOrgMail(a, subject, body, {
         banner: draftTpl && draftTpl.include_banner === 0 ? null : emailBanner(repo, organizationId(req)),
         attachments: pack ? pack.files : [],
-      });
-      repo.insertEmail({
-        applicant_id: id, message_id: `handoff-${draft.id}-${Date.now()}`, thread_id: a.thread_id,
-        direction: "out", from_addr: "", to_addr: a.email_address, subject, body,
-        category: null, auto: 0, at: new Date().toISOString(),
-        attachments: pack ? pack.files.map((f) => f.filename) : [],
-      });
-      repo.deleteOutbox(draft.id);
-      staffAction(req, id, "human_override", `approved held draft: "${subject}"${pack ? ` (+${pack.label} pack, ${pack.files.length} file(s))` : ""}`);
-      res.redirect(backToCase(id, `Reply sent${pack ? ` with the ${pack.label} pack attached` : ""}.`));
+      }, { idempotencyKey: `draft:${draft.id}`, actor: req.staff!.username, outboxId: draft.id });
+      if (outcome.status === "sent") {
+        repo.insertEmail({
+          applicant_id: id, message_id: `handoff-${draft.id}-${Date.now()}`, thread_id: a.thread_id,
+          direction: "out", from_addr: "", to_addr: a.email_address, subject, body,
+          category: null, auto: 0, at: new Date().toISOString(),
+          attachments: pack ? pack.files.map((f) => f.filename) : [],
+        });
+        repo.deleteOutbox(draft.id);
+        staffAction(req, id, "human_override", `approved held draft: "${subject}"${pack ? ` (+${pack.label} pack, ${pack.files.length} file(s))` : ""}`);
+        res.redirect(backToCase(id, `Reply sent${pack ? ` with the ${pack.label} pack attached` : ""}.`));
+        return;
+      }
+      if (outcome.status === "ambiguous") {
+        // Acceptance-unknown: the mail may already be on the wire. The draft
+        // stays CLAIMED (no release) and every further send for this case is
+        // held until a human checks the mailbox and reconciles the attempt.
+        repo.audit(id, req.staff!.username, "delivery_outcome_uncertain",
+          `held draft "${subject}" send outcome unknown (${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`);
+        res.redirect(backToCase(id, "The send outcome is unknown — the mail may already have been sent. Check the sent folder, then record the delivery outcome before resending."));
+        return;
+      }
+      if (outcome.status === "blocked") {
+        // Nothing reached the provider: an earlier recorded outcome (or an
+        // unresolved attempt for this case) stopped the send before the wire.
+        // Keep the claim only when the pending attempt is this very draft's
+        // own unresolved send; otherwise release it so the officer is not
+        // locked out of a draft that was never put on the wire.
+        const attempt = outcome.attempt;
+        const holdsThisDraft = Boolean(attempt && attempt.outbox_id === draft.id && attempt.state !== "provider_accepted");
+        if (!holdsThisDraft) repo.releaseOutboxDraft(draft.id);
+        res.redirect(backToCase(id, blockedDeliveryMessage(outcome)));
+        return;
+      }
+      repo.releaseOutboxDraft(draft.id); // definitive refusal: retry is safe
+      repo.audit(id, req.staff!.username, "send_failed", outcome.message);
+      res.redirect(backToCase(id, `Send failed: ${outcome.message}`));
     } catch (e) {
       repo.releaseOutboxDraft(draft.id); // let the officer retry the send
       if (e instanceof MailDeliveryUnavailableError) {
@@ -1087,6 +1130,48 @@ export function createApp(deps: WebDeps): Express {
       repo.audit(id, req.staff!.username, "send_failed", (e as Error).message);
       res.redirect(backToCase(id, `Send failed: ${(e as Error).message}`));
     }
+  });
+
+  /**
+   * Reconcile an acceptance-unknown delivery attempt. The officer checked the
+   * provider's sent folder and says whether the mail went out:
+   *   - accepted → the attempt is closed as delivered, never resent;
+   *   - rejected → the attempt is closed as not sent and a held draft's claim
+   *     is released so the officer may retry deliberately.
+   * Requires the "Record outcome" permission (a deliberate, audited human
+   * decision). One attempt, one resolution: the ledger update is the gate.
+   */
+  app.post("/case/:id/delivery-attempt/:attemptId/resolve", requireLogin, requirePermission("record_outcome"), csrfCheck, (req, res) => {
+    const id = Number(req.params.id);
+    const attemptId = Number(req.params.attemptId);
+    if (!Number.isSafeInteger(id) || !Number.isSafeInteger(attemptId)) return res.status(404).send("Case not found.");
+    const a = repo.getApplicant(id);
+    if (!a) return res.status(404).send("Case not found.");
+    const resolution = String(req.body.resolution ?? "");
+    if (resolution !== "accepted" && resolution !== "rejected") {
+      return res.redirect(backToCase(id, "Unknown resolution — nothing changed."));
+    }
+    const orgId = organizationId(req);
+    const attempt = repo.getDeliveryAttempt(attemptId, orgId);
+    if (!attempt || attempt.applicant_id !== id) {
+      return res.status(404).send("Delivery attempt not found.");
+    }
+    if (!repo.reconcileDeliveryAttempt(attemptId, orgId, resolution)) {
+      return res.redirect(backToCase(id, "That delivery attempt is already resolved — refresh the page."));
+    }
+    // A rejected outcome proves nothing left the building: release the claim
+    // on the case's queued draft (whichever send path took it) so the officer
+    // may retry deliberately. While the attempt was unresolved, the ledger's
+    // case-wide hold already prevented any other send.
+    if (resolution === "rejected") {
+      const draft = repo.queuedOutbox(id);
+      if (draft) repo.releaseOutboxDraft(draft.id);
+    }
+    repo.audit(id, req.staff!.username, "delivery_attempt_reconciled",
+      `attempt #${attemptId} (${attempt.to_address}, "${attempt.subject}") recorded as ${resolution === "accepted" ? "delivered" : "not delivered"}`);
+    res.redirect(backToCase(id, resolution === "accepted"
+      ? "Delivery recorded as sent — nothing will be resent."
+      : "Delivery recorded as not sent — you can send the reply again."));
   });
 
   app.post("/case/:id/action", requireLogin, csrfCheck, async (req, res) => {
@@ -1200,11 +1285,22 @@ export function createApp(deps: WebDeps): Express {
       return res.send(casePage(c(req), a, "Preview only — nothing has been sent.", rendered));
     }
     const pack = packForTemplate(tpl.attach_pack, id, req.staff!.username);
+    const sendKey = `manual:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
-      await sendOrgMail(a, rendered.subject, rendered.body, {
+      const outcome = await sendOrgMail(a, rendered.subject, rendered.body, {
         banner: tpl.include_banner === 0 ? null : emailBanner(repo, organizationId(req)),
         attachments: pack ? pack.files : [],
-      });
+      }, { idempotencyKey: sendKey, actor: req.staff!.username });
+      if (outcome.status === "ambiguous") {
+        repo.audit(id, req.staff!.username, "delivery_outcome_uncertain",
+          `manual template reply "${rendered.subject}" send outcome unknown (${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`);
+        return res.redirect(backToCase(id, "The send outcome is unknown — the mail may already have been sent. Check the sent folder, then record the delivery outcome before resending."));
+      }
+      if (outcome.status === "blocked") return res.redirect(backToCase(id, blockedDeliveryMessage(outcome)));
+      if (outcome.status === "rejected") {
+        repo.audit(id, req.staff!.username, "send_failed", outcome.message);
+        return res.redirect(backToCase(id, `Send failed: ${outcome.message}`));
+      }
     } catch (e) {
       if (e instanceof MailDeliveryUnavailableError) {
         repo.audit(id, req.staff!.username, "email_not_delivered", `manual template reply "${rendered.subject}" not sent because mail is not connected`);
@@ -1251,11 +1347,22 @@ export function createApp(deps: WebDeps): Express {
     if (pack.issues.length) {
       repo.audit(id, req.staff!.username, "pack_incomplete", pack.issues.join("; "));
     }
+    const packKey = `pack:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
-      await sendOrgMail(a, rendered.subject, rendered.body, {
+      const outcome = await sendOrgMail(a, rendered.subject, rendered.body, {
         banner: tpl.include_banner === 0 ? null : emailBanner(repo, organizationId(req)),
         attachments: pack.files,
-      });
+      }, { idempotencyKey: packKey, actor: req.staff!.username });
+      if (outcome.status === "ambiguous") {
+        repo.audit(id, req.staff!.username, "delivery_outcome_uncertain",
+          `attachment-set reply "${rendered.subject}" send outcome unknown (${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`);
+        return res.redirect(backToCase(id, "The send outcome is unknown — the mail may already have been sent. Check the sent folder, then record the delivery outcome before resending."));
+      }
+      if (outcome.status === "blocked") return res.redirect(backToCase(id, blockedDeliveryMessage(outcome)));
+      if (outcome.status === "rejected") {
+        repo.audit(id, req.staff!.username, "send_failed", outcome.message);
+        return res.redirect(backToCase(id, `Send failed: ${outcome.message}`));
+      }
     } catch (e) {
       if (e instanceof MailDeliveryUnavailableError) {
         repo.audit(id, req.staff!.username, "email_not_delivered", `manual attachment-set reply "${rendered.subject}" not sent because mail is not connected`);
@@ -1525,11 +1632,33 @@ export function createApp(deps: WebDeps): Express {
       }));
     }
     const pack = packForTemplate(tpl?.attach_pack, a.id, req.staff!.username);
+    const composeKey = `composewin:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
-      await sendOrgMail(a, subject, body, {
+      const outcome = await sendOrgMail(a, subject, body, {
         banner: tpl && tpl.include_banner === 0 ? null : emailBanner(repo, organizationId(req)),
         attachments: pack ? pack.files : [],
-      });
+      }, { idempotencyKey: composeKey, actor: req.staff!.username });
+      if (outcome.status === "ambiguous") {
+        repo.audit(a.id, req.staff!.username, "delivery_outcome_uncertain",
+          `manual compose reply "${subject}" send outcome unknown (${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`);
+        return res.send(composeWindowPage(c(req), {
+          applicant: a, templateKey: tpl?.key, subject, body,
+          error: "The send outcome is unknown — the mail may already have been sent. Check the sent folder, then record the delivery outcome on the case before resending.",
+        }));
+      }
+      if (outcome.status === "blocked") {
+        return res.send(composeWindowPage(c(req), {
+          applicant: a, templateKey: tpl?.key, subject, body,
+          error: blockedDeliveryMessage(outcome),
+        }));
+      }
+      if (outcome.status === "rejected") {
+        repo.audit(a.id, req.staff!.username, "send_failed", outcome.message);
+        return res.send(composeWindowPage(c(req), {
+          applicant: a, templateKey: tpl?.key, subject, body,
+          error: `Send failed: ${outcome.message}`,
+        }));
+      }
     } catch (e) {
       const unavailable = e instanceof MailDeliveryUnavailableError;
       repo.audit(a.id, req.staff!.username, unavailable ? "email_not_delivered" : "send_failed",
@@ -1571,12 +1700,27 @@ export function createApp(deps: WebDeps): Express {
       return res.send(composePage(c(req), a, tpl, rendered, "Both a subject and a body are needed before this can be sent."));
     }
     const pack = packForTemplate(tpl.attach_pack, a.id, req.staff!.username);
+    const composeKey = `compose:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
-      await sendOrgMail(a, subject, body, {
+      const outcome = await sendOrgMail(a, subject, body, {
         banner: tpl.include_banner === 0 ? null : emailBanner(repo, organizationId(req)),
         attachments: pack ? pack.files : [],
-      });
+      }, { idempotencyKey: composeKey, actor: req.staff!.username });
+      if (outcome.status === "ambiguous") {
+        repo.audit(a.id, req.staff!.username, "delivery_outcome_uncertain",
+          `composed reply "${subject}" send outcome unknown (${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`);
+        return res.redirect(backToCase(a.id, "The send outcome is unknown — the mail may already have been sent. Check the sent folder, then record the delivery outcome before resending."));
+      }
+      if (outcome.status === "blocked") return res.redirect(backToCase(a.id, blockedDeliveryMessage(outcome)));
+      if (outcome.status === "rejected") {
+        repo.audit(a.id, req.staff!.username, "send_failed", outcome.message);
+        return res.redirect(backToCase(a.id, `Send failed: ${outcome.message}`));
+      }
     } catch (e) {
+      if (e instanceof MailDeliveryUnavailableError) {
+        repo.audit(a.id, req.staff!.username, "email_not_delivered", `composed reply "${subject}" not sent because mail is not connected`);
+        return res.redirect(backToCase(a.id, "Mail is not connected — no reply was sent."));
+      }
       repo.audit(a.id, req.staff!.username, "send_failed", (e as Error).message);
       return res.redirect(backToCase(a.id, `Send failed: ${(e as Error).message}`));
     }

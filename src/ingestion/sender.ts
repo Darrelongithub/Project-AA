@@ -10,7 +10,7 @@
  */
 import type { Repo } from "../db/repo";
 import { connectionCredentials, connectionIsConnected, gmailForConnection, type ConnectionCredentials } from "./connections";
-import type { GmailClient } from "./gmailClient";
+import type { GmailClient, SendResult } from "./gmailClient";
 import type { EmailSender, SendExtras } from "../pipeline/adapters";
 import { log, logField } from "../util/log";
 
@@ -37,7 +37,7 @@ export class GmailSender implements EmailSender {
     );
   }
 
-  async send(to: string, subject: string, body: string, threadId: string, extras: SendExtras | undefined, organizationId: number): Promise<void> {
+  async send(to: string, subject: string, body: string, threadId: string, extras: SendExtras | undefined, organizationId: number): Promise<SendResult> {
     const connection = this.deps.repo.getMailConnection(organizationId);
     const credentials = connectionCredentials(connection, { clientSecret: this.deps.envSecret });
     if (!connection || !credentials) {
@@ -49,6 +49,15 @@ export class GmailSender implements EmailSender {
     }
     const client = this.deps.clientFor ? this.deps.clientFor(credentials) : gmailForConnection(credentials);
     log(`sender: organization #${organizationId} via ${logField(credentials.address)} (thread ${logField(threadId, 64)})`);
-    await client.sendReply(to, subject, body, threadId, extras);
+    // Extras are forwarded verbatim: banner/attachments/signature/from-name
+    // and the Message-ID ride on the MIME, and tests pin the exact object.
+    const raw = await client.sendReply(to, subject, body, threadId, extras);
+    const result = (raw ?? {}) as Partial<SendResult>;
+    // Normalize whatever the client returned. A failure still THROWS (the
+    // ledger classifies it); a success must always be a SendResult shape.
+    return {
+      providerMessageId: typeof result.providerMessageId === "string" ? result.providerMessageId : null,
+      providerThreadId: typeof result.providerThreadId === "string" ? result.providerThreadId : threadId || null,
+    };
   }
 }

@@ -296,6 +296,7 @@ describe("two institutions, two mailboxes", () => {
       async send(to: string, _subject: string, _body: string, _threadId: string, _extras: SendExtras | undefined, organizationId: number) {
         sent.push({ organizationId, to });
         if (!organizationId) throw new Error(`${tag} sent without an organization`);
+        return { providerMessageId: `${tag}-message-${sent.length}`, providerThreadId: null };
       },
     });
     const sender = recording("A", [orgA]);

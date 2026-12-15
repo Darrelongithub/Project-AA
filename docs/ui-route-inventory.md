@@ -32,6 +32,7 @@ This inventory records the current server-rendered browser surface and the activ
 | `GET /mail` | Mail list and filters. | Connection/empty/error states are currently mostly inherited from the global notice. |
 | `GET /mail/thread/:tkey` | Mail thread and actions. | Preserve action route and mailbox scoping. |
 | `GET /compose`, `GET /case/:id/compose` | Compose or case-bound response forms. | Send is a real handler; no UI-only send-success state may be added. |
+| `POST /case/:id/delivery-attempt/:attemptId/resolve` | Reconcile an acceptance-unknown send (`resolution=accepted|rejected`). Rendered in the held-draft card or a “Send outcome unknown” card on `GET /case/:id` when a pending `delivery_attempts` row exists. | Requires the “Record outcome” permission; CSRF; one resolution per attempt; audits `delivery_attempt_reconciled`. No resend is automatic after acceptance. |
 | `GET /pack/:key` | Authenticated attachment pack access. | File handling, not a general content page. |
 | `GET /notifications`, dashboard `#alerts` | Notices, read-all action. | Empty state exists on dashboard. |
 
@@ -54,7 +55,7 @@ This inventory records the current server-rendered browser surface and the activ
 
 - Authenticated shell: overview, cases, queues, mail, compose, account; admin-only billing, staff, configuration, templates, security and settings; platform link only for platform administrators.
 - Connection setup/status: `Settings → Connections` is the customer-facing mailbox surface; Google identity login does not grant Gmail mailbox scopes. Its tenant page shows that organization's connection/sync state. Private CLI readiness now reports per-organization attempt/success/error health; pending/backoff is not persisted and provider authorization is not proven by stored credentials.
-- Outbound state: held drafts and provider send outcomes are represented in case/mail data and audit events; a complete shared `held | queued | sending | accepted | failed | uncertain` UI contract with safe recovery actions is absent.
+- Outbound state: held drafts and provider send outcomes are represented in case/mail data and audit events. A delivery-attempt ledger (`delivery_attempts`) records intent/acceptance/refusal/uncertain outcomes and exposes a held-ambiguous notice with explicit reconcile actions on the case page; there is still no complete shared `held | queued | sending | accepted | failed | uncertain` vocabulary across every screen, and reconciliation is manual (no automatic stale-attempt sweep).
 - Loading/empty/validation/forbidden/not-found/server-error: empty states exist on several views; server-rendered forms have no common pending/loading affordance. Branded 404 and sanitized 500 screens exist. Some permission failures remain plain-text 403 responses.
 - **Absent or incomplete:** invitation acceptance/password setup and a unified, end-to-end activation contract that includes verified provider profile/scopes and durable delivery/recovery states. `/signup`, Google signup and `/onboarding` exist, but their presence is not evidence of a live Gmail journey. Keep the remaining limitations visible; do not simulate success in the browser.
 - No route-level evidence is a provider verification. Browser screenshots use synthetic data only; provider operations remain blocked without explicit authorization and configured credentials.

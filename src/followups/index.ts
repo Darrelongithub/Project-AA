@@ -25,6 +25,7 @@ import { log } from "../util/log";
 import { organizationName, organizationSender, emailBanner } from "../branding";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
+import { deliverWithLedger } from "../delivery/ledger";
 
 const nowIso = () => new Date().toISOString();
 
@@ -124,10 +125,41 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
           } else {
             const extras: SendExtras = { organizationId, banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
             try {
-              await ctx.adapters.sender.send(a.email_address, subject, rendered.body, "", extras, organizationId);
-              repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });
-              repo.audit(a.id, "system", "followup_sent", `rung ${rung}/${ladder.length - 1} reminder sent (${subject})`);
-              log(`followups: ${a.ref_number} rung ${rung} reminder sent`);
+              // Delivery-intent ledger, keyed by the rung: a re-run of the same
+              // rung (even in another process) can never put two reminders on
+              // the wire, and an acceptance-unknown outcome stays HELD.
+              const outcome = await deliverWithLedger({
+                repo,
+                sender: ctx.adapters.sender,
+                organizationId,
+                applicantId: a.id,
+                to: a.email_address,
+                subject,
+                body: rendered.body,
+                threadId: "",
+                extras,
+                actorKind: "system",
+                actorRef: "system",
+                idempotencyKey: `followup:${organizationId}:${a.id}:rung-${rung}`,
+              });
+              if (outcome.status === "sent") {
+                repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });
+                repo.audit(a.id, "system", "followup_sent", `rung ${rung}/${ladder.length - 1} reminder sent (${subject})`);
+                log(`followups: ${a.ref_number} rung ${rung} reminder sent`);
+              } else if (outcome.status === "ambiguous" || (outcome.status === "blocked" && outcome.reason === "unresolved")) {
+                const detail = outcome.status === "ambiguous"
+                  ? `(${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`
+                  : `(#${outcome.attempt?.id ?? "?"} is still unresolved)`;
+                repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "queued", template_key: "missing_documents" });
+                repo.notify("review_needed", `${a.ref_number}: reminder (rung ${rung}/${ladder.length - 1}) send outcome is unknown — check the mailbox before resending`, a.id);
+                repo.audit(a.id, "system", "delivery_outcome_uncertain", `rung ${rung} reminder outcome unknown ${detail}`);
+                log(`followups: ${a.ref_number} rung ${rung} reminder outcome unknown — held`, "warn");
+              } else {
+                const detail = outcome.status === "rejected" ? outcome.message : "an earlier attempt with this key already has a recorded outcome";
+                repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "queued", template_key: "missing_documents" });
+                repo.audit(a.id, "system", "followup_send_failed", `rung ${rung} send failed, held as draft (${detail})`);
+                log(`followups: ${a.ref_number} rung ${rung} send failed — held`, "warn");
+              }
             } catch (e) {
               repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "queued", template_key: "missing_documents" });
               repo.audit(a.id, "system", "followup_send_failed", `rung ${rung} send failed, held as draft (${e instanceof Error ? e.message : String(e)})`);

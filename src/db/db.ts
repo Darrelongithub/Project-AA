@@ -365,6 +365,33 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_applicant ON outbox(applicant_id, mode);
 
+-- Delivery-intent ledger: one row per logical outbound attempt. Written
+-- BEFORE the provider call so an ambiguous outcome (timeout / provider 5xx)
+-- leaves durable evidence and is held for a human instead of blindly
+-- resent. The row outlives the outbox draft (deleted on success), so
+-- outbox_id deliberately carries no foreign key.
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id     INTEGER NOT NULL DEFAULT 1,
+  applicant_id        INTEGER NOT NULL REFERENCES applicants(id),
+  outbox_id           INTEGER,
+  idempotency_key     TEXT NOT NULL UNIQUE,
+  state               TEXT NOT NULL CHECK (state IN ('intent_recorded','provider_accepted','provider_rejected','held_ambiguous')),
+  to_address          TEXT NOT NULL DEFAULT '',
+  subject             TEXT NOT NULL DEFAULT '',
+  provider_message_id TEXT,
+  provider_thread_id  TEXT,
+  error_code          TEXT,
+  ambiguous           INTEGER NOT NULL DEFAULT 0,
+  actor_kind          TEXT NOT NULL DEFAULT 'system',
+  actor_ref           TEXT NOT NULL DEFAULT '',
+  created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_attempts_applicant ON delivery_attempts(applicant_id, id);
+CREATE INDEX IF NOT EXISTS idx_delivery_attempts_org_state ON delivery_attempts(organization_id, state);
+CREATE INDEX IF NOT EXISTS idx_delivery_attempts_outbox ON delivery_attempts(outbox_id);
+
 
 
 CREATE TABLE IF NOT EXISTS course_doc_requirements (

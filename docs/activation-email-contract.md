@@ -41,13 +41,32 @@ limitations. This branch does **not** add the proposed
 `/settings/connections/*` routes; Agent 2 must not target them as implemented.
 
 There is not yet a verified replacement for the legacy customer-entered OAuth
-client configuration, provider profile and granted-scope verification, durable
-cross-process sync leases/checkpoints, delivery-intent/attempt ledger or the
-uncertain-send review workflow. The former WIP implementation conflicted with
-the newer shared-tenant architecture and has been removed from the candidate,
-not silently treated as complete. The existing local outbox is not an
-exactly-once delivery mechanism. A provider acceptance does not prove recipient
-delivery; mock output is not live-provider evidence.
+client configuration, provider profile and granted-scope verification or
+durable cross-process sync leases/checkpoints. The former WIP implementation
+conflicted with the newer shared-tenant architecture and has been removed from
+the candidate, not silently treated as complete.
+
+A delivery-intent/attempt ledger and uncertain-send review workflow now exist:
+every outbound send (staff templates, draft approvals, compose, pipeline
+auto-send, follow-up rungs) records an intent row in `delivery_attempts` before
+the provider call, keyed by a stable idempotency key (`draft:<outboxId>`,
+`auto:<org>:<messageId>`, `followup:<org>:<case>:rung-<n>`, or a timestamp key
+for manual sends). A provider acceptance records the provider message/thread
+ids; a definitive refusal releases the send for retry with a new key suffix; an
+acceptance-unknown outcome (timeout, dropped connection, provider 5xx) is
+`held_ambiguous` — the draft claim is kept, the case is held, every send path
+for the case refuses to resend, and staff with the “Record outcome” permission
+resolve the attempt as delivered or not delivered (`POST
+/case/:id/delivery-attempt/:attemptId/resolve`, audit
+`delivery_attempt_reconciled`). See `test/delivery-ledger.test.ts`.
+
+Limits of this ledger (deliberate): it is a per-attempt intent/evidence record,
+not a provider idempotency guarantee (the RFC 5322 Message-ID is evidence, not
+deduplication; Gmail has no send idempotency key). There is no automatic
+reconciliation of stale `held_ambiguous` attempts, no automatic resend after an
+accepted reconciliation, and `delivery_attempts` is excluded from workspace
+export and retention archive shapes. A provider acceptance does not prove
+recipient delivery; mock output is not live-provider evidence.
 
 ## Agent 1 → Agent 3 delivery handoff (implemented)
 
@@ -100,7 +119,7 @@ The runtime grant and billing assignment are still separate stores. Current call
 
 Proposed semantics for owner/Agent2 decision only: a usable, connected authorization counts until explicit disconnect; a transient provider failure or organization suspension does not free a slot. Still requires explicit policy for incomplete credentials, missing required scope, explicit pause/disabled state, address replacement, token revocation and reconnect. No authorization may be inferred from a legacy row or another organization. A rejected callback must not create a grant; address replacement must not silently leave two billable active assignments. Environment adoption must be tenant-explicit and transactional with any assignment once a policy is approved.
 
-The invariant command remains read-only. There is no authorized reconciliation command, backup/audit/rollback workflow, sync lease guarantee or delivery-intent ledger evidenced here. Do not perform manual table edits as reconciliation. A dry-run/authorized reconciliation needs conflicts-to-hold, operator authorization, backup, audit record, transaction/idempotency and rollback before use; diagnostic output must never trigger customer financial changes.
+The invariant command remains read-only. Do not perform manual table edits as reconciliation: the uncertain-send resolution route is the authorized, audited path (permission-gated, one resolution per attempt, transactionally gated by the attempt’s state). A dry-run/authorized reconciliation of provider *billing* state still needs conflicts-to-hold, operator authorization, backup, audit record, transaction/idempotency and rollback before use; diagnostic output must never trigger customer financial changes.
 
 See [release matrix and controlled acceptance protocol](release-matrix-2026-12-12.md). Agent1/Agent2 reviewed SHAs were not available for this candidate; no merge is represented here.
 
@@ -116,8 +135,9 @@ off, and `node dist/src/cli/ai-worker.js -- --once` reported
 
 Gmail's restricted-scope verification and potential security assessment,
 consent audience, Testing-mode refresh-token expiry, canonical callback URL,
-cookies, key recovery, delivery-intent ledger and uncertain-send review remain
-Agent 3 work and must be assessed privately by the operator before any live
+cookies, key recovery and live-provider evidence for the delivery-intent
+ledger and uncertain-send review remain Agent 3 work and must be assessed
+privately by the operator before any live
 deployment. Live Google/Groq/Gemini validation remains **BLOCKED** without
 privately configured credentials, approved data-processing terms and an
 explicitly authorized spend budget and controlled recipients.
