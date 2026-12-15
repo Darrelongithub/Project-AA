@@ -1,6 +1,7 @@
 /**
  * `npm run ai:worker -- --once` — one bounded deferred AI replay pass.
- * Without --once the worker stays alive on a periodic, unref'd timer.
+ * Without --once the worker stays alive on a referenced periodic timer and
+ * drains an in-flight pass before closing the database on shutdown.
  * No provider call occurs unless the owner-approved runtime policy and a
  * trusted platform-managed provider adapter are both present.
  */
@@ -31,12 +32,40 @@ async function main(): Promise<void> {
   }
   const interval = Number(process.env.AI_DEFERRED_WORKER_INTERVAL_MS ?? "30000");
   const delay = Number.isSafeInteger(interval) && interval >= 1_000 && interval <= 900_000 ? interval : 30_000;
-  const timer = setInterval(() => {
-    void worker.processOnce().then((result) => {
+  let stopping = false;
+  let inFlight: Promise<void> | null = null;
+  const pass = async (): Promise<void> => {
+    try {
+      const result = await worker.processOnce();
       if (result.jobId !== null) log(`ai:worker: job=${result.jobId}; status=${result.status}; reason=${logField(result.reason)}`);
-    }).catch((error) => log(`ai:worker: pass failed: ${error instanceof Error ? error.name : "unknown"}`, "error"));
+    } catch (error) {
+      log(`ai:worker: pass failed: ${error instanceof Error ? error.name : "unknown"}`, "error");
+    }
+  };
+  const timer = setInterval(() => {
+    if (stopping || inFlight) return;
+    inFlight = pass().finally(() => { inFlight = null; });
   }, delay);
-  timer.unref();
+  const shutdown = (signal: string): void => {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(timer);
+    log(`ai:worker: ${signal} received — draining`);
+    // Wait for the current pass (including output apply); a dispatched operation
+    // must not be abandoned mid-apply or blindly replayed after a restart.
+    void (inFlight ?? Promise.resolve()).then(() => {
+      try { repo.db.close(); }
+      catch (error) {
+        log(`ai:worker: database close failed: ${error instanceof Error ? error.name : "unknown"}`, "error");
+        process.exitCode = 1;
+        return;
+      }
+      log("ai:worker: stopped cleanly");
+      process.exitCode = 0;
+    });
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
   log(`ai:worker: started; interval_ms=${delay}`);
 }
 
