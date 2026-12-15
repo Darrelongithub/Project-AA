@@ -68,7 +68,7 @@ beforeEach(async () => {
   staff = repo.createSession(staffId);
 
   const ctx: PipelineContext = { repo, adapters: { vision: null as never, watcher: null as never, sender: null as never } };
-  server = createApp({ repo, ctx }).listen(0);
+  server = createApp({ repo, ctx, gmailProfileVerifier: async (input) => ({ emailAddress: input.address, messagesTotal: 0 }) }).listen(0);
   await new Promise<void>((resolve) => server!.once("listening", resolve));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
@@ -266,7 +266,11 @@ describe("Google identity OAuth security and behavior", () => {
     const authorize = new URL(start.headers.get("location")!);
     const browser = browserToken(start);
     expect(authorize.searchParams.get("scope")).toContain("gmail.readonly");
-    const fetchMock = vi.fn(async () => responseJson({ refresh_token: "verified-mailbox-token" }));
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("tokeninfo")) return responseJson({ scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send" });
+      return responseJson({ refresh_token: "verified-mailbox-token", access_token: "mock-mailbox-access", expires_in: 3600 });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const wrongSession = await httpFetch(`${base}/settings/gmail/callback?state=${authorize.searchParams.get("state")}&code=mock-code`, {
@@ -281,6 +285,6 @@ describe("Google identity OAuth security and behavior", () => {
     });
     expect(callback.status).toBe(302);
     expect(repo.getMailConnection(1)?.refresh_token).toBe("verified-mailbox-token");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -86,8 +86,8 @@ describe("tenant usage meters and enforced limits", () => {
     associateInboundAttachments(repo.db, orgA, "mail-a", caseA.id);
     associateInboundAttachments(repo.db, orgA, "mail-a-demo", caseADemo.id);
     associateInboundAttachments(repo.db, orgB, "mail-b", caseB.id);
-    repo.saveMailConnection(orgA, { address: "office-a@example.test", refreshToken: "test-a" });
-    repo.saveMailConnection(orgB, { address: "office-b@example.test", refreshToken: "test-b" });
+    repo.saveMailConnection(orgA, { address: "office-a@example.test", clientId: "client-a", clientSecret: "secret-a", refreshToken: "test-a" });
+    repo.saveMailConnection(orgB, { address: "office-b@example.test", clientId: "client-b", clientSecret: "secret-b", refreshToken: "test-b" });
     expect(getPlanUsage(repo.db, orgA).used.mailboxConnections).toBe(1); // runtime without assignment
     recordMailboxConnection(repo.db, orgA, "office-a@example.test");
     recordMailboxConnection(repo.db, orgB, "office-b@example.test");
@@ -111,14 +111,14 @@ describe("tenant usage meters and enforced limits", () => {
     recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "final slot" });
     expect(() => recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "over limit" })).toThrow(PlanLimitExceededError);
 
-    repo.saveMailConnection(orgId, { address: "one@example.test", refreshToken: "test-one" });
+    repo.saveMailConnection(orgId, { address: "one@example.test", clientId: "client", clientSecret: "secret", refreshToken: "test-one" });
     recordMailboxConnection(repo.db, orgId, "one@example.test");
-    expect(() => assertMailboxConnectionCapacity(repo.db, orgId, "two@example.test")).toThrow(PlanLimitExceededError);
-    expect(() => recordMailboxConnection(repo.db, orgId, "two@example.test")).toThrow(PlanLimitExceededError);
+    // Replacing an address within the same workspace reuses its one held slot.
+    expect(() => assertMailboxConnectionCapacity(repo.db, orgId, "two@example.test")).not.toThrow();
     repo.disconnectMailConnection(orgId);
     expect(getPlanUsage(repo.db, orgId).used.mailboxConnections).toBe(0); // stale assignment alone isn't billable
     disconnectMailbox(repo.db, orgId, "one@example.test");
-    repo.saveMailConnection(orgId, { address: "two@example.test", refreshToken: "test-two", disabled: "" });
+    repo.saveMailConnection(orgId, { address: "two@example.test", clientId: "client", clientSecret: "secret", refreshToken: "test-two", disabled: "", lifecycleState: "connected" });
     recordMailboxConnection(repo.db, orgId, "two@example.test");
     expect(getPlanUsage(repo.db, orgId).used.mailboxConnections).toBe(1);
     repo.db.close();

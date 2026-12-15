@@ -340,7 +340,7 @@ describe("4 — replies leave through the right customer's mailbox", () => {
     // Connect B again (test 2 disconnected it) so both are live.
     repo.saveMailConnection(orgB, {
       address: "intake@beta.example", clientId: "beta-client-id",
-      clientSecret: "beta-client-secret", refreshToken: "beta-refresh-token",
+      clientSecret: "beta-client-secret", refreshToken: "beta-refresh-token", lifecycleState: "connected",
     });
     expect(sender.deliversFor(orgA)).toBe(true);
     expect(sender.deliversFor(orgB)).toBe(true);
@@ -583,11 +583,11 @@ describe("7 — a broken mailbox is contained to its own customer", () => {
     // Reconnect both, cleanly.
     repo.saveMailConnection(orgA, {
       address: "intake@alpha.example", clientId: "alpha-client-id",
-      clientSecret: "alpha-client-secret", refreshToken: "alpha-refresh-token",
+      clientSecret: "alpha-client-secret", refreshToken: "alpha-refresh-token", lifecycleState: "connected",
     });
     repo.saveMailConnection(orgB, {
       address: "intake@beta.example", clientId: "beta-client-id",
-      clientSecret: "beta-client-secret", refreshToken: "beta-refresh-token",
+      clientSecret: "beta-client-secret", refreshToken: "beta-refresh-token", lifecycleState: "connected",
     });
     const failing = mailboxes(["intake@alpha.example"]);
     const results = await syncAllMailboxes(deps((credentials: { address: string }) => {

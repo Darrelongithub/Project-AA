@@ -397,7 +397,7 @@ describe("OR-4: connections live in Settings, nowhere else", () => {
       });
       // The connection is the organization's own; the test route reads it from
       // the session's organization.
-      repo.saveMailConnection(1, { address: "intake@example.org", clientId: "cid", clientSecret: "csecret", refreshToken: "1//fake-refresh-token" });
+      repo.saveMailConnection(1, { address: "intake@example.org", clientId: "cid", clientSecret: "csecret", refreshToken: "1//fake-refresh-token", lifecycleState: "connected" });
       const res = await fetch(`${base}/settings/gmail/test`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },

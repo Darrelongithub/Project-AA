@@ -1,15 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { inspectMailboxInvariants } from "../src/ops/mailboxInvariant";
+import { transitionMailboxConnection } from "../src/ingestion/connections";
 import { freshRepo } from "./helpers";
 
-describe("read-only mailbox registry invariant inspection", () => {
-  it("reports missing, stale, mismatched and duplicate assignments within one organization", () => {
+const credentials = (address: string) => ({
+  actor: "admin", address, clientId: "client", clientSecret: "secret", refreshToken: `token-${address}`,
+  grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
+  verifiedAt: new Date().toISOString(),
+});
+
+describe("mailbox lifecycle registry invariant inspection", () => {
+  it("verifies contract-to-assignment drift without mutating either registry", () => {
     const repo = freshRepo({ name: "Invariant tenant" });
     const organizationId = repo.listOrganizations()[0].id;
-    repo.saveMailConnection(organizationId, { address: "Current@Example.test", clientId: "client", refreshToken: "must-not-be-output" });
+    transitionMailboxConnection(repo, organizationId, "connect", credentials("Current@Example.test"));
     repo.db.prepare(`INSERT INTO organization_mailbox_connections (organization_id,mailbox_address,active)
-      VALUES (?, 'old@example.test',1), (?, 'current@example.test',1), (?, 'CURRENT@example.test',1)`)
-      .run(organizationId, organizationId, organizationId);
+      VALUES (?, 'old@example.test',1), (?, 'CURRENT@example.test',1)`).run(organizationId, organizationId);
 
     const before = repo.db.prepare(`SELECT mailbox_address,active FROM organization_mailbox_connections
       WHERE organization_id=? ORDER BY mailbox_address`).all(organizationId);
@@ -18,30 +24,36 @@ describe("read-only mailbox registry invariant inspection", () => {
       WHERE organization_id=? ORDER BY mailbox_address`).all(organizationId);
 
     expect(report.issues.map((issue) => issue.code)).toEqual(expect.arrayContaining(["address_mismatch", "duplicate_assignment"]));
-    expect(report.issues.some((issue) => issue.code === "missing_assignment")).toBe(false);
+    expect(report.countedUsage).toBe(1);
     expect(after).toEqual(before);
-    expect(JSON.stringify(report)).not.toContain("must-not-be-output");
+    expect(JSON.stringify(report)).not.toContain("token-Current");
     repo.db.close();
   });
 
-  it("reports a missing assignment and does not apply provider alias equivalence", () => {
+  it("detects a missing mirror for a complete counted runtime connection", () => {
     const repo = freshRepo({ name: "Missing assignment" });
     const organizationId = repo.listOrganizations()[0].id;
-    repo.saveMailConnection(organizationId, { address: "plus+tag@gmail.com", clientId: "client", refreshToken: "token" });
+    repo.saveMailConnection(organizationId, {
+      ...credentials("plus+tag@gmail.com"), lifecycleState: "connected",
+    });
+    repo.db.prepare("DELETE FROM organization_mailbox_connections WHERE organization_id=?").run(organizationId);
 
-    const report = inspectMailboxInvariants(repo.db, organizationId);
-    expect(report.issues).toEqual([{ code: "missing_assignment", detail: "Runtime mailbox plus+tag@gmail.com has no active billing assignment." }]);
+    expect(inspectMailboxInvariants(repo.db, organizationId).issues).toEqual([
+      { code: "missing_assignment", detail: "Counted runtime mailbox plus+tag@gmail.com has no active billing assignment." },
+    ]);
     repo.db.close();
   });
 
-  it("reports active assignments as stale for a disabled or absent runtime connection", () => {
-    const repo = freshRepo({ name: "Stale assignment" });
+  it("treats pause as a held slot and verifies its active billing mirror", () => {
+    const repo = freshRepo({ name: "Paused assignment" });
     const organizationId = repo.listOrganizations()[0].id;
-    repo.saveMailConnection(organizationId, { address: "paused@example.test", clientId: "client", refreshToken: "token", disabled: "1" });
-    repo.db.prepare(`INSERT INTO organization_mailbox_connections (organization_id,mailbox_address,active)
-      VALUES (?, 'paused@example.test',1)`).run(organizationId);
+    transitionMailboxConnection(repo, organizationId, "connect", credentials("paused@example.test"));
+    transitionMailboxConnection(repo, organizationId, "pause", { actor: "admin" });
 
-    expect(inspectMailboxInvariants(repo.db, organizationId).issues[0].code).toBe("stale_assignment");
+    const report = inspectMailboxInvariants(repo.db, organizationId);
+    expect(report.lifecycleState).toBe("connected");
+    expect(report.countedUsage).toBe(1);
+    expect(report.issues).toEqual([]);
     repo.db.close();
   });
 });
