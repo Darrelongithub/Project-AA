@@ -1136,6 +1136,10 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
   const templates = repo.listTemplates(c.user.organization_id ?? 1)
 ;
   const outbox = repo.queuedOutbox(a.id);
+  // A pending delivery attempt means the mailbox outcome is unknown: the UI
+  // must stop staff from blindly resending until it is reconciled.
+  const deliveryHold = repo.pendingDeliveryAttemptFor(a.id, a.organization_id ?? c.user.organization_id ?? 1);
+  const canRecordOutcome = c.repo.hasPermission(c.user.id, "record_outcome");
   // "INTERNAL — DO NOT AUTO-SEND" boilerplate never reaches the UI; staff see
   // the suggested reply (if any) and whether the draft is held for approval.
   const draftView = outbox ? displayDraft(outbox.body) : null;
@@ -1468,6 +1472,15 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
       <p class="small muted">${draftView && draftView.held
         ? "The system is holding this reply pending your review — there is no suggested text yet, so write the response below."
         : "The system prepared this reply but did not send it — approve, edit, or discard."}</p>
+      ${deliveryHold ? `<div class="flash err" style="position:static;margin:0 0 10px" id="delivery-hold">
+        <b>The last send attempt has an unknown outcome — it may already have been sent.</b>
+        <div class="small" style="margin:4px 0 8px">Attempt #${deliveryHold.id} · ${esc(deliveryHold.to_address || a.email_address)} · “${esc(deliveryHold.subject || outbox.subject)}” · ${esc(fmtDate(deliveryHold.updated_at))}${deliveryHold.error_code ? ` · ${esc(deliveryHold.error_code)}` : ""}.
+        Check the mailbox’s sent folder, then record what actually happened. Nothing is resent until this is resolved${canRecordOutcome ? "" : " (an officer with the “Record outcome” permission must record it)"}.</div>
+        ${canRecordOutcome ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
+          <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="accepted"><button class="btn ghost">Mark as sent (delivered)</button></form>
+          <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="rejected"><button class="btn ghost danger">Mark as not sent (safe to retry)</button></form>
+        </div>` : ""}
+      </div>` : ""}
       <details style="margin:6px 0 10px"><summary class="small" style="cursor:pointer;font-weight:700">Preview draft</summary>
         <div class="resp-preview" style="margin-top:8px"><b>${esc(outbox.subject)}</b>\n\n${esc(draftView ? draftView.text : outbox.body)}</div>
       </details>
@@ -1483,6 +1496,15 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
           <button class="btn ghost danger" name="decision" value="discard" onclick="return confirm('Discard this draft?')">Discard</button>
         </div>
       </form>
+    </div>` : ""}
+
+    ${!outbox && deliveryHold ? `<div class="ops-card draft-card" id="delivery-hold">
+      <h2>Send outcome unknown <span class="heldnote">may already be sent</span></h2>
+      <p class="small">Attempt #${deliveryHold.id} · ${esc(deliveryHold.to_address)} · “${esc(deliveryHold.subject)}” · ${esc(fmtDate(deliveryHold.updated_at))}${deliveryHold.error_code ? ` · ${esc(deliveryHold.error_code)}` : ""}. The provider did not confirm or refuse this send. Check the mailbox’s sent folder, then record what actually happened. Nothing is resent until this is resolved${canRecordOutcome ? "" : " (an officer with the “Record outcome” permission must record it)"}.</p>
+      ${canRecordOutcome ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
+        <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="accepted"><button class="btn ghost">Mark as sent (delivered)</button></form>
+        <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="rejected"><button class="btn ghost danger">Mark as not sent (safe to retry)</button></form>
+      </div>` : ""}
     </div>` : ""}
 
     <div class="ops-card">
@@ -4551,6 +4573,8 @@ function securityEventLabel(event: string): string {
     send_failed: "Outbound send failed",
     email_not_delivered: "Email was not delivered",
     followup_send_failed: "Follow-up send failed",
+    delivery_outcome_uncertain: "Send outcome unknown — held for review",
+    delivery_attempt_reconciled: "Delivery outcome recorded by staff",
     gmail_sync_failed: "Gmail sync failed",
     gmail_test_failed: "Gmail test failed",
     gemini_test_failed: "Gemini test failed",

@@ -346,6 +346,31 @@ When finished: disconnect Gmail in the console first; revoke the OAuth grant; de
 
 ## Latest verification record
 
+### Delivery-intent ledger and ambiguous-send review — delivered 2026-12-15
+
+| Gate | Result |
+| --- | --- |
+| TypeScript | `npx tsc --noEmit` — pass. |
+| Full Vitest | **136 files, 1171 passed, 2 skipped** (the two pre-existing Chromium skips), including 13 new tests in `test/delivery-ledger.test.ts`. |
+
+Release-matrix gate "Delivery intent/attempt ledger and ambiguous-send review"
+no longer rests on "Local outbox is not exactly-once": every outbound send path
+(staff template, draft approval, send-pack, both compose routes, pipeline
+auto-send, follow-up rungs) writes a `delivery_attempts` intent row BEFORE the
+provider call, keyed by a stable idempotency key. Acceptance records the
+provider ids; definitive refusal releases the send for a retry under a derived
+key; acceptance-unknown (timeout/network/5xx) is `held_ambiguous` — the draft
+claim is kept, a case-wide hold blocks every other send path, and staff holding
+"Record outcome" resolve the attempt via `POST
+/case/:id/delivery-attempt/:attemptId/resolve` (audit
+`delivery_attempt_reconciled`). Acceptance-unknown is never retried
+automatically and an accepted reconciliation never resends. The case page shows
+the hold and its reconcile actions. Details and deliberate gaps (no automatic
+stale-attempt reconciliation, Message-ID is not provider idempotency,
+`delivery_attempts` excluded from workspace export and retention archive shapes,
+live-provider evidence still Blocked) are in
+[`docs/delivery-ledger-handoff.md`](docs/delivery-ledger-handoff.md).
+
 ### Carried blocking items from earlier sessions — BASE-1 and the `/theme` CSRF note
 
 These two are **not webhook items** and are recorded here so they cannot be read as part of, or buried under, the Phase 18 ledger. **Status: both closed — fixed and pinned by tests. Nothing in this pair is open, and no blocking follow-up is owed.** The earlier contradiction between the two notes is resolved; the notes below supersede it.

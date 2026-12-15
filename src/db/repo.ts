@@ -34,6 +34,7 @@ import type {
   CaseOutcome,
   AttachmentSet,
   Permission,
+  DeliveryAttemptRow,
 } from "../types";
 import { PERMISSIONS } from "../types";
 import type { WorkflowRule } from "../rules/workflow";
@@ -1514,6 +1515,7 @@ export class Repo {
        LEFT JOIN staff_users s ON s.username = al.actor COLLATE NOCASE
        WHERE al.event IN (
            'send_failed', 'email_not_delivered', 'followup_send_failed',
+           'delivery_outcome_uncertain', 'delivery_attempt_reconciled',
            'gmail_sync_failed', 'gmail_test_failed', 'gemini_test_failed', 'server_error', 'process_crash'
          )
          AND (
@@ -3419,6 +3421,126 @@ export class Repo {
     this.db.prepare("DELETE FROM outbox WHERE id = ?").run(id);
   }
 
+  // ── Delivery intent ledger ───────────────────────────────────────────────
+  // Every outbound send through the mailbox records its intent BEFORE the
+  // provider call and its outcome after. When the outcome is unknown (the
+  // provider timed out or 5xx'd) the attempt is `held_ambiguous` until a
+  // human checks the sent folder and reconciles it. Nothing is ever resent
+  // while an unresolved attempt exists for the case.
+
+  /**
+   * Write the intent row. Throws if the idempotency key already exists —
+   * that is the point: a repeated logical send (double-click, retried job)
+   * must not create a second attempt, let alone a second email.
+   */
+  recordDeliveryIntent(i: {
+    organization_id: number;
+    applicant_id: number;
+    outbox_id?: number | null;
+    idempotency_key: string;
+    to_address: string;
+    subject: string;
+    actor_kind: string;
+    actor_ref?: string;
+  }): number {
+    const owner = this.requireOrganizationId(i.organization_id, "recordDeliveryIntent");
+    const res = this.db
+      .prepare(`INSERT INTO delivery_attempts
+        (organization_id, applicant_id, outbox_id, idempotency_key, state, to_address, subject, actor_kind, actor_ref)
+        VALUES (?, ?, ?, ?, 'intent_recorded', ?, ?, ?, ?)`)
+      .run(owner, i.applicant_id, i.outbox_id ?? null, i.idempotency_key, i.to_address, i.subject, i.actor_kind, i.actor_ref ?? "");
+    return Number(res.lastInsertRowid);
+  }
+
+  markProviderAccepted(id: number, providerMessageId: string | null, providerThreadId: string | null): void {
+    this.db
+      .prepare(`UPDATE delivery_attempts
+        SET state = 'provider_accepted', provider_message_id = ?, provider_thread_id = ?,
+            error_code = NULL, ambiguous = 0, updated_at = datetime('now')
+        WHERE id = ?`)
+      .run(providerMessageId, providerThreadId, id);
+  }
+
+  markProviderRejected(id: number, errorCode: string | null): void {
+    this.db
+      .prepare(`UPDATE delivery_attempts
+        SET state = 'provider_rejected', error_code = ?, ambiguous = 0, updated_at = datetime('now')
+        WHERE id = ?`)
+      .run(errorCode, id);
+  }
+
+  markHeldAmbiguous(id: number, errorCode: string | null): void {
+    this.db
+      .prepare(`UPDATE delivery_attempts
+        SET state = 'held_ambiguous', error_code = ?, ambiguous = 1, updated_at = datetime('now')
+        WHERE id = ?`)
+      .run(errorCode, id);
+  }
+
+  /**
+   * Human reconciliation of a held attempt: they checked the mailbox and
+   * know whether the mail went out. Only held attempts can be reconciled,
+   * and only once — the WHERE clause is the gate.
+   */
+  reconcileDeliveryAttempt(id: number, organizationId: number, resolution: "accepted" | "rejected"): boolean {
+    const owner = this.requireOrganizationId(organizationId, "reconcileDeliveryAttempt");
+    // Both unresolved states are reconcilable: `held_ambiguous` (provider
+    // timeout/5xx) and `intent_recorded` (the process died mid-send). The
+    // WHERE clause is the gate: resolved attempts cannot be re-resolved.
+    const res = this.db
+      .prepare(`UPDATE delivery_attempts
+        SET state = ?, ambiguous = 0, updated_at = datetime('now')
+        WHERE id = ? AND organization_id = ? AND state IN ('held_ambiguous','intent_recorded')`)
+      .run(resolution === "accepted" ? "provider_accepted" : "provider_rejected", id, owner);
+    return res.changes > 0;
+  }
+
+  getDeliveryAttempt(id: number, organizationId: number): DeliveryAttemptRow | undefined {
+    const owner = this.requireOrganizationId(organizationId, "getDeliveryAttempt");
+    return this.db
+      .prepare("SELECT * FROM delivery_attempts WHERE id = ? AND organization_id = ?")
+      .get(id, owner) as DeliveryAttemptRow | undefined;
+  }
+
+  getDeliveryAttemptByKey(idempotencyKey: string, organizationId: number): DeliveryAttemptRow | undefined {
+    const owner = this.requireOrganizationId(organizationId, "getDeliveryAttemptByKey");
+    return this.db
+      .prepare("SELECT * FROM delivery_attempts WHERE idempotency_key = ? AND organization_id = ?")
+      .get(idempotencyKey, owner) as DeliveryAttemptRow | undefined;
+  }
+
+  /**
+   * Every attempt belonging to one LOGICAL send: the base key plus any retry
+   * suffixes the ledger derived (`key:2`, `key:3`…). Uses a prefix compare via
+   * substr (not LIKE) so keys containing `%`/`_` cannot over-match.
+   */
+  deliveryAttemptsByKey(idempotencyKey: string, organizationId: number): DeliveryAttemptRow[] {
+    const owner = this.requireOrganizationId(organizationId, "deliveryAttemptsByKey");
+    const prefix = `${idempotencyKey}:`;
+    return this.db
+      .prepare(`SELECT * FROM delivery_attempts
+        WHERE organization_id = ? AND (idempotency_key = ? OR substr(idempotency_key, 1, ?) = ?)
+        ORDER BY id ASC`)
+      .all(owner, idempotencyKey, prefix.length, prefix) as DeliveryAttemptRow[];
+  }
+
+  /** Unresolved outcome for this case (held or crashed mid-send), oldest first. */
+  pendingDeliveryAttemptFor(applicantId: number, organizationId: number): DeliveryAttemptRow | undefined {
+    const owner = this.requireOrganizationId(organizationId, "pendingDeliveryAttemptFor");
+    return this.db
+      .prepare(`SELECT * FROM delivery_attempts
+        WHERE applicant_id = ? AND organization_id = ? AND state IN ('held_ambiguous','intent_recorded')
+        ORDER BY id ASC LIMIT 1`)
+      .get(applicantId, owner) as DeliveryAttemptRow | undefined;
+  }
+
+  listDeliveryAttemptsForApplicant(applicantId: number, organizationId: number): DeliveryAttemptRow[] {
+    const owner = this.requireOrganizationId(organizationId, "listDeliveryAttemptsForApplicant");
+    return this.db
+      .prepare("SELECT * FROM delivery_attempts WHERE applicant_id = ? AND organization_id = ? ORDER BY id DESC")
+      .all(applicantId, owner) as DeliveryAttemptRow[];
+  }
+
   /**
    * Applicants who received an enquiry-style incoming email today (one SQL
    * query — the case page must not do one query per applicant).
@@ -4181,7 +4303,7 @@ export class Repo {
         // but retention must remove them with the original case as well.
         this.db.prepare("DELETE FROM gemini_cache WHERE sha256=?").run(`org:${organizationId}:${sha256}`);
       }
-      for (const t of ["documents", "inbound_attachments", "flags", "emails", "notes", "tasks", "decision_logs", "status_history", "audit_log", "outbox", "applicant_threads", "notifications", "evaluations", "webhook_claims"]) {
+      for (const t of ["documents", "inbound_attachments", "flags", "emails", "notes", "tasks", "decision_logs", "status_history", "audit_log", "outbox", "applicant_threads", "notifications", "evaluations", "webhook_claims", "delivery_attempts"]) {
         this.db.prepare(`DELETE FROM ${t} WHERE applicant_id = ?`).run(applicantId);
       }
       // The delivery log is kept, but disowned: it is the record that a call

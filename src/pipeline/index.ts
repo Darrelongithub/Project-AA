@@ -54,6 +54,7 @@ import { LIFECYCLE_LABELS } from "../types";
 import { log, logField } from "../util/log";
 import { intakeHotwordsFor } from "../config";
 import { senderDeliversFor, type PipelineContext } from "./adapters";
+import { deliverWithLedger } from "../delivery/ledger";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 
@@ -1180,6 +1181,7 @@ async function processEmailInner(
   // human handles it (v3 reliability requirement).
   let autoSent = false;
   let autoSendUnavailable = false;
+  let autoSendUncertain = false;
   // A rule that answers with "draft", "approve" or "hold" means exactly that:
   // the pipeline never escalates it to a send, whatever the gates say. Only
   // "send" (or legacy non-rule automation) may reach the wire.
@@ -1232,32 +1234,90 @@ async function processEmailInner(
         lifecycleAfter = "awaiting_review";
         log(`pipeline: reply held as a draft; mail is NOT connected for ${applicantNow.ref_number}`, "warn");
       } else {
-        await adapters.sender.send(applicantNow.email_address, draft.subject, draft.body, email.threadId, extras, organizationId);
-        repo.insertEmail({
-          applicant_id: applicant.id,
-          message_id: `${email.id}:auto-reply`,
-          thread_id: email.threadId,
-          direction: "out",
-          from_addr: "",
-          to_addr: applicantNow.email_address,
+        // Delivery-intent ledger: the intent row is written BEFORE the
+        // provider call. Acceptance-unknown outcomes are held for a human —
+        // never retried, never recorded as sent.
+        const key = `auto:${organizationId}:${email.id}`;
+        const outcome = await deliverWithLedger({
+          repo,
+          sender: adapters.sender,
+          organizationId,
+          applicantId: applicant.id,
+          to: applicantNow.email_address,
           subject: draft.subject,
           body: draft.body,
-          category: null,
-          auto: 1,
-          at: new Date().toISOString(),
-          attachments: (extras.attachments ?? []).map((f) => f.filename),
+          threadId: email.threadId,
+          extras,
+          actorKind: "system",
+          actorRef: "system",
+          idempotencyKey: key,
         });
-        repo.addOutbox({
-          applicant_id: applicant.id,
-          to_address: applicantNow.email_address,
-          subject: draft.subject,
-          body: draft.body,
-          mode: "auto",
-          template_key: draft.templateKey ?? "",
-        });
-        repo.audit(applicant.id, "system", "email_sent_auto", `${autoKind ?? templateKey}: "${draft.subject}"`);
-        log(`pipeline: auto-sent [${autoKind ?? templateKey}] to ${logField(applicantNow.email_address, 254)}`);
-        autoSent = true;
+        if (outcome.status === "sent") {
+          repo.insertEmail({
+            applicant_id: applicant.id,
+            message_id: `${email.id}:auto-reply`,
+            thread_id: email.threadId,
+            direction: "out",
+            from_addr: "",
+            to_addr: applicantNow.email_address,
+            subject: draft.subject,
+            body: draft.body,
+            category: null,
+            auto: 1,
+            at: new Date().toISOString(),
+            attachments: (extras.attachments ?? []).map((f) => f.filename),
+          });
+          repo.addOutbox({
+            applicant_id: applicant.id,
+            to_address: applicantNow.email_address,
+            subject: draft.subject,
+            body: draft.body,
+            mode: "auto",
+            template_key: draft.templateKey ?? "",
+          });
+          repo.audit(applicant.id, "system", "email_sent_auto", `${autoKind ?? templateKey}: "${draft.subject}"`);
+          log(`pipeline: auto-sent [${autoKind ?? templateKey}] to ${logField(applicantNow.email_address, 254)}`);
+          autoSent = true;
+        } else if (outcome.status === "ambiguous" || (outcome.status === "blocked" && outcome.reason === "unresolved")) {
+          const detail = outcome.status === "ambiguous"
+            ? `(${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`
+            : `(#${outcome.attempt?.id ?? "?"} is still unresolved)`;
+          // Acceptance-unknown (or an unresolved prior attempt for this case):
+          // the message may already be on the wire. Hold the reply for a human,
+          // record the attempt as held_ambiguous and never retry automatically.
+          repo.audit(applicant.id, "system", "delivery_outcome_uncertain",
+            `auto-send [${autoKind ?? templateKey}] outcome unknown ${detail}`);
+          repo.addOutbox({
+            applicant_id: applicant.id,
+            to_address: applicantNow.email_address,
+            subject: draft.subject,
+            body: draft.body,
+            mode: "queued",
+            template_key: draft.templateKey ?? "",
+            needs_approval: draftNeedsApproval ? 1 : 0,
+          });
+          repo.notify("review_needed", `${applicantNow.ref_number}: automated send outcome is unknown — check the mailbox before resending`, applicant.id);
+          log(`pipeline: auto-send outcome unknown for ${applicantNow.ref_number} → held for review`, "warn");
+          queueForHuman = true;
+          autoSendUncertain = true;
+          autoKind = null;
+        } else {
+          const failedMessage = outcome.status === "rejected" ? outcome.message : "an earlier attempt with this key already has a recorded outcome";
+          repo.audit(applicant.id, "system", "send_failed", `auto-send [${autoKind ?? templateKey}] failed: ${failedMessage}`);
+          repo.addOutbox({
+            applicant_id: applicant.id,
+            to_address: applicantNow.email_address,
+            subject: draft.subject,
+            body: draft.body,
+            mode: "queued",
+            template_key: draft.templateKey ?? "",
+            needs_approval: draftNeedsApproval ? 1 : 0,
+          });
+          repo.notify("review_needed", `${applicantNow.ref_number}: automated send failed — reply needs manual attention`, applicant.id);
+          log(`pipeline: auto-send failed for ${applicantNow.ref_number} → queued for human`, "warn");
+          queueForHuman = true;
+          autoKind = null;
+        }
       }
     } catch (e) {
       repo.audit(applicant.id, "system", "send_failed", `auto-send [${autoKind ?? templateKey}] failed: ${(e as Error).message}`);
@@ -1324,6 +1384,8 @@ async function processEmailInner(
       ? `${enquiryOnly ? "general enquiry" : category.replace(/_/g, " ")} — staff response required`
       : autoSendUnavailable
         ? "mail is not connected — automated reply saved as a draft, not delivered"
+      : autoSendUncertain
+        ? "automated send outcome unknown — check the mailbox before resending"
       : heldForQualification && !heldForApproval
       ? "case not fully evidenced — suggested reply held for staff (an exception may still apply)"
       : heldForApproval

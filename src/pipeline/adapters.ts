@@ -14,6 +14,7 @@ import { GeminiProviderExecutor } from "../ai/providers/gemini";
 import { GroqProviderExecutor } from "../ai/providers/groq";
 import { providerPolicyApproved } from "../ai/provider-policy";
 import { GatewayVisionAdapter, makeGatewayCategoryLabeler } from "../ai/adapters";
+import type { SendResult } from "../ingestion/gmailClient";
 
 export { MockVisionAdapter };
 import { makeHeuristicWatcher } from "../watcher";
@@ -30,6 +31,10 @@ export interface SendExtras {
   signatureText?: string;
   attachments?: Array<{ filename: string; mimeType: string; content: Buffer }>;
   banner?: { mime: string; base64: string } | null;
+  /** Optional RFC 5322 Message-ID. Deliberately NOT a provider idempotency
+   *  key: Gmail does not deduplicate on it, so it is evidence of what was
+   *  attempted, never a guarantee that a retry cannot duplicate. */
+  messageId?: string;
   /** Organization sender identity (PPR P1-5) — applied to the MIME headers. */
   fromName?: string | null;
   fromAddress?: string | null;
@@ -46,7 +51,7 @@ export interface EmailSender {
    * cannot honour a tenant must say so via `deliversFor` rather than silently
    * using another organization's credentials.
    */
-  send(to: string, subject: string, body: string, threadId: string, extras: SendExtras | undefined, organizationId: number): Promise<void>;
+  send(to: string, subject: string, body: string, threadId: string, extras: SendExtras | undefined, organizationId: number): Promise<SendResult>;
   /**
    * Does this sender put mail on the wire FOR THAT ORGANIZATION? Read as
    * "not delivering" unless it is exactly `true`: a sender that cannot say for
@@ -73,7 +78,7 @@ export class MockSender implements EmailSender {
    *  delivers for, it delivers for every organization. A test that needs a
    *  per-organization answer uses `OrganizationRoutedSender`. */
   deliversFor(_organizationId: number): boolean { return this.delivers; }
-  async send(to: string, subject: string, body: string, threadId: string, extras: SendExtras | undefined, organizationId: number): Promise<void> {
+  async send(to: string, subject: string, body: string, threadId: string, extras: SendExtras | undefined, organizationId: number): Promise<SendResult> {
     this.sent.push({
       to, subject, body, threadId,
       attachments: (extras?.attachments ?? []).map((a) => a.filename),
@@ -83,6 +88,7 @@ export class MockSender implements EmailSender {
       fromAddress: extras?.fromAddress ?? null,
       organizationId,
     });
+    return { providerMessageId: `mock-${this.sent.length}`, providerThreadId: threadId || null };
   }
 }
 

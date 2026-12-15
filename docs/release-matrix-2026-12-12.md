@@ -8,7 +8,7 @@
 | Mailbox lifecycle authority / billing registry agreement | Incomplete | Runtime connection and billing assignment remain separate. Invariant CLI is read-only. Do not enable paid mailbox enforcement until owner and Agent2 approve semantics. |
 | Gmail profile, scope and refresh-token completeness verification | Blocked | Not established by current contract; operator/engineering must implement and verify using controlled account. |
 | Durable sync leases/checkpoints and restart-safe bounded retry | Blocked | Not evidenced in current contract. |
-| Delivery intent/attempt ledger and ambiguous-send review | Blocked | Local outbox is not exactly-once; do not blindly retry acceptance-unknown results. |
+| Delivery intent/attempt ledger and ambiguous-send review | Implemented locally; live gate still Blocked | `delivery_attempts` ledger (intent before dispatch, provider ids on acceptance, `held_ambiguous` for acceptance-unknown, human reconcile via `POST /case/:id/delivery-attempt/:attemptId/resolve`). Automated evidence: `test/delivery-ledger.test.ts` (local sandbox, no live provider). Live gate still requires controlled-account evidence (procedure step 6) and an approved reconciliation workflow for production. |
 | Agent1 runtime contract integration | Pending | Exact Agent1 branch SHA/reviewed merge not supplied. |
 | Agent2 metering/payment integration | Pending | Exact Agent2 SHA and measured workload evidence not supplied. |
 | Full tests, typecheck, build, compiled boot on this candidate | Not run in this turn | Run in CI/release candidate and attach logs. Historical passing focused tests are not a fresh run. |
