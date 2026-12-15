@@ -94,6 +94,16 @@ decrementing `user_version` does not reverse a migration. Purge
 `ai_deferred_inputs` on rollback because the old build does not understand its
 retention rule. No production migration was performed.
 
+## Release coordination and explicit gaps (reviewed 2026-12-12)
+
+The runtime grant and billing assignment are still separate stores. Current callers do not establish one authoritative lifecycle operation across credentials save, OAuth callback, test, sync/backfill, environment adoption, disconnect and address replacement. `getPlanUsage` currently counts active billing assignment rows; this is not evidence that each row represents a usable, scope-verified grant. Do not enable paid mailbox enforcement on this basis.
+
+Proposed semantics for owner/Agent2 decision only: a usable, connected authorization counts until explicit disconnect; a transient provider failure or organization suspension does not free a slot. Still requires explicit policy for incomplete credentials, missing required scope, explicit pause/disabled state, address replacement, token revocation and reconnect. No authorization may be inferred from a legacy row or another organization. A rejected callback must not create a grant; address replacement must not silently leave two billable active assignments. Environment adoption must be tenant-explicit and transactional with any assignment once a policy is approved.
+
+The invariant command remains read-only. There is no authorized reconciliation command, backup/audit/rollback workflow, sync lease guarantee or delivery-intent ledger evidenced here. Do not perform manual table edits as reconciliation. A dry-run/authorized reconciliation needs conflicts-to-hold, operator authorization, backup, audit record, transaction/idempotency and rollback before use; diagnostic output must never trigger customer financial changes.
+
+See [release matrix and controlled acceptance protocol](release-matrix-2026-12-12.md). Agent1/Agent2 reviewed SHAs were not available for this candidate; no merge is represented here.
+
 ## Remaining verification
 
 Agent 1 added real Chromium browser flows with a clearly labelled FAKE
