@@ -1,11 +1,11 @@
 # Agent 1 completion package — implemented scope and evidence
 
-**Date:** 2026-12-12 UTC.  
-**Branch:** `arena/bdd520c1-project-aa` (status `active`).  
-**Baseline reviewed:** `8fa7ab63e8e4e0ce5d61e22937861b01782d0958` (`origin/main` after `git fetch origin main`).  
-**First contract commit:** `9dc6081` — `docs/agent-1-contract.md` (APIs, errors, permissions, schema changes and dated source/license/version ledger).  
-**Implementation commit:** `cb3795a` — code, tests, owned docs and dependency updates.  
-**Pull request:** [#32](https://github.com/Darrelongithub/Project-AA/pull/32) from `arena/bdd520c1-project-aa` to `main`; opened, not merged. This document is a follow-up documentation commit on the same branch.
+- **Date:** 2026-12-12 UTC.
+- **Branch:** `arena/bdd520c1-project-aa` (status `active`).
+- **Baseline reviewed:** `8fa7ab63e8e4e0ce5d61e22937861b01782d0958` (`origin/main` after `git fetch origin main`).
+- **First contract commit:** `9dc6081` — `docs/agent-1-contract.md` (APIs, errors, permissions, schema changes and dated source/license/version ledger).
+- **Implementation commit:** `cb3795a` — code, tests, owned docs and dependency updates.
+- **Pull request:** [#32](https://github.com/Darrelongithub/Project-AA/pull/32) from `arena/bdd520c1-project-aa` to `main`.
 
 This branch is **not a public-launch-ready claim**. No live Groq/Gemini call, live spend, external send, production database migration or deployment was performed. No Agent 2 pricing/allowance/capacity decision or Agent 3 mailbox/delivery acceptance decision was recorded; the sections below are mergeable boundaries and real usage hooks, not fabricated agreement.
 

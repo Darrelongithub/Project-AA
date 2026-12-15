@@ -1,10 +1,10 @@
 # Agent 1 runtime contract — implemented scope
 
-**Status:** implemented Agent 1 runtime contract and handoff boundaries; not a launch approval.  
-**Reviewed:** 2026-12-12.  
-**Baseline:** `8fa7ab63e8e4e0ce5d61e22937861b01782d0958` (`origin/main` after `git fetch origin main` on 2026-12-12).  
-**Working branch:** `arena/bdd520c1-project-aa`.  
-**Owned docs:** `docs/ai-runtime-contract.md`, `docs/agent-1-contract.md`, and the provider/source ledger in this file. Agent 2 owns credit/payment business rules, pricing/allowances, customer usage and capacity benchmarks. Agent 3 owns mailbox lifecycle/health, Gmail sender/delivery safety, release integration and customer trust surfaces. Shared `src/web/server.ts`, `src/db/db.ts`, `src/db/ai-schema.ts` and `src/db/repo.ts` edits are additive and narrow; this contract does not overwrite another owner's rules.
+- **Status:** implemented Agent 1 runtime contract and handoff boundaries; not a launch approval.
+- **Reviewed:** 2026-12-12.
+- **Baseline:** `8fa7ab63e8e4e0ce5d61e22937861b01782d0958` (`origin/main` after `git fetch origin main` on 2026-12-12).
+- **Working branch:** `arena/bdd520c1-project-aa`.
+- **Owned docs:** `docs/ai-runtime-contract.md`, `docs/agent-1-contract.md`, and the provider/source ledger in this file. Agent 2 owns credit/payment business rules, pricing/allowances, customer usage and capacity benchmarks. Agent 3 owns mailbox lifecycle/health, Gmail sender/delivery safety, release integration and customer trust surfaces. Shared `src/web/server.ts`, `src/db/db.ts`, `src/db/ai-schema.ts` and `src/db/repo.ts` edits are additive and narrow; this contract does not overwrite another owner's rules.
 
 ## 1. Baseline findings against the actual code
 
