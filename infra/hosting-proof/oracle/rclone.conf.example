@@ -1,0 +1,10 @@
+# Secret-free example for OCI instance-principal auth. Owner fills namespace,
+# compartment OCID and home region; no API key is stored in this file.
+# The instance must belong to an OCI dynamic group with least-privilege
+# Object Storage access to a dedicated backup bucket/prefix.
+[oci]
+type = oracleobjectstorage
+provider = instance_principal_auth
+namespace =
+compartment =
+region =

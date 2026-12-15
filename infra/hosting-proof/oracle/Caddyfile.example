@@ -1,0 +1,7 @@
+# Optional: only if the owner already controls a stable hostname.
+# Replace ars.example.invalid; do not publish until the owner authorizes it.
+ars.example.invalid {
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:8080
+  header Strict-Transport-Security "max-age=31536000"
+}

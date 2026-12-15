@@ -1,0 +1,21 @@
+[Unit]
+Description=ARS encrypted retention archive (owner opt-in)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ars
+Group=ars
+WorkingDirectory=/opt/ars/app
+EnvironmentFile=/etc/ars/ars.env
+Environment=PATH=/opt/ars/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=TMPDIR=/opt/ars/runtime
+ExecStart=/opt/ars/node/bin/node /opt/ars/app/dist/src/cli/retain.js
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ars/data /opt/ars/runtime
+StandardOutput=journal
+StandardError=journal

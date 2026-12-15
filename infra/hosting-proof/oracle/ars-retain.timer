@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily ARS retention archive (UTC; enable only after owner approval)
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=ars-retain.service
+
+[Install]
+WantedBy=timers.target
