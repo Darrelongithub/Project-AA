@@ -1,0 +1,228 @@
+{
+  "schema": "ars-hosting-proof-v1",
+  "started": "2026-12-15T15:16:03.640Z",
+  "synthetic": true,
+  "node": "v22.24.0",
+  "arch": "x64",
+  "platform": "linux",
+  "osRelease": "6.1.158+",
+  "cpuCount": 2,
+  "totalMemoryMiB": 3940,
+  "checks": [
+    {
+      "name": "better-sqlite3",
+      "status": "PASS",
+      "ms": 13,
+      "version": "3.49.2"
+    },
+    {
+      "name": "sharp",
+      "status": "PASS",
+      "ms": 165,
+      "version": "0.35.5",
+      "libvips": "8.18.7"
+    },
+    {
+      "name": "@napi-rs/canvas",
+      "status": "PASS",
+      "ms": 14,
+      "loaded": true
+    },
+    {
+      "name": "tesseract.js",
+      "status": "PASS",
+      "ms": 29,
+      "model": "tessdata/eng.traineddata.gz",
+      "modelBytes": 2952873
+    },
+    {
+      "name": "pdfjs-dist bridge",
+      "status": "PASS",
+      "ms": 86,
+      "loaded": true
+    },
+    {
+      "name": "canvas",
+      "status": "PASS",
+      "ms": 9,
+      "version": "3.2.3",
+      "cairo": "1.18.2",
+      "pango": "1.54.0",
+      "jpeg": null,
+      "gif": null,
+      "rsvg": null
+    },
+    {
+      "name": "native PDF text layer",
+      "status": "PASS",
+      "ms": 110,
+      "method": "pdf_text",
+      "pages": 1,
+      "textMatched": true,
+      "bytes": 1437
+    },
+    {
+      "name": "PNG local OCR",
+      "status": "PASS",
+      "ms": 2074,
+      "method": "ocr",
+      "source": "image_ocr",
+      "textMatched": true,
+      "bytes": 39271
+    },
+    {
+      "name": "scanned PDF embedded OCR (PNG)",
+      "status": "PASS",
+      "ms": 438,
+      "method": "ocr",
+      "source": "embedded_ocr",
+      "embeddedImages": 2,
+      "bytes": 44483
+    },
+    {
+      "name": "JPEG local OCR",
+      "status": "PASS",
+      "ms": 1260,
+      "method": "ocr",
+      "source": "image_ocr",
+      "textMatched": true,
+      "bytes": 56369
+    },
+    {
+      "name": "scanned PDF embedded OCR (JPEG)",
+      "status": "PASS",
+      "ms": 381,
+      "method": "ocr",
+      "source": "embedded_ocr",
+      "embeddedImages": 1,
+      "kind": "jpeg",
+      "bytes": 57649
+    },
+    {
+      "name": "vector PDF fixture (no text or image)",
+      "status": "PASS",
+      "ms": 70,
+      "pages": 1,
+      "embeddedImages": 0,
+      "textLayer": false,
+      "bytes": 49772
+    },
+    {
+      "name": "PDF full-page raster + OCR",
+      "status": "FAIL",
+      "ms": 839,
+      "error": "application raster is blank: no nonwhite pixels (see PDF.js Path2D compatibility); extractAttachment method=none, source=none"
+    },
+    {
+      "name": "reference PDF raster + OCR (@napi-rs/canvas; not application path)",
+      "status": "PASS",
+      "ms": 998,
+      "referenceOnly": true,
+      "applicationPath": false,
+      "width": 1309,
+      "height": 1852,
+      "textMatched": true,
+      "bytes": 85543
+    },
+    {
+      "name": "compiled HTTP boot + auth + private attachment",
+      "status": "PASS",
+      "ms": 501,
+      "health": 200,
+      "login": 200,
+      "anonymousAttachment": 302,
+      "ownerAttachment": 200,
+      "otherTenant": 404,
+      "restoreDrillGuards": true
+    },
+    {
+      "name": "encrypted online backup (local only)",
+      "status": "PASS",
+      "ms": 127,
+      "encrypted": true,
+      "offsite": false,
+      "retention": true,
+      "backupMode": "0600",
+      "directoryMode": "0700",
+      "bytes": 929792
+    },
+    {
+      "name": "restore refuses an active database",
+      "status": "PASS",
+      "ms": 110,
+      "exit": 1,
+      "activeTargetNotOverwritten": true
+    },
+    {
+      "name": "encrypted backup restore into isolated target",
+      "status": "PASS",
+      "ms": 150,
+      "integrity": "ok",
+      "journal": "wal",
+      "schema": 4,
+      "case": true,
+      "attachment": true,
+      "queue": 0
+    },
+    {
+      "name": "server lifetime + SIGTERM drain",
+      "status": "PASS",
+      "ms": 2229,
+      "aliveAfterMs": 2200,
+      "exit": 0,
+      "graceful": true
+    },
+    {
+      "name": "restart persistence",
+      "status": "PASS",
+      "ms": 492,
+      "integrity": "ok",
+      "journal": "wal",
+      "schema": 4,
+      "case": true,
+      "attachment": true,
+      "queue": 0,
+      "health": 200,
+      "sessionSurvived": true,
+      "privateBytesSurvived": true
+    },
+    {
+      "name": "standalone AI worker --once (disabled)",
+      "status": "PASS",
+      "ms": 306,
+      "exit": 0,
+      "elapsedMs": 306,
+      "idle": true,
+      "persistent": false
+    },
+    {
+      "name": "standalone AI worker without --once (disabled)",
+      "status": "PASS",
+      "ms": 219,
+      "exit": 0,
+      "elapsedMs": 219,
+      "idle": true,
+      "persistent": false
+    },
+    {
+      "name": "synthetic CPU/memory/disk (not capacity)",
+      "status": "PASS",
+      "cpuHashedMiB": 128,
+      "cpuWallMs": 114,
+      "cpuUserMs": 114,
+      "cpuSystemMs": 0,
+      "rssStartMiB": 285,
+      "rssEndMiB": 301,
+      "maxRssMiB": 378,
+      "diskWriteMiB": 16,
+      "diskWriteFsyncMs": 18,
+      "diskReadMs": 10,
+      "fsAvailableGiB": 17.29
+    }
+  ],
+  "finished": "2026-12-15T15:16:14.771Z",
+  "summary": {
+    "pass": 22,
+    "fail": 1
+  }
+}

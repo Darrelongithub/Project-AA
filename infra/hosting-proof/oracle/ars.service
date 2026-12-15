@@ -1,0 +1,30 @@
+[Unit]
+Description=ARS staff console and in-process schedulers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ars
+Group=ars
+WorkingDirectory=/opt/ars/app
+EnvironmentFile=/etc/ars/ars.env
+Environment=PATH=/opt/ars/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=TMPDIR=/opt/ars/runtime
+ExecStart=/opt/ars/node/bin/node /opt/ars/app/dist/src/cli/serve.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ars/data /opt/ars/backups /opt/ars/logs /opt/ars/runtime /opt/ars/app/tessdata
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
