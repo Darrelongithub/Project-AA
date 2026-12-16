@@ -172,6 +172,7 @@ jobs:
       - name: Packaged smoke — sign-in page, sign-in, second-account isolation (screenshots)
         shell: pwsh
         run: |
+          Invoke-RestMethod http://127.0.0.1:18080/healthz | ConvertTo-Json
           $pkg = Get-AppxPackage | Where-Object { $_.Name -eq "LOCALPROOF.ARSAutomatedReplySystem" } | Select-Object -First 1
           $exe = Join-Path $pkg.InstallLocation "ars-desktop.exe"
           $outDir = "$env:RUNNER_TEMP\ars-ui-proof"
@@ -196,7 +197,7 @@ jobs:
             # artefacts are the primary record, annotations are readable
             # through the checks API when raw logs are unavailable.
             foreach ($f in @("$outDir\smoke-login-page.json", "$outDir\smoke-signin-isolation.json")) {
-              if (Test-Path $f) { Write-Output "::error title=ARS smoke $f::$(Get-Content $f -Raw)" }
+              if (Test-Path $f) { Write-Output "::error title=ARS smoke $f::$(((Get-Content $f -Raw) -replace '\s+', ' '))" }
             }
             throw "packaged UI smoke failed (see JSON artefacts)"
           }
