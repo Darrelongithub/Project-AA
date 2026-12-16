@@ -6,60 +6,22 @@
  * JPX/CCITT/JBIG2 filters), we RENDER each page ourselves with pdf.js and
  * hand the rendered PNGs to Tesseract — no external tools needed.
  *
- * Rendering engine: pdfjs-dist (already a dependency) + node-canvas as the
- * canvas implementation. Sharp/libvips has no PDF loader and Ghostscript is
- * not available on this box, so this is the local, dependency-free path.
+ * Rendering engine: pdfjs-dist (already a dependency) + @napi-rs/canvas.
+ * Sharp/libvips has no PDF loader and Ghostscript is not available on this box,
+ * so this is the local path.
  *
  * Hard limits protect the worker from pathological files: a page cap, a
  * per-page pixel cap, and an overall time budget.
  */
-import type { Canvas, CanvasRenderingContext2D } from "canvas";
+import type { Canvas, SKRSContext2D } from "@napi-rs/canvas";
 import { envInt, envNum } from "../util/envnum";
 import { log, logField } from "../util/log";
 
 import { openPdfDocument } from "./pdfOptions";
 
-/** pdf.js uses DOMMatrix on some rendering paths; give Node a minimal one. */
-if (typeof (globalThis as any).DOMMatrix === "undefined") {
-  (globalThis as any).DOMMatrix = class DOMMatrix {
-    a = 1; b = 0; c = 0; d = 1; e = 0; f = 0;
-    constructor(init?: number[] | string) {
-      if (Array.isArray(init) && init.length === 6) {
-        [this.a, this.b, this.c, this.d, this.e, this.f] = init;
-      }
-    }
-    get is2D(): boolean { return true; }
-    translate(x = 0, y = 0): any {
-      return new (this.constructor as any)([this.a, this.b, this.c, this.d, this.e + x, this.f + y]);
-    }
-    scale(sx = 1, sy = sx): any {
-      return new (this.constructor as any)([this.a * sx, this.b * sx, this.c * sy, this.d * sy, this.e, this.f]);
-    }
-    multiply(o: any): any {
-      return new (this.constructor as any)([
-        this.a * o.a + this.c * o.b, this.b * o.a + this.d * o.b,
-        this.a * o.c + this.c * o.d, this.b * o.c + this.d * o.d,
-        this.a * o.e + this.c * o.f + this.e, this.b * o.e + this.d * o.f + this.f,
-      ]);
-    }
-    inverse(): any {
-      const det = this.a * this.d - this.b * this.c;
-      if (!det) return new (this.constructor as any)();
-      return new (this.constructor as any)([
-        this.d / det, -this.b / det, -this.c / det, this.a / det,
-        (this.c * this.f - this.d * this.e) / det, (this.b * this.e - this.a * this.f) / det,
-      ]);
-    }
-    transformPoint(p: { x: number; y: number }): { x: number; y: number; z: number; w: number } {
-      return {
-        x: this.a * p.x + this.c * p.y + this.e,
-        y: this.b * p.x + this.d * p.y + this.f,
-        z: 0,
-        w: 1,
-      };
-    }
-  };
-}
+// pdf.js's legacy Node build installs @napi-rs/canvas's native DOMMatrix and
+// Path2D polyfills when it loads. Do not shadow them with a partial substitute:
+// the canvas factory below deliberately uses that same implementation.
 
 export interface RasterPage {
   pageNumber: number;
@@ -110,24 +72,25 @@ export async function rasterizePdf(
   onPage?: (page: RasterPage) => Promise<void> | void
 ): Promise<RasterReport> {
   // Canvas is only needed for the full-page PDF fallback. Keep it lazy so
-  // mock mode, native-text PDFs and image OCR can run on installations that
-  // intentionally omit the optional native canvas build.
+  // native-text PDFs and image OCR do not load the renderer unnecessarily.
+  // pdf.js also uses @napi-rs/canvas for its DOMMatrix/Path2D polyfills; using
+  // one implementation here keeps the factory context and native paths aligned.
   // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { createCanvas } = require("canvas");
+  const { createCanvas } = require("@napi-rs/canvas");
   const o = { ...RASTER_DEFAULTS, ...opts };
   const started = Date.now();
   const report: RasterReport = { rendered: 0, skipped: 0, overCap: 0, timedOut: false };
 
   const canvasFactory = {
-    create(width: number, height: number): { canvas: Canvas; context: CanvasRenderingContext2D } {
+    create(width: number, height: number): { canvas: Canvas; context: SKRSContext2D } {
       const canvas = createCanvas(width, height);
       return { canvas, context: canvas.getContext("2d") };
     },
-    reset(c: { canvas: Canvas; context: CanvasRenderingContext2D }, width: number, height: number): void {
+    reset(c: { canvas: Canvas; context: SKRSContext2D }, width: number, height: number): void {
       c.canvas.width = width;
       c.canvas.height = height;
     },
-    destroy(c: { canvas: Canvas; context: CanvasRenderingContext2D }): void {
+    destroy(c: { canvas: Canvas; context: SKRSContext2D }): void {
       c.canvas.width = 0;
       c.canvas.height = 0;
     },
