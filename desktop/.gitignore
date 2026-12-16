@@ -1,0 +1,9 @@
+node_modules/
+dist/
+release/
+build/Package.appxmanifest
+build-default.json
+evidence-local/
+*.pfx
+*.cer
+devcert.*

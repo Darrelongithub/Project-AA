@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>ARS — backend address needs attention</title>
+<style>
+  body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#100c18;color:#f3eef8;display:grid;place-items:center;min-height:100vh}
+  .card{background:#1b1428;border:1px solid #3b2a5e;border-radius:16px;max-width:520px;padding:32px;margin:24px}
+  h1{font-size:22px;margin:0 0 12px} p{line-height:1.55;color:#cfc4de}
+  .btn{background:#7147aa;color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;cursor:pointer;margin:6px 6px 0 0}
+  label{display:block;margin:20px 0 6px;color:#cfc4de} input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #3b2a5e;background:#100c18;color:#f3eef8}
+  .small{font-size:13px;color:#9d8fb5} .err{color:#ffb4ab}
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>The backend address needs attention</h1>
+  <p id="reason">No backend address is set.</p>
+  <p>Type the address of the ARS service below. It should look like <b>https://…</b> for a hosted service, or <b>http://localhost:8080</b> for a copy running on this computer. Then press Save.</p>
+  <label for="backend">Backend address</label>
+  <input id="backend" type="text" autocomplete="off" spellcheck="false">
+  <p><button class="btn" id="save">Save and connect</button></p>
+  <p class="err" id="saveError"></p>
+  <p class="small" id="meta"></p>
+</main>
+<script>
+  const params = new URLSearchParams(location.search);
+  if (params.get('reason')) document.getElementById('reason').textContent = params.get('reason');
+  document.getElementById('backend').value = params.get('current') || '';
+  document.getElementById('meta').textContent = 'Address source: ' + (params.get('source') || 'unknown') + '. The saved address is kept only on this computer.';
+  document.getElementById('save').addEventListener('click', async () => {
+    const res = await window.arsDesktop.saveBackend(document.getElementById('backend').value);
+    if (res && !res.ok) document.getElementById('saveError').textContent = res.reason || 'That address could not be saved.';
+  });
+</script>
+</body>
+</html>

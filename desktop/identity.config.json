@@ -1,0 +1,24 @@
+{
+  "$comment": "SINGLE source of MSIX identity for the ARS desktop shell. Read by desktop/electron-builder.config.cjs and desktop/scripts/*. Do not copy identity values anywhere else; change them here only.",
+  "status": "PLACEHOLDER — NOT VERIFIED — NOT FOR STORE SUBMISSION",
+  "verified": false,
+  "verification": {
+    "confirmedBy": null,
+    "confirmedAt": null,
+    "source": null,
+    "note": "Step-0 gate: the owner must confirm Name / Publisher / PublisherDisplayName character-for-character against Partner Center > product > Product identity and record the confirmation source/date here before any value below the 'ownerTranscribedUnverified' block is used for a Store build. Until then every artefact is labelled NOT FOR STORE SUBMISSION."
+  },
+  "placeholder": {
+    "identityName": "LOCALPROOF.ARSAutomatedReplySystem",
+    "publisher": "CN=ARS Local Proof (Placeholder)",
+    "publisherDisplayName": "LOCAL PROOF ONLY — NOT FOR STORE SUBMISSION",
+    "displayName": "ARS Automated Reply System (Local Proof)",
+    "applicationId": "ARSAutomatedReplySystem"
+  },
+  "ownerTranscribedUnverified": {
+    "name": "Darrel.ARSAutomatedReplySystem",
+    "publisher": "CN=0268096C-C06C-4C53-AC4C-6E36D07EED21",
+    "publisherDisplayName": "Darrel",
+    "note": "Owner-transcribed, UNVERIFIED. Do not build a Store package with these values until the Step-0 confirmation above is recorded. A mismatch or ambiguity means STOP and report (see docs/windows-desktop.md)."
+  }
+}
