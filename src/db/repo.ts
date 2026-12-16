@@ -309,6 +309,18 @@ function isAllCaseTypes(s: string[] | null | undefined): boolean { return Boolea
 /** An explicit empty scope = deliberately no access. */
 function isNoAccess(s: string[] | null | undefined): boolean { return Boolean(s && s.length === 0 && !isAllCaseTypes(s)); }
 
+/**
+ * An `intent_recorded` row younger than this may still be a LIVE send: the
+ * provider call is in flight right now, not crashed. Only a settled
+ * `held_ambiguous` outcome (the provider already answered) or an intent row
+ * old enough to be a crash remnant may be reconciled by a human — resolving
+ * a live row would release the draft claim and let a second dispatch race
+ * the first. Mirrors the 10-minute stale-claim window on outbox drafts.
+ */
+export const DELIVERY_INTENT_RECONCILE_AFTER_SECONDS = 600;
+const RECONCILABLE_ATTEMPT_STATE_SQL =
+  `(state = 'held_ambiguous' OR (state = 'intent_recorded' AND updated_at <= datetime('now', '-${DELIVERY_INTENT_RECONCILE_AFTER_SECONDS} seconds')))`;
+
 export class Repo {
   constructor(public db: Database) {}
 
@@ -3564,12 +3576,17 @@ export class Repo {
     return Number(res.lastInsertRowid);
   }
 
+  // The wire-outcome marks only ever move a row OUT of `intent_recorded`,
+  // and never past a terminal state: once a human has reconciled the attempt
+  // ("one attempt, one resolution"), a late provider answer must not flip
+  // their verdict — a hung send that completes after a reconciliation stays
+  // exactly what the officer recorded.
   markProviderAccepted(id: number, providerMessageId: string | null, providerThreadId: string | null): void {
     this.db
       .prepare(`UPDATE delivery_attempts
         SET state = 'provider_accepted', provider_message_id = ?, provider_thread_id = ?,
             error_code = NULL, ambiguous = 0, updated_at = datetime('now')
-        WHERE id = ?`)
+        WHERE id = ? AND state = 'intent_recorded'`)
       .run(providerMessageId, providerThreadId, id);
   }
 
@@ -3577,7 +3594,7 @@ export class Repo {
     this.db
       .prepare(`UPDATE delivery_attempts
         SET state = 'provider_rejected', error_code = ?, ambiguous = 0, updated_at = datetime('now')
-        WHERE id = ?`)
+        WHERE id = ? AND state = 'intent_recorded'`)
       .run(errorCode, id);
   }
 
@@ -3585,26 +3602,39 @@ export class Repo {
     this.db
       .prepare(`UPDATE delivery_attempts
         SET state = 'held_ambiguous', error_code = ?, ambiguous = 1, updated_at = datetime('now')
-        WHERE id = ?`)
+        WHERE id = ? AND state = 'intent_recorded'`)
       .run(errorCode, id);
   }
 
   /**
    * Human reconciliation of a held attempt: they checked the mailbox and
-   * know whether the mail went out. Only held attempts can be reconciled,
-   * and only once — the WHERE clause is the gate.
+   * know whether the mail went out. Only reconcilable attempts can be
+   * reconciled, and only once — the WHERE clause is the gate.
+   *
+   * `held_ambiguous` means the provider already answered (unknown outcome):
+   * reconcilable immediately. `intent_recorded` may be a LIVE send in this
+   * very process, so it only becomes reconcilable once it is old enough to
+   * be a crash remnant (DELIVERY_INTENT_RECONCILE_AFTER_SECONDS).
    */
   reconcileDeliveryAttempt(id: number, organizationId: number, resolution: "accepted" | "rejected"): boolean {
     const owner = this.requireOrganizationId(organizationId, "reconcileDeliveryAttempt");
-    // Both unresolved states are reconcilable: `held_ambiguous` (provider
-    // timeout/5xx) and `intent_recorded` (the process died mid-send). The
-    // WHERE clause is the gate: resolved attempts cannot be re-resolved.
     const res = this.db
       .prepare(`UPDATE delivery_attempts
         SET state = ?, ambiguous = 0, updated_at = datetime('now')
-        WHERE id = ? AND organization_id = ? AND state IN ('held_ambiguous','intent_recorded')`)
+        WHERE id = ? AND organization_id = ? AND ${RECONCILABLE_ATTEMPT_STATE_SQL}`)
       .run(resolution === "accepted" ? "provider_accepted" : "provider_rejected", id, owner);
     return res.changes > 0;
+  }
+
+  /** May this attempt be reconciled right now? (Same rule as the update gate;
+   *  the case page uses it to hide the resolve controls on a live send.) */
+  deliveryAttemptReconcilable(id: number, organizationId: number): boolean {
+    const owner = this.requireOrganizationId(organizationId, "deliveryAttemptReconcilable");
+    const row = this.db
+      .prepare(`SELECT 1 FROM delivery_attempts
+        WHERE id = ? AND organization_id = ? AND ${RECONCILABLE_ATTEMPT_STATE_SQL} LIMIT 1`)
+      .get(id, owner);
+    return row !== undefined;
   }
 
   getDeliveryAttempt(id: number, organizationId: number): DeliveryAttemptRow | undefined {
@@ -4395,6 +4425,11 @@ export class Repo {
         status_history: this.statusHistory(applicantId),
         decision_logs: this.decisionLogs(applicantId),
         audit: this.auditForApplicant(applicantId),
+        // The delivery-attempt ledger outlives the case in the archive too:
+        // a held_ambiguous attempt is the ONLY record that a possibly-sent
+        // email ever left the building (no outbound emails row exists for
+        // it), so retention must preserve it alongside the audit trail.
+        delivery_attempts: this.listDeliveryAttemptsForApplicant(applicantId, applicant.organization_id ?? 1),
       };
       writeArchive(record);
       this.deleteApplicantFull(applicantId);

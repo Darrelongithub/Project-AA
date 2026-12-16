@@ -45,6 +45,14 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
   const enforcement = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   for (const a of due) {
     const organizationId = a.organization_id ?? 1;
+    // A suspended workspace sends nothing. The sweep runs without a request
+    // context, so the web suspension guard never sees it — skip BEFORE the
+    // rung claim, so the ladder resumes exactly where it stopped once the
+    // workspace is active again.
+    if (repo.isOrganizationSuspended(organizationId)) {
+      log(`followups: ${a.ref_number} skipped — organization #${organizationId} is suspended`, "warn");
+      continue;
+    }
     // The reminder ladder is the ORGANIZATION's own cadence: one customer
     // pulling its ladder tighter must not re-time another customer's reminders.
     const ladder = ladderDays(repo, organizationId);
@@ -125,9 +133,13 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
           } else {
             const extras: SendExtras = { organizationId, banner: emailBanner(repo, organizationId), attachments: [], ...organizationSender(repo, organizationId) };
             try {
-              // Delivery-intent ledger, keyed by the rung: a re-run of the same
-              // rung (even in another process) can never put two reminders on
-              // the wire, and an acceptance-unknown outcome stays HELD.
+              // Delivery-intent ledger, keyed by the rung WITHIN its ladder
+              // cycle (the arm date): a re-run of the same rung in the same
+              // cycle — even in another process — can never put two reminders
+              // on the wire, while a re-armed ladder (the applicant replied
+              // and the cycle restarted) is a NEW logical reminder and must
+              // not be blocked by the previous cycle's accepted attempt.
+              const cycle = a.followup_base_at ?? "0";
               const outcome = await deliverWithLedger({
                 repo,
                 sender: ctx.adapters.sender,
@@ -140,12 +152,58 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
                 extras,
                 actorKind: "system",
                 actorRef: "system",
-                idempotencyKey: `followup:${organizationId}:${a.id}:rung-${rung}`,
+                idempotencyKey: `followup:${organizationId}:${a.id}:base-${cycle}:rung-${rung}`,
               });
               if (outcome.status === "sent") {
+                // The reminder joins the case's outbound history like every
+                // other send path — without this row the sent reminder is
+                // invisible in Correspondence and the mail window.
+                repo.insertEmail({
+                  applicant_id: a.id,
+                  message_id: `followup:${organizationId}:${a.id}:base-${cycle}:rung-${rung}`,
+                  thread_id: a.thread_id,
+                  direction: "out",
+                  from_addr: "",
+                  to_addr: a.email_address,
+                  subject,
+                  body: rendered.body,
+                  category: null,
+                  auto: 1,
+                  at: new Date().toISOString(),
+                  attachments: [],
+                });
                 repo.addOutbox({ applicant_id: a.id, to_address: a.email_address, subject, body: rendered.body, mode: "auto", template_key: "missing_documents" });
                 repo.audit(a.id, "system", "followup_sent", `rung ${rung}/${ladder.length - 1} reminder sent (${subject})`);
                 log(`followups: ${a.ref_number} rung ${rung} reminder sent`);
+              } else if (outcome.status === "blocked" && outcome.reason === "already_delivered") {
+                // The ledger already recorded this rung as delivered — a
+                // repeated sweep for the same cycle. Not a failure: no draft
+                // (a queued draft would be a duplicate waiting to happen) and
+                // no "send failed" alarm. Heal the outbound history row if
+                // the first run crashed before writing it.
+                const reminderKey = `followup:${organizationId}:${a.id}:base-${cycle}:rung-${rung}`;
+                const hasEmailRow = repo.db
+                  .prepare("SELECT 1 FROM emails WHERE applicant_id = ? AND message_id = ?")
+                  .get(a.id, reminderKey);
+                if (!hasEmailRow) {
+                  repo.insertEmail({
+                    applicant_id: a.id,
+                    message_id: reminderKey,
+                    thread_id: a.thread_id,
+                    direction: "out",
+                    from_addr: "",
+                    to_addr: a.email_address,
+                    subject,
+                    body: rendered.body,
+                    category: null,
+                    auto: 1,
+                    at: new Date().toISOString(),
+                    attachments: [],
+                  });
+                }
+                repo.audit(a.id, "system", "followup_sent",
+                  `rung ${rung}/${ladder.length - 1} reminder already recorded as delivered (attempt #${outcome.attempt?.id ?? "?"}) — not resent`);
+                log(`followups: ${a.ref_number} rung ${rung} already delivered — not resent`);
               } else if (outcome.status === "ambiguous" || (outcome.status === "blocked" && outcome.reason === "unresolved")) {
                 const detail = outcome.status === "ambiguous"
                   ? `(${outcome.attempt.error_code ?? "ambiguous"}): ${outcome.message}`

@@ -1161,6 +1161,13 @@ export function createApp(deps: WebDeps): Express {
     if (!attempt || attempt.applicant_id !== id) {
       return res.status(404).send("Delivery attempt not found.");
     }
+    // A fresh `intent_recorded` row may be a LIVE send in this very process —
+    // reconciling it would release the draft claim and let a second dispatch
+    // race the first (and a late provider answer would overwrite the verdict).
+    // Only settled outcomes, or rows old enough to be crash remnants, pass.
+    if (attempt.state === "intent_recorded" && !repo.deliveryAttemptReconcilable(attemptId, orgId)) {
+      return res.redirect(backToCase(id, "That send is still in progress — wait for the provider to answer (or for the attempt to time out) before recording an outcome."));
+    }
     if (!repo.reconcileDeliveryAttempt(attemptId, orgId, resolution)) {
       return res.redirect(backToCase(id, "That delivery attempt is already resolved — refresh the page."));
     }
@@ -1341,6 +1348,13 @@ export function createApp(deps: WebDeps): Express {
     }
     const tpl = repo.getTemplate("docs_request", organizationId(req));
     if (!tpl) return res.redirect(backToCase(id, "Template missing — nothing sent."));
+    // Double-click protection (same 5 s window as /case/:id/send): the pack
+    // key is minted fresh per request, so a double-submit would otherwise be
+    // two logical sends. Checked before any pack/audit work so a repeat click
+    // leaves no side effects at all.
+    if (!sendGuardOk(`${req.staff!.id}:pack:${a.id}:${kind}`)) {
+      return res.redirect(backToCase(id, "Duplicate send ignored — that attachment set was just sent."));
+    }
     const rendered = renderTemplate(tpl.subject, tpl.body, {
       ref: a.ref_number,
       institution: instName(req),
@@ -1594,7 +1608,12 @@ export function createApp(deps: WebDeps): Express {
     const id = Number(raw);
     if (!Number.isFinite(id)) return null;
     const a = repo.getApplicant(id);
-    if (!a || !repo.applicantVisibleTo(req.staff!, a)) return "refused";
+    if (!a) return null;
+    // Realm guard, same order as the /case/:id choke point: a cross-realm
+    // case is indistinguishable from one that does not exist — it is never
+    // shown in the composer and never accepted on send.
+    if (!sameRealm(req, a)) return null;
+    if (!repo.applicantVisibleTo(req.staff!, a)) return "refused";
     return a;
   };
 
@@ -1637,6 +1656,12 @@ export function createApp(deps: WebDeps): Express {
         applicant: a, templateKey: tpl?.key, subject, body,
         error: "Both a subject and a message are needed before this can be sent.",
       }));
+    }
+    // Double-click protection, same 5 s window as /case/:id/send: this path
+    // mints a fresh idempotency key per request, so without a guard two
+    // clicks are two logical sends and the ledger cannot tell them apart.
+    if (!sendGuardOk(`${req.staff!.id}:compose:${a.id}:${tplKey}:${subject}`)) {
+      return res.redirect(backToCase(a.id, "Duplicate send ignored — that reply was just sent."));
     }
     const pack = packForTemplate(tpl?.attach_pack, a.id, req.staff!.username);
     const incompletePack = incompletePackMessage(pack);
@@ -1709,6 +1734,11 @@ export function createApp(deps: WebDeps): Express {
     if (!subject || !body) {
       const rendered = renderFor(a, subject || tpl.subject, body || tpl.body);
       return res.send(composePage(c(req), a, tpl, rendered, "Both a subject and a body are needed before this can be sent."));
+    }
+    // Double-click protection (see /compose): a fresh key per request needs
+    // an explicit guard or a double-submit is two sends.
+    if (!sendGuardOk(`${req.staff!.id}:casecompose:${a.id}:${tplKey}:${subject}`)) {
+      return res.redirect(backToCase(a.id, "Duplicate send ignored — that reply was just sent."));
     }
     const pack = packForTemplate(tpl.attach_pack, a.id, req.staff!.username);
     const incompletePack = incompletePackMessage(pack);
@@ -4177,6 +4207,9 @@ export function createApp(deps: WebDeps): Express {
       decision_logs: caseScopedRows("decision_logs"),
       evaluations: caseScopedRows("evaluations"),
       outbox: caseScopedRows("outbox"),
+      // The delivery-intent ledger is operational evidence (was this mail
+      // actually sent?) — it must survive export like the audit trail does.
+      delivery_attempts: caseScopedRows("delivery_attempts"),
       audit: caseScopedRows("audit_log"),
       billing: {
         subscription: billingSubscription ?? null,
