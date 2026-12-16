@@ -30,7 +30,7 @@ import { classifyDocumentType } from "./classify";
 import { extractFields } from "./fields";
 import { isGoodText, assessTextQuality, thresholdsFor } from "./quality";
 import { pdfRead, PDF_MAX_PAGES } from "./pdfText";
-import { extractPdfImages } from "./pdfImages";
+import { countPdfImageXObjects, extractPdfImages, MAX_EMBEDDED_PDF_IMAGES, pdfContainsImageXObjects } from "./pdfImages";
 import { rasterizePdf, preprocessImage, RASTER_DEFAULTS } from "./rasterize";
 import type { VisionAdapter } from "./gemini";
 import { VisionUnavailableError } from "./gemini";
@@ -47,7 +47,7 @@ export interface ExtractDeps {
 }
 
 /** Bump when extraction routing, thresholds, parsers, or prompts change materially. */
-export const EXTRACTION_CONFIG_VERSION = "extraction-chain-v1";
+export const EXTRACTION_CONFIG_VERSION = "extraction-chain-v2";
 
 interface ExtractionTelemetry {
   pageCount: number | null;
@@ -148,6 +148,14 @@ export function computeConfidence(input: ConfidenceInput): ConfidenceVerdict {
     // and the one that can hallucinate fields. It earns trust only after a
     // human confirms — so it can never auto-pass on its own.
     reasons.push("vision-model reading held below the auto-pass line pending human confirmation");
+    score = 74;
+  }
+  if ((input.method === "ocr" || input.method === "pdf_raster") && score > 74) {
+    // OCR is inherently degraded evidence: plausible-looking character
+    // recognition errors can still satisfy lexical and field-presence
+    // heuristics. Keep all OCR-derived documents in human review rather than
+    // letting a false-positive quality check auto-advance a case.
+    reasons.push("OCR-derived reading held below the auto-pass line pending human confirmation");
     score = 74;
   }
   const confidence: Confidence = score >= MIN_AUTO_PASS_SCORE ? "high" : score >= 45 ? "medium" : "low";
@@ -253,8 +261,10 @@ async function extractAttachmentInternal(
   // fail the quality gate. One call per attachment, ever.
   let visionError: VisionUnavailableError | null = null;
   let visionTried = false;
+  let safeImageForVision: Buffer | null = null;
+  let unsafeImageInput = false;
   const runVision = async (): Promise<ExtractionResult | null> => {
-    if (!deps.vision || visionTried) return null;
+    if (!deps.vision || visionTried || unsafeImageInput) return null;
     visionTried = true;
     let v: Awaited<ReturnType<VisionAdapter["extractDocument"]>> = null;
     try {
@@ -262,7 +272,8 @@ async function extractAttachmentInternal(
       const inferredMime = ext
         ? ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "tif" || ext === "tiff" ? "image/tiff" : `image/${ext}`
         : att.mimeType;
-      const visionAttachment = /^image\//i.test(att.mimeType) ? att : { ...att, mimeType: inferredMime };
+      const safeImage = safeImageForVision ? { ...att, mimeType: "image/png", content: safeImageForVision } : null;
+      const visionAttachment = safeImage ?? (/^image\//i.test(att.mimeType) ? att : { ...att, mimeType: inferredMime });
       v = await deps.vision.extractDocument(visionAttachment, { organizationId: deps.organizationId ?? 1 });
     } catch (e) {
       if (e instanceof VisionUnavailableError) visionError = e;
@@ -312,8 +323,7 @@ async function extractAttachmentInternal(
     // ── Inspect first: WHY a PDF fails matters ───────────────────────────
     const { text: rawText, inspection } = await pdfRead(att.content);
     telemetry.pageCount = inspection.numPages;
-    telemetry.pagesProcessed = inspection.status === "empty" ? 0
-      : inspection.status === "ok" ? Math.min(inspection.numPages, PDF_MAX_PAGES) : null;
+    telemetry.pagesProcessed = inspection.status === "empty" ? 0 : null;
     if (inspection.status === "encrypted") {
       log(`extraction: ${fileTag} is password-protected`, "warn");
       return unreadable(
@@ -351,18 +361,38 @@ async function extractAttachmentInternal(
       : undefined;
     if (truncNote) log(`extraction: ${fileTag} — ${logField(truncNote)}`, "warn");
 
+    // Embedded-image probing is bounded by a small sentinel count so we can
+    // tell when the OCR tier would otherwise silently skip later pages.
+    let embeddedImages: ReturnType<typeof extractPdfImages> | null = null;
+    const getEmbeddedImages = () => embeddedImages ??= extractPdfImages(att.content, MAX_EMBEDDED_PDF_IMAGES + 1);
+
     // ── Tier 1: embedded text layer ──────────────────────────────────────
     if (rawText) {
       const t1Type = classifyDocumentType(rawText);
       if (isGoodText(rawText, t1Type)) {
-        log(`extraction: ${fileTag} → embedded text layer (high confidence)`);
-        return { ...finish(att.filename, rawText, "pdf_text", "high", truncNote, Boolean(truncNote)), sha256 };
+        telemetry.pagesProcessed = Math.min(inspection.numPages, PDF_MAX_PAGES);
+        const notes = truncNote ? [truncNote] : [];
+        // Native text extraction does not include text drawn into image
+        // XObjects. Keep the readable layer, but do not treat a mixed PDF as
+        // complete evidence without a reviewer checking those images.
+        if (pdfContainsImageXObjects(att.content)) {
+          notes.push("The PDF also contains embedded images not covered by its native text layer.");
+        }
+        const note = notes.length ? notes.join(" ") : undefined;
+        log(`extraction: ${fileTag} → embedded text layer${note ? " (partial; human review required)" : " (high confidence)"}`);
+        return { ...finish(att.filename, rawText, "pdf_text", "high", note, notes.length > 0), sha256 };
       }
     }
 
     // ── Tier 2: OCR on embedded images ───────────────────────────────────
     if (deps.ocr) {
-      const images = extractPdfImages(att.content);
+      const discovered = getEmbeddedImages();
+      const images = discovered.slice(0, MAX_EMBEDDED_PDF_IMAGES);
+      const imageObjectCount = countPdfImageXObjects(att.content);
+      const imageCoverageComplete = discovered.length <= MAX_EMBEDDED_PDF_IMAGES
+        && images.length === inspection.numPages
+        && images.length === imageObjectCount;
+      telemetry.pagesProcessed = imageCoverageComplete ? images.length : null;
       const parts: string[] = [];
       for (const img of images) {
         const t = await deps.ocr(img.buffer, img.kind === "jpeg" ? "jpg" : "png");
@@ -371,7 +401,11 @@ async function extractAttachmentInternal(
       const joined = parts.join("\n");
       if (joined && isGoodText(joined, classifyDocumentType(joined))) {
         log(`extraction: ${fileTag} → Tesseract OCR on embedded images`);
-        return { ...finish(att.filename, joined, "ocr", "medium", truncNote, Boolean(truncNote)), sha256 };
+        const notes = truncNote ? [truncNote] : [];
+        if (!imageCoverageComplete) {
+          notes.push("Embedded images could not be mapped to every PDF page; later or additional page content may be unread.");
+        }
+        return { ...finish(att.filename, joined, "ocr", "medium", notes.length ? notes.join(" ") : undefined, notes.length > 0), sha256 };
       }
       if (images.length === 0) {
         log(`extraction: ${fileTag} → no usable embedded images found for OCR`);
@@ -417,29 +451,26 @@ async function extractAttachmentInternal(
       }
     }
   } else if (isImage) {
-    // Image attachments (photos of documents) try local OCR first. EXIF
-    // rotation and contrast normalisation help with sideways/low-light shots;
-    // Gemini is reached below only when OCR misses the quality gate.
-    if (deps.ocr) {
-      const prep = await preprocessImage(att.content);
-      // Try the EXIF-corrected, contrast-normalised image first. If a
-      // decoder/preprocessor produced a bad result, retry the original bytes
-      // rather than declaring a phone photo unreadable. This matters for
-      // screenshots and low-light images where normalisation can remove
-      // coloured text.
-      const candidates: Buffer[] = [];
-      for (const candidate of [prep, att.content]) {
-        if (candidate && !candidates.some((seen) => seen.equals(candidate))) candidates.push(candidate);
-      }
-      for (const candidate of candidates) {
-        const t = await deps.ocr(candidate, "png");
-        if (t && isGoodText(t, classifyDocumentType(t))) {
-          log(`extraction: ${fileTag} → Tesseract OCR on image (medium confidence)`);
-          const screenshotNote = /screen\s?shot|screen\s?capture|screencap/i.test(att.filename)
-            ? "This looks like a screenshot. Where possible, please send the official document as a PDF or a photo of the paper original."
-            : undefined;
-          return { ...finish(att.filename, t, "ocr", "medium", screenshotNote), sha256 };
-        }
+    // Validate and normalise image attachments before local OCR or vision.
+    // EXIF rotation and contrast normalisation help with sideways/low-light
+    // shots; unvalidated raw image bytes never reach either OCR path.
+    const prep = await preprocessImage(att.content);
+    if (!prep) {
+      // A malformed or over-limit image must not bypass local validation by
+      // going raw to either Tesseract or the vision adapter.
+      unsafeImageInput = true;
+      telemetry.pagesProcessed = 0;
+    } else {
+      safeImageForVision = prep;
+    }
+    if (deps.ocr && prep) {
+      const t = await deps.ocr(prep, "png");
+      if (t && isGoodText(t, classifyDocumentType(t))) {
+        log(`extraction: ${fileTag} → Tesseract OCR on image (medium confidence)`);
+        const screenshotNote = /screen\s?shot|screen\s?capture|screencap/i.test(att.filename)
+          ? "This looks like a screenshot. Where possible, please send the official document as a PDF or a photo of the paper original."
+          : undefined;
+        return { ...finish(att.filename, t, "ocr", "medium", screenshotNote), sha256 };
       }
     }
   }

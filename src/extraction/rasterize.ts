@@ -17,7 +17,7 @@ import type { Canvas, SKRSContext2D } from "@napi-rs/canvas";
 import { envInt, envNum } from "../util/envnum";
 import { log, logField } from "../util/log";
 
-import { openPdfDocument } from "./pdfOptions";
+import { openPdfDocument, PDF_PARSE_TIMEOUT_MS, PdfTimeoutError, promiseWithTimeout } from "./pdfOptions";
 
 // pdf.js's legacy Node build installs @napi-rs/canvas's native DOMMatrix and
 // Path2D polyfills when it loads. Do not shadow them with a partial substitute:
@@ -52,6 +52,8 @@ export interface RasterOptions {
   /** Overall render time budget in ms. */
   timeoutMs?: number;
 }
+
+export const MAX_IMAGE_INPUT_PIXELS = 16_000_000;
 
 export const RASTER_DEFAULTS: Required<RasterOptions> = {
   maxPages: envInt(process.env.RASTER_MAX_PAGES, 10),
@@ -98,50 +100,59 @@ export async function rasterizePdf(
 
   // Hardened options + the parse budget live in pdfOptions; the canvas factory
   // is the only render-specific extra.
-  const { doc, close } = await openPdfDocument(new Uint8Array(buf), "render", { canvasFactory });
+  const openBudget = Math.min(PDF_PARSE_TIMEOUT_MS, Math.max(1, o.timeoutMs - (Date.now() - started)));
+  const { doc, close } = await openPdfDocument(new Uint8Array(buf), "render", { canvasFactory }, openBudget);
 
   try {
     const count = Math.min(doc.numPages, o.maxPages);
     report.overCap += Math.max(0, doc.numPages - count);
     for (let p = 1; p <= count; p++) {
-      if (Date.now() - started > o.timeoutMs) {
+      const remaining = o.timeoutMs - (Date.now() - started);
+      if (remaining <= 0) {
         report.timedOut = true;
         log(`rasterize: time budget reached after ${report.rendered} page(s)`, "warn");
         break;
       }
-      const page = await doc.getPage(p);
       try {
-        let viewport = page.getViewport({ scale: o.scale });
-        // Guard against absurd page sizes (a hostile PDF can claim 100000×…).
-        while (viewport.width * viewport.height > o.maxPixelsPerPage && viewport.scale > 0.5) {
-          viewport = page.getViewport({ scale: viewport.scale * 0.8 });
-        }
-        if (viewport.width * viewport.height > o.maxPixelsPerPage) {
-          report.skipped++;
-          log(`rasterize: page ${p} skipped — still ${Math.round(viewport.width * viewport.height / 1e6)}MP at minimum scale`, "warn");
-          continue;
-        }
+        await promiseWithTimeout((async () => {
+          const page = await doc.getPage(p);
+          try {
+            let viewport = page.getViewport({ scale: o.scale });
+            // Guard against absurd page sizes (a hostile PDF can claim 100000×…).
+            while (viewport.width * viewport.height > o.maxPixelsPerPage && viewport.scale > 0.5) {
+              viewport = page.getViewport({ scale: viewport.scale * 0.8 });
+            }
+            if (viewport.width * viewport.height > o.maxPixelsPerPage) {
+              report.skipped++;
+              log(`rasterize: page ${p} skipped — still ${Math.round(viewport.width * viewport.height / 1e6)}MP at minimum scale`, "warn");
+              return;
+            }
 
-        const { canvas, context } = canvasFactory.create(
-          Math.floor(viewport.width),
-          Math.floor(viewport.height)
-        );
-        // White background: PDFs paint on transparent by default and black
-        // text on transparent crushes to black in OCR.
-        context.fillStyle = "white";
-        context.fillRect(0, 0, canvas.width, canvas.height);
+            const { canvas, context } = canvasFactory.create(
+              Math.floor(viewport.width),
+              Math.floor(viewport.height)
+            );
+            context.fillStyle = "white";
+            context.fillRect(0, 0, canvas.width, canvas.height);
 
-        await page.render({ canvasContext: context as any, viewport, canvasFactory } as any).promise;
-        const raster: RasterPage = {
-          pageNumber: p,
-          buffer: canvas.toBuffer("image/png"),
-          width: canvas.width,
-          height: canvas.height,
-        };
-        report.rendered++;
-        if (onPage) await onPage(raster);
-      } finally {
-        page.cleanup();
+            await page.render({ canvasContext: context as any, viewport, canvasFactory } as any).promise;
+            const raster: RasterPage = {
+              pageNumber: p,
+              buffer: canvas.toBuffer("image/png"),
+              width: canvas.width,
+              height: canvas.height,
+            };
+            report.rendered++;
+            if (onPage) await onPage(raster);
+          } finally {
+            page.cleanup();
+          }
+        })(), remaining, () => new PdfTimeoutError(o.timeoutMs));
+      } catch (e) {
+        if (!(e instanceof PdfTimeoutError) && (e as any)?.name !== "PdfTimeoutError") throw e;
+        report.timedOut = true;
+        log(`rasterize: time budget reached after ${report.rendered} page(s)`, "warn");
+        break;
       }
     }
   } finally {
@@ -152,15 +163,15 @@ export async function rasterizePdf(
 
 /**
  * Pre-flight an image attachment before OCR: normalise to PNG and apply
- * EXIF rotation (phone photos routinely carry sideways ID shots). Returns
- * null when the bytes aren't a readable image — the caller keeps the
- * original bytes and lets OCR/tier-fallback decide.
+ * EXIF rotation (phone photos routinely carry sideways ID shots). A hard
+ * pixel cap is applied before OCR; null means the bytes could not be safely
+ * normalised and must not be sent to the OCR engine as a raw fallback.
  */
 export async function preprocessImage(buf: Buffer): Promise<Buffer | null> {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const sharp = require("sharp");
-    return await sharp(buf, { animated: false })
+    return await sharp(buf, { animated: false, limitInputPixels: MAX_IMAGE_INPUT_PIXELS })
       .rotate() // auto-rotate by EXIF orientation
       // Phone cameras often produce a very large, slightly blurred image.
       // Put it in a predictable OCR range, then improve local contrast and
@@ -171,10 +182,9 @@ export async function preprocessImage(buf: Buffer): Promise<Buffer | null> {
       .png()
       .toBuffer();
   } catch (e) {
-    // The caller falls back to the raw bytes; OCR decides. Logged because a
-    // systematic sharp failure (e.g. TIFF support missing) would otherwise
-    // disable preprocessing silently and forever.
-    log(`preprocessImage: sharp failed (${logField((e as Error).message)}); using original bytes`);
+    // Do not bypass the pixel/decoder checks with raw bytes. The caller skips
+    // local OCR and takes its normal human-review or vision fallback path.
+    log(`preprocessImage: sharp failed (${logField((e as Error).message)}); skipping local OCR`);
     return null;
   }
 }

@@ -14,4 +14,3 @@ export function organizationPack(repo: Repo, organizationId = 1, groups?: string
   const files = slots.filter((slot) => slot.content && slot.filename).map((slot) => ({ filename: slot.filename!, mimeType: slot.mime ?? "application/pdf", content: slot.content! }));
   return { files, issues: groups?.filter((key) => !slots.some((slot) => slot.key === key && slot.content)).map((key) => `Organization file '${key}' is empty`) ?? [] };
 }
-export function defaultEmailBanner(): null { return null; }

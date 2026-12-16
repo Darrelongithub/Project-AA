@@ -4,7 +4,7 @@
  * score of at least MIN_AUTO_PASS_SCORE (75) on every document.
  */
 import { describe, expect, it } from "vitest";
-import { readabilityScore, MIN_AUTO_PASS_SCORE } from "../src/extraction/extract";
+import { computeConfidence, readabilityScore, MIN_AUTO_PASS_SCORE } from "../src/extraction/extract";
 
 const GOOD_TEXT =
   "REPUBLIC OF KENYA MINISTRY OF EDUCATION Kenya Certificate of Secondary Education. " +
@@ -35,5 +35,21 @@ describe("readability score anchoring", () => {
   it("garbage with repeated runs is pushed down", () => {
     const garbage = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbb";
     expect(readabilityScore("medium", garbage)).toBeLessThan(75);
+  });
+
+  it("OCR-derived evidence cannot reach the auto-pass line even when fields and text look plausible", () => {
+    const text = "REPUBLIC OF KENYA NATIONAL ID NAME: QZXQWERTY ID NUMBER: 12345678 AUTHORITY: XJQPVTRK VALID UNTIL: 2040";
+    for (const method of ["ocr", "pdf_raster"] as const) {
+      const result = computeConfidence({
+        text,
+        fields: { name: "QZXQWERTY", idNumber: "12345678" },
+        docType: "id",
+        method,
+        tier: "medium",
+      });
+      expect(result.score).toBe(74);
+      expect(result.confidence).toBe("medium");
+      expect(result.reasons.join(" ")).toMatch(/human confirmation/i);
+    }
   });
 });

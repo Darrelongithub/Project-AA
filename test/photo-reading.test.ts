@@ -8,12 +8,15 @@ import { extractAttachment } from "../src/extraction/extract";
 import type { Attachment } from "../src/types";
 
 const OCR_TEXT = "REPUBLIC OF KENYA\nNATIONAL ID\nNAME: JOHN DOE\nID NUMBER: 12345678";
+// A valid, tiny PNG keeps this test focused on injected OCR behavior while
+// exercising the real bounded Sharp preprocessing path.
+const TINY_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/WQAAAABJRU5ErkJggg==", "base64");
 
 function photo(p: Partial<Attachment> = {}): Attachment {
   return {
     filename: "id-photo.jpg",
     mimeType: "image/jpeg",
-    content: Buffer.from("fake-jpeg-bytes"),
+    content: TINY_PNG,
     ...p,
   } as Attachment;
 }
@@ -77,5 +80,16 @@ describe("image attachments", () => {
     const res = await extractAttachment(photo(), { ocr: async () => OCR_TEXT });
     expect(res.method).toBe("ocr");
     expect(res.text).toContain("NATIONAL ID");
+  });
+
+  it("does not send invalid raw image bytes to OCR or vision when preprocessing rejects them", async () => {
+    const ocr = vi.fn(async () => OCR_TEXT);
+    const vision = { extractDocument: vi.fn(async () => null) };
+    const res = await extractAttachment(photo({ content: Buffer.from("corrupt image bytes") }), { ocr, vision });
+    expect(ocr).not.toHaveBeenCalled();
+    expect(vision.extractDocument).not.toHaveBeenCalled();
+    expect(res.method).toBe("none");
+    expect(res.confidence_score).toBeLessThan(75);
+    expect(res.provenance).toMatchObject({ pageCount: 1, pagesProcessed: 0, aiUsed: false });
   });
 });

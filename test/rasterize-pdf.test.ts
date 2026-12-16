@@ -8,6 +8,7 @@ import { extractAttachment } from "../src/extraction/extract";
 import { ocrImage, shutdownOcr } from "../src/extraction/ocr";
 import { extractPdfImages } from "../src/extraction/pdfImages";
 import { pdfRead } from "../src/extraction/pdfText";
+import { rasterizePdf } from "../src/extraction/rasterize";
 import { renderTextImage } from "../src/extraction/png";
 import { makeScannedPdf, makeTextPdf } from "../src/simulation/pdfFactory";
 import type { Attachment } from "../src/types";
@@ -123,6 +124,18 @@ async function makeMixedPdf(): Promise<Buffer> {
   });
 }
 
+async function makeFourPageScannedPdf(): Promise<Buffer> {
+  const pages = await Promise.all(Array.from({ length: 4 }, (_, index) =>
+    renderTextImage([`SCANNED PAGE ${index + 1}`, `REFERENCE: MULTI-${index + 1}`])
+  ));
+  return pdfFrom((doc) => {
+    pages.forEach((page, index) => {
+      if (index > 0) doc.addPage();
+      doc.image(page.png, 45, 45, { width: 505 });
+    });
+  });
+}
+
 const asPdfAttachment = (filename: string, content: Buffer): Attachment => ({
   filename,
   mimeType: "application/pdf",
@@ -180,6 +193,25 @@ describe("PDF extraction and full-page raster fallback", () => {
     });
   });
 
+  it("marks a scanned PDF partial when its embedded-image cap omits pages", async () => {
+    const pdf = await makeFourPageScannedPdf();
+    let calls = 0;
+    const result = await extractAttachment(asPdfAttachment("four-page-scan.pdf", pdf), {
+      ocr: async () => {
+        calls++;
+        return "REPUBLIC OF KENYA NATIONAL ID NAME: ALEX MORGAN ID NUMBER: 12345678 AUTHORITY: INTAKE OFFICE";
+      },
+      rasterize: false,
+    });
+
+    expect(calls).toBe(3); // capped image extraction plus one sentinel proves content was omitted
+    expect(result.method).toBe("ocr");
+    expect(result.partial_read).toBe(true);
+    expect(result.confidence_score).toBeLessThan(75);
+    expect(result.failure_reason).toMatch(/could not be mapped to every PDF page/i);
+    expect(result.provenance?.pagesProcessed).toBeNull();
+  });
+
   it("prefers valid native text in a mixed text-and-image PDF", async () => {
     const read = await pdfRead(mixedPdf);
     expect(read.inspection.status).toBe("ok");
@@ -190,6 +222,9 @@ describe("PDF extraction and full-page raster fallback", () => {
 
     expect(result.method).toBe("pdf_text");
     expect(result.text).toContain("SERVICE REQUEST FORM");
+    expect(result.partial_read).toBe(true);
+    expect(result.confidence_score).toBeLessThan(75);
+    expect(result.failure_reason).toMatch(/embedded images/i);
     expect(result.provenance).toMatchObject({ sourceKind: "pdf_text", pageCount: 1, pagesProcessed: 1, aiUsed: false });
   });
 
@@ -226,6 +261,14 @@ describe("PDF extraction and full-page raster fallback", () => {
     const pdfjsGlobals = globalThis as typeof globalThis & { DOMMatrix?: unknown; Path2D?: unknown };
     expect(pdfjsGlobals.DOMMatrix).toBe(napiCanvas.DOMMatrix);
     expect(pdfjsGlobals.Path2D).toBe(napiCanvas.Path2D);
+  });
+
+  it("bounds a page callback that stalls after rendering", async () => {
+    const report = await rasterizePdf(nativePdf, { maxPages: 1, timeoutMs: 3000 }, async () => {
+      await new Promise<void>(() => { /* hostile OCR adapter never settles */ });
+    });
+    expect(report.rendered).toBe(1);
+    expect(report.timedOut).toBe(true);
   });
 
   it("routes a blank render with no OCR evidence to manual review", async () => {

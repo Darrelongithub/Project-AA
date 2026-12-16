@@ -215,6 +215,18 @@ describe("PPR P0-5: attachment sets replace hardcoded packs (E3 closed)", () => 
     expect(foreign.issues.length).toBeGreaterThan(0);
   });
 
+  it("refuses a real send when its configured attachment set is empty", async () => {
+    sender.sent.length = 0;
+    const empty = repo.createAttachmentSet(1, "Empty required pack");
+    const applicant = repo.getOrCreateApplicant("empty-pack@example.test", "empty-pack-thread", { organizationId: 1 });
+    const response = await post(`/case/${applicant.id}/send-pack`, { kind: empty.name });
+    expect(response.status).toBe(302);
+    expect(decodeURIComponent(response.headers.get("location") ?? "")).toMatch(/incomplete.*Nothing was sent/i);
+    expect(sender.sent).toHaveLength(0);
+    expect(repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE applicant_id=? AND event='pack_incomplete'")
+      .get(applicant.id)).toMatchObject({ n: 1 });
+  });
+
   it("a configured send still carries its own documents (the sets ride along)", async () => {
     sender.sent.length = 0;
     // Org 1's own set, bound to its information-request template.
@@ -243,5 +255,17 @@ describe("PPR P0-5: attachment sets replace hardcoded packs (E3 closed)", () => 
     expect(res.status).toBe(302);
     expect(sender.sent.length).toBe(1);
     expect(sender.sent[0].attachments.sort()).toEqual(sent);
+
+    // A stale template reference to an empty set must not silently drop the
+    // promised file during a direct template send.
+    const empty = repo.createAttachmentSet(1, "Now-empty pack");
+    repo.upsertTemplate(tpl.key, tpl.name, tpl.subject, tpl.body, tpl.include_banner === 1, empty.name, 1);
+    sender.sent.length = 0;
+    const blocked = await post(`/case/${result.applicantId}/send`, {
+      template: "docs_request", subject: "Information needed", body: "Please send the information.",
+    });
+    expect(blocked.status).toBe(302);
+    expect(decodeURIComponent(blocked.headers.get("location") ?? "")).toMatch(/incomplete.*Nothing was sent/i);
+    expect(sender.sent).toHaveLength(0);
   });
 });

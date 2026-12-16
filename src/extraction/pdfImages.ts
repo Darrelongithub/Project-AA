@@ -6,8 +6,8 @@
  *   - /DCTDecode  → the stream is a JPEG; use it as-is
  *   - /FlateDecode→ zlib-inflate, undo PNG predictors if present, re-encode
  *     as PNG
- * Anything exotic (JPXDecode, CCITT, JBIG2…) is skipped — those documents
- * fall through to the Gemini vision tier, which reads PDFs natively.
+ * Anything exotic (JPXDecode, CCITT, JBIG2…) is skipped by this fast path;
+ * the caller next tries full-page pdf.js rasterisation before any vision fallback.
  */
 import * as zlib from "zlib";
 import { encodePNG, unfilterPNG } from "./png";
@@ -19,12 +19,25 @@ export interface ExtractedImage {
   height: number;
 }
 
+/** Bound decoded image memory, independent of the compressed PDF size. */
+export const MAX_EMBEDDED_IMAGE_PIXELS = 16_000_000;
+export const MAX_EMBEDDED_PDF_IMAGES = 3;
+
+/** Detect image XObjects even when their codec or dimensions are unsupported. */
+export function countPdfImageXObjects(pdfBuf: Buffer): number {
+  return [...pdfBuf.toString("latin1").matchAll(/\/Subtype\s*\/Image\b/g)].length;
+}
+
+export function pdfContainsImageXObjects(pdfBuf: Buffer): boolean {
+  return countPdfImageXObjects(pdfBuf) > 0;
+}
+
 function num(dict: string, re: RegExp): number | undefined {
   const m = dict.match(re);
   return m ? parseInt(m[1], 10) : undefined;
 }
 
-export function extractPdfImages(pdfBuf: Buffer, maxImages = 3): ExtractedImage[] {
+export function extractPdfImages(pdfBuf: Buffer, maxImages = MAX_EMBEDDED_PDF_IMAGES): ExtractedImage[] {
   const s = pdfBuf.toString("latin1");
   const out: ExtractedImage[] = [];
   const re = /\/Subtype\s*\/Image/g;
@@ -42,11 +55,10 @@ export function extractPdfImages(pdfBuf: Buffer, maxImages = 3): ExtractedImage[
     const dict = s.slice(dictStart, streamStart);
     const width = num(dict, /\/Width\s+(\d+)/);
     const height = num(dict, /\/Height\s+(\d+)/);
-    if (!width || !height || width > 10000 || height > 10000) continue;
-    // The unfilter/re-encode path below assumes 8 bits per component. A
-    // 16-bit scan would produce garbage pixels → garbage OCR text that then
-    // flows into classification as if it were real. Skip them; the Gemini
-    // tier handles those PDFs natively.
+    if (!width || !height || width > 10000 || height > 10000 || width * height > MAX_EMBEDDED_IMAGE_PIXELS) continue;
+    // The unfilter/re-encode path below assumes 8 bits per component. Skip
+    // 16-bit data here so it falls through to page rasterisation instead of
+    // decoding into garbage pixels and feeding misleading OCR text.
     const bpc = num(dict, /\/BitsPerComponent\s+(\d+)/) ?? 8;
     if (bpc !== 8) continue;
 
@@ -65,15 +77,18 @@ export function extractPdfImages(pdfBuf: Buffer, maxImages = 3): ExtractedImage[
     }
 
     if (/\/FlateDecode/.test(dict)) {
-      let inflated: Buffer;
-      try {
-        inflated = zlib.inflateSync(raw);
-      } catch {
-        continue;
-      }
       const colors = /\/DeviceRGB/.test(dict) ? 3 : 1;
       const predictor = num(dict, /\/Predictor\s+(\d+)/) ?? 0;
       const expected = width * height * colors;
+      // PNG-predictor rows carry one filter byte each. Set zlib's output cap
+      // before inflating so a tiny stream cannot expand without bound.
+      const maxInflatedBytes = expected + (predictor >= 10 ? height : 0);
+      let inflated: Buffer;
+      try {
+        inflated = zlib.inflateSync(raw, { maxOutputLength: maxInflatedBytes });
+      } catch {
+        continue;
+      }
       let pixels: Buffer;
       if (predictor >= 10) {
         try {

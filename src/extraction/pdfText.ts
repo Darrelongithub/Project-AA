@@ -11,7 +11,7 @@
  * is not one situation: a password-protected PDF needs a different message
  * to the applicant than a corrupt upload or a valid-but-empty file.
  */
-import { openPdfDocument, PdfTimeoutError, type OpenedPdf } from "./pdfOptions";
+import { openPdfDocument, PDF_PARSE_TIMEOUT_MS, PdfTimeoutError, promiseWithTimeout, type OpenedPdf } from "./pdfOptions";
 
 export type PdfStatus = "ok" | "encrypted" | "corrupt" | "empty" | "timeout";
 
@@ -68,9 +68,11 @@ export interface PdfTextResult {
  * `inspection.status` for the reason.
  */
 export async function pdfRead(buf: Buffer): Promise<PdfTextResult> {
+  const started = Date.now();
   let opened: OpenedPdf;
   try {
-    opened = await openPdfDocument(new Uint8Array(buf), "text");
+    const remaining = Math.max(1, PDF_PARSE_TIMEOUT_MS - (Date.now() - started));
+    opened = await openPdfDocument(new Uint8Array(buf), "text", {}, remaining);
   } catch (e) {
     const c = classifyOpenError(e);
     return {
@@ -88,21 +90,30 @@ export async function pdfRead(buf: Buffer): Promise<PdfTextResult> {
 
   const lines: string[] = [];
   try {
-    const limit = Math.min(numPages, PDF_MAX_PAGES);
-    for (let p = 1; p <= limit; p++) {
-      const page = await doc.getPage(p);
-      try {
-        const content = await page.getTextContent();
-        lines.push(itemsToLines(content.items as TextItem[]));
-      } finally {
-        page.cleanup();
+    const remaining = PDF_PARSE_TIMEOUT_MS - (Date.now() - started);
+    if (remaining <= 0) throw new PdfTimeoutError(PDF_PARSE_TIMEOUT_MS);
+    await promiseWithTimeout((async () => {
+      const limit = Math.min(numPages, PDF_MAX_PAGES);
+      for (let p = 1; p <= limit; p++) {
+        const page = await doc.getPage(p);
+        try {
+          const content = await page.getTextContent();
+          lines.push(itemsToLines(content.items as TextItem[]));
+        } finally {
+          page.cleanup();
+        }
       }
-    }
+    })(), remaining, () => new PdfTimeoutError(PDF_PARSE_TIMEOUT_MS));
   } catch (e) {
     await close();
+    const timedOut = e instanceof PdfTimeoutError || (e as any)?.name === "PdfTimeoutError";
     return {
       text: null,
-      inspection: { ...inspection, status: "corrupt", error: String((e as Error)?.message || e) },
+      inspection: {
+        ...inspection,
+        status: timedOut ? "timeout" : "corrupt",
+        error: String((e as Error)?.message || e),
+      },
     };
   }
   await close();

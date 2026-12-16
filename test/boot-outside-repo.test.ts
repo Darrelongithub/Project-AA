@@ -73,7 +73,7 @@ describe("C-1: booting with DB_PATH outside the repository", () => {
     process.env.DB_PATH = path.join(outside, "email-sorter.sqlite");
     try {
       const pack = await import("../src/pack");
-      expect(Object.keys(pack).sort()).toEqual(["defaultEmailBanner", "organizationPack", "packManifest"]);
+      expect(Object.keys(pack).sort()).toEqual(["organizationPack", "packManifest"]);
       expect(existsSync(path.join(repoRoot, "data", "migrated"))).toBe(false);
       expect(existsSync(path.join(repoRoot, "data", "presets"))).toBe(false);
       const bundled = existsSync(path.join(repoRoot, "data", "pack"))
