@@ -1077,6 +1077,11 @@ export function createApp(deps: WebDeps): Express {
     }
     const draftTpl = draft.template_key ? repo.getTemplate(draft.template_key, organizationId(req)) : undefined;
     const pack = packForTemplate(draftTpl?.attach_pack, id, req.staff!.username);
+    const incompletePack = incompletePackMessage(pack);
+    if (incompletePack) {
+      repo.releaseOutboxDraft(draft.id);
+      return res.redirect(backToCase(id, incompletePack));
+    }
     // The draft id is the logical identity of this send: a double click or a
     // retried request after a refusal reuses `draft:<id>` (and the ledger only
     // allows a new attempt after a definitive provider rejection).
@@ -1244,17 +1249,18 @@ export function createApp(deps: WebDeps): Express {
   const sendGuard = new SendGuard();
   const sendGuardOk = (key: string): boolean => sendGuard.allow(key);
 
-  /** PPR P0-5: which organization-owned attachment set (if any) rides along
-   *  with a template. Missing/empty sets are audited — a send that silently
-   *  drops a promised PDF is the worst kind of failure. Only sets owned by
-   *  the SENDING organization resolve (E3: no privileged pack channel). */
-  const packForTemplate = (ref: string | undefined, applicantId: number, actor: string): { files: PackFile[]; label: string } | null => {
+  /** PPR P0-5: resolve the organization-owned set attached to a template.
+   *  Missing/empty sets are audited and callers block the send; only sets
+   *  owned by the SENDING organization resolve (E3: no privileged channel). */
+  const packForTemplate = (ref: string | undefined, applicantId: number, actor: string): { files: PackFile[]; label: string; issues: string[] } | null => {
     if (!ref || ref === "none") return null;
     const applicant = repo.getApplicant(applicantId);
     const resolved = repo.attachmentSetFiles(applicant?.organization_id ?? 1, ref);
     if (resolved.issues.length) repo.audit(applicantId, actor, "pack_incomplete", resolved.issues.join("; "));
-    return { files: resolved.files, label: resolved.label };
+    return { files: resolved.files, label: resolved.label, issues: resolved.issues };
   };
+  const incompletePackMessage = (pack: { issues: string[] } | null): string | null =>
+    pack?.issues.length ? `Attachment pack is incomplete — ${pack.issues[0]}. Nothing was sent.` : null;
 
   app.post("/case/:id/send", requireLogin, csrfCheck, async (req, res) => {
     const id = Number(req.params.id);
@@ -1265,9 +1271,6 @@ export function createApp(deps: WebDeps): Express {
     }
     const tpl = repo.getTemplate(String(req.body.template ?? ""), organizationId(req));
     if (!tpl) return res.redirect(backToCase(id, "Unknown template."));
-    if (req.body.preview === undefined && !sendGuardOk(`${req.staff!.id}:${id}:${tpl.key}`)) {
-      return res.redirect(backToCase(id, "Duplicate send ignored — that reply was just sent."));
-    }
     const activeDocs = repo.listDocuments(id, { activeOnly: true });
     const requirements = repo.effectiveRequirements(a).filter((r) => r.required);
     const present = activeDocs.map((d) => d.document_type);
@@ -1285,6 +1288,11 @@ export function createApp(deps: WebDeps): Express {
       return res.send(casePage(c(req), a, "Preview only — nothing has been sent.", rendered));
     }
     const pack = packForTemplate(tpl.attach_pack, id, req.staff!.username);
+    const incompletePack = incompletePackMessage(pack);
+    if (incompletePack) return res.redirect(backToCase(id, incompletePack));
+    if (!sendGuardOk(`${req.staff!.id}:${id}:${tpl.key}`)) {
+      return res.redirect(backToCase(id, "Duplicate send ignored — that reply was just sent."));
+    }
     const sendKey = `manual:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
       const outcome = await sendOrgMail(a, rendered.subject, rendered.body, {
@@ -1343,9 +1351,11 @@ export function createApp(deps: WebDeps): Express {
       caseType: repo.caseTypeForCase(a.id)?.name,
     });
     const pack = resolved;
-    // Missing pack files must never be a silent gap in a real send.
+    // Missing pack files must block the send, not merely be audited after
+    // the applicant has received an incomplete set.
     if (pack.issues.length) {
       repo.audit(id, req.staff!.username, "pack_incomplete", pack.issues.join("; "));
+      return res.redirect(backToCase(id, `Attachment pack is incomplete — ${pack.issues[0]}. Nothing was sent.`));
     }
     const packKey = `pack:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
@@ -1379,10 +1389,7 @@ export function createApp(deps: WebDeps): Express {
     });
     staffAction(req, id, "attachment_set_sent",
       `${pack.files.length} document(s): "${rendered.subject}"`);
-    const packWarn = pack.issues.length
-      ? ` ⚠ ${pack.issues.length} pack file(s) missing — see audit.`
-      : "";
-    res.redirect(backToCase(id, `Attachment set “${pack.label}” sent — ${pack.files.length} document(s) attached.${packWarn}`));
+    res.redirect(backToCase(id, `Attachment set “${pack.label}” sent — ${pack.files.length} document(s) attached.`));
   });
 
   // Compose: an action (e.g. "Request missing documents") or any template
@@ -1632,6 +1639,10 @@ export function createApp(deps: WebDeps): Express {
       }));
     }
     const pack = packForTemplate(tpl?.attach_pack, a.id, req.staff!.username);
+    const incompletePack = incompletePackMessage(pack);
+    if (incompletePack) {
+      return res.send(composeWindowPage(c(req), { applicant: a, templateKey: tpl?.key, subject, body, error: incompletePack }));
+    }
     const composeKey = `composewin:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
       const outcome = await sendOrgMail(a, subject, body, {
@@ -1700,6 +1711,8 @@ export function createApp(deps: WebDeps): Express {
       return res.send(composePage(c(req), a, tpl, rendered, "Both a subject and a body are needed before this can be sent."));
     }
     const pack = packForTemplate(tpl.attach_pack, a.id, req.staff!.username);
+    const incompletePack = incompletePackMessage(pack);
+    if (incompletePack) return res.redirect(backToCase(a.id, incompletePack));
     const composeKey = `compose:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
       const outcome = await sendOrgMail(a, subject, body, {

@@ -1207,13 +1207,24 @@ async function processEmailInner(
         attachments: pack ? pack.files : [],
         ...organizationSender(repo, organizationId),
       };
-      // A pack that went out missing files is a silent failure no more:
-      // audit it and tell staff which file is gone.
+      // A response configured with a pack must not go out without all of its
+      // promised files. Queue it for a human to repair or explicitly revise.
       if (pack && pack.issues.length) {
         repo.audit(applicant.id, "system", "pack_incomplete", pack.issues.join("; "));
         repo.notify("review_needed", `${applicantNow.ref_number}: outgoing pack is incomplete — ${pack.issues[0]}`, applicant.id);
-      }
-      if (!senderDeliversFor(adapters.sender, organizationId)) {
+        repo.addOutbox({
+          applicant_id: applicant.id,
+          to_address: applicantNow.email_address,
+          subject: draft.subject,
+          body: draft.body,
+          mode: "queued",
+          template_key: draft.templateKey ?? "",
+          needs_approval: 1,
+        });
+        queueForHuman = true;
+        lifecycleAfter = "awaiting_review";
+        autoKind = null;
+      } else if (!senderDeliversFor(adapters.sender, organizationId)) {
         // An offline/mock sender — or a sender that has no connection for THIS
         // organization — is not a successful send. Keep the prepared reply in
         // the human queue, and do not write an outbound email, an
