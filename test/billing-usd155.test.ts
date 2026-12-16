@@ -11,7 +11,8 @@
  *  - USD tx on USD terms passes; KES tx on USD terms rejected (payment_mismatch)
  *  - grandfathered kes7500/kes20000 intents verify in KES; USD tx rejected
  *  - card verification: KES 3.00 and USD 2.00 amounts incl. refund paths
- *  - limits guard: SUBSCRIPTION_PLAN.limits + allowancesStatus unchanged,
+ *  - limits guard: SUBSCRIPTION_PLAN.limits pinned to the approved
+ *    processing-allowance terms (2026-12-16) + allowancesStatus unchanged,
  *    AI credit/top-up KES policy unchanged
  *  - mixed-currency dashboard: KES+USD receipts labelled per currency, never
  *    summed together
@@ -397,15 +398,19 @@ describe("USD 155 pricing acceptance (synthetic provider evidence only)", () => 
     expect(usd.billing.get(usd.organizationId)).toMatchObject({ status: "card_required", trial_started_at: null });
   });
 
-  it("limits guard: plan limits, allowancesStatus, and the AI top-up KES policy are unchanged", () => {
-    // Byte-identical pre-change limits (asserted against literal values, not
-    // against SUBSCRIPTION_PLAN itself, so a limits edit fails this test).
+  it("limits guard: approved processing-allowance limits, allowancesStatus, and the AI top-up KES policy are unchanged", () => {
+    // Limits are owned by the approved processing-allowance terms (2026-12-16),
+    // not byte-identical to the pre-pricing pilot plan: monthlyCases 3000,
+    // storageBytes 10 GiB (10_737_418_240), monthlyAiCalls 0 (AI calls are
+    // billed via KES credit/top-ups instead). Asserted against literal values,
+    // not against SUBSCRIPTION_PLAN itself, so any silent limits edit still
+    // fails this test.
     expect(SUBSCRIPTION_PLAN.limits).toEqual({
       staff: 5,
       mailboxConnections: 1,
-      monthlyCases: 100,
-      storageBytes: 1_073_741_824,
-      monthlyAiCalls: 100,
+      monthlyCases: 3_000,
+      storageBytes: 10_737_418_240,
+      monthlyAiCalls: 0,
     });
     expect(SUBSCRIPTION_PLAN.allowancesStatus).toBe("provisional_pilot");
     expect(SUBSCRIPTION_PLAN.code).toBe("workspace_monthly");
