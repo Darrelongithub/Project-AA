@@ -694,7 +694,14 @@ describe("F8 — double-submitted sends are ignored by the 5-second guard", () =
     const b = await bootWeb();
     try {
       const a = b.repo.getOrCreateApplicant("dblpack@example.org", "thr-dp", { caseTypeCode: "SERVICE_REQUEST" });
-      b.repo.createAttachmentSet(1, "Hunt Pack");
+      // The pack must be complete before the guard is reached: an empty set is
+      // refused by the incomplete-pack block (PR #42) before any dispatch, so
+      // the double-submit would never be exercised. Give it a real file.
+      const pack = b.repo.createAttachmentSet(1, "Hunt Pack");
+      b.repo.addAttachmentSetFile(pack.id, {
+        filename: "hunt-pack-form.pdf", mime: "application/pdf",
+        content: await makeTextPdf(docLines("request_form", { name: "Double Pack" })), provenance: "uploaded",
+      });
       const [c1, c2] = await Promise.all([
         post(b, `/case/${a.id}/send-pack`, { kind: "Hunt Pack" }),
         post(b, `/case/${a.id}/send-pack`, { kind: "Hunt Pack" }),
