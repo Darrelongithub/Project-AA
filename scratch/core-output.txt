@@ -1,0 +1,85 @@
+COUNTING_SEQUENCE [{"step":"connect","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"reconnect same address","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"replace address","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"pause","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":"1"},{"step":"resume","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"transient outage recorded","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"organization suspended","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"organization resumed","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"revoked before observation","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"invalid_grant confirmed","expected":0,"counted":0,"invariant":0,"issues":[],"lifecycle":"needs_reconnect","disabled":"1"},{"step":"reconnect after needs_reconnect","expected":1,"counted":1,"invariant":1,"issues":[],"lifecycle":"connected","disabled":""},{"step":"disconnect","expected":0,"counted":0,"invariant":0,"issues":[],"lifecycle":"disconnected","disabled":"1"},{"step":"manual incomplete","expected":0,"counted":0,"invariant":0,"issues":[],"lifecycle":"needs_verification","disabled":""}]
+DIRECT_SAVE_UNVERIFIED {"lifecycle":"connected","reason":"verification_required","disabled":"","generation":1,"address":"env-adopted@example.test","scopes":"","verifiedAt":null,"lastError":"","backfillThroughDays":0,"countedUsage":1,"invariantCount":1,"invariantIssues":[],"activeAssignments":["env-adopted@example.test"],"connectionIsConnected":true,"credentialsPresent":true}
+MANUAL_SAVE_SAME_CREDENTIALS {"lifecycle":"needs_verification","counted":0,"invariant":0}
+MIGRATION_ENV_SECRET {"before":1,"afterCounted":0,"lifecycle":"needs_verification","reason":"incomplete_legacy_connection","invariant":0,"issues":[],"assignments":[],"connectionIsConnected":false}
+UNVERIFIED_REPLACE_ADOPTION {"claimsAfterFirst":0,"claimsAfterReplace":0,"rejected":false,"error":"","bAddress":"manual-a@example.test","bTokenPresent":true,"bLifecycle":"needs_verification","aAddress":"manual-a2@example.test"}
+DISCONNECT_CLAIM_CONTROL {"disconnectRejected":true,"bRow":false}
+[2026-12-16T09:34:34.147Z] ERROR ingestion: organization #1 mailbox listing failed — invalid_grant
+[2026-12-16T09:34:34.149Z] WARN  connections: organization #1 authorization revoked; reconnect required
+STALE_POLL_INVALIDATES_NEW_GRANT {"oldGeneration":1,"newGenerationAfterReconnect":2,"afterReconnect":{"lifecycle":"connected","counted":1,"token":"new-token"},"pollError":"invalid_grant","after":{"lifecycle":"needs_reconnect","reason":"invalid_grant_confirmed","disabled":"1","counted":0,"invariant":0,"issues":[],"lastError":"","generation":3},"bUntouched":true}
+[2026-12-16T09:34:34.233Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.234Z] ERROR ingestion: failed to fetch m-revoked (attempt 1): invalid_grant: Token has been expired or revoked
+[2026-12-16T09:34:34.235Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.236Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.236Z] ERROR ingestion: failed to fetch m-revoked (attempt 2): invalid_grant: Token has been expired or revoked
+[2026-12-16T09:34:34.236Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.237Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.237Z] ERROR ingestion: failed to fetch m-revoked (attempt 3): invalid_grant: Token has been expired or revoked
+[2026-12-16T09:34:34.238Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.239Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.239Z] ERROR ingestion: failed to fetch m-revoked (attempt 4): invalid_grant: Token has been expired or revoked
+[2026-12-16T09:34:34.239Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.240Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.241Z] ERROR ingestion: m-revoked dead-lettered after 5 attempts — invalid_grant: Token has been expired or revoked
+[2026-12-16T09:34:34.241Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+PER_MESSAGE_INVALID_GRANT [{"pass":1,"pollError":null,"processed":0,"lifecycle":"connected","counted":1,"lastError":"","deadLetters":1},{"pass":2,"pollError":null,"processed":0,"lifecycle":"connected","counted":1,"lastError":"","deadLetters":1},{"pass":3,"pollError":null,"processed":0,"lifecycle":"connected","counted":1,"lastError":"","deadLetters":1},{"pass":4,"pollError":null,"processed":0,"lifecycle":"connected","counted":1,"lastError":"","deadLetters":1},{"pass":5,"pollError":null,"processed":0,"lifecycle":"connected","counted":1,"lastError":"","deadLetters":1}]
+[2026-12-16T09:34:34.320Z] INFO  ingestion: 2 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.320Z] INFO  ingestion: processing "Synthetic m-duplicate" from sender@example.test → organization #1
+[2026-12-16T09:34:34.328Z] INFO  pipeline: "Synthetic m-duplicate" parked — score 0; no intake signals
+[2026-12-16T09:34:34.328Z] INFO  connections: organization #1 synced 1 message(s) from intake@example.test
+[2026-12-16T09:34:34.329Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.329Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+DUPLICATE_REPLAY {"afterFirst":{"processed":1,"applicants":0,"processedRows":1},"afterSecond":{"processed":0,"applicants":0,"processedRows":1}}
+[2026-12-16T09:34:34.399Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.424Z] INFO  ingestion: processing "Synthetic m-concurrent" from sender@example.test → organization #1
+[2026-12-16T09:34:34.427Z] INFO  pipeline: "Synthetic m-concurrent" parked — score 0; no intake signals
+[2026-12-16T09:34:34.427Z] INFO  connections: organization #1 synced 1 message(s) from intake@example.test
+CONCURRENT_SAME_ORG_SHARED_LOCK {"ran":[true,false],"processed":[1,0],"applicants":0}
+[2026-12-16T09:34:34.515Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.515Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.540Z] INFO  ingestion: processing "Synthetic m-race" from sender@example.test → organization #1
+[2026-12-16T09:34:34.542Z] INFO  pipeline: "Synthetic m-race" parked — score 0; no intake signals
+[2026-12-16T09:34:34.542Z] INFO  connections: organization #1 synced 1 message(s) from intake@example.test
+[2026-12-16T09:34:34.542Z] INFO  ingestion: processing "Synthetic m-race" from sender@example.test → organization #1
+[2026-12-16T09:34:34.542Z] INFO  pipeline: skipping m-race (already processed or claimed for organization #1)
+[2026-12-16T09:34:34.542Z] INFO  connections: organization #1 synced 1 message(s) from intake@example.test
+CONCURRENT_SAME_ORG_INDEPENDENT_LOCKS {"ran":[true,true],"processed":[1,1],"applicants":0,"processedRows":1}
+[2026-12-16T09:34:34.612Z] ERROR ingestion: organization #1 mailbox listing failed — transient A outage
+[2026-12-16T09:34:34.612Z] ERROR connections: organization #1 sync failed — transient A outage
+CROSS_TENANT_SINGLE_FAILURE {"aError":"transient A outage","bUnchanged":true,"bError":"pre-existing B error","aCount":1,"bCount":1,"onlyAError":"transient A outage"}
+[2026-12-16T09:34:34.614Z] ERROR ingestion: organization #1 mailbox listing failed — transient A outage
+[2026-12-16T09:34:34.614Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #2
+[2026-12-16T09:34:34.614Z] ERROR connections: organization #1 sync failed — transient A outage
+[2026-12-16T09:34:34.614Z] INFO  connections: organization #2 synced 0 message(s) from b@example.test
+CROSS_TENANT_SYNC_ALL {"results":[{"org":1,"ran":true,"error":"transient A outage","processed":0},{"org":2,"ran":true,"error":null,"processed":0}],"aError":"transient A outage","bError":"","aIssues":[],"bIssues":[]}
+[2026-12-16T09:34:34.689Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.689Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.689Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.689Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.690Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.690Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+BACKFILL_REPEAT_BOOKKEEPING {"lookbacks":[90,90,30],"calls":[{"days":90,"ran":true,"error":null,"backfillThroughDays":90},{"days":90,"ran":true,"error":null,"backfillThroughDays":90},{"days":30,"ran":true,"error":null,"backfillThroughDays":90}]}
+[2026-12-16T09:34:34.758Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.758Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+STALE_BACKFILL_BOOKKEEPING {"oldGen":1,"newGen":2,"resultError":null,"token":"new-token","backfillThroughDays":365,"generationAfter":2}
+[2026-12-16T09:34:34.821Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.821Z] INFO  ingestion: processing "Synthetic m-shared" from sender@example.test → organization #1
+[2026-12-16T09:34:34.823Z] INFO  pipeline: "Synthetic m-shared" parked — score 0; no intake signals
+[2026-12-16T09:34:34.823Z] INFO  connections: organization #1 synced 1 message(s) from a@example.test
+[2026-12-16T09:34:34.823Z] INFO  ingestion: 1 recent message(s) in sandbox inbox for organization #2
+[2026-12-16T09:34:34.823Z] INFO  ingestion: processing "Synthetic m-shared" from sender@example.test → organization #2
+[2026-12-16T09:34:34.824Z] INFO  pipeline: "Synthetic m-shared" parked — score 0; no intake signals
+[2026-12-16T09:34:34.824Z] INFO  connections: organization #2 synced 1 message(s) from b@example.test
+SAME_MESSAGE_TWO_TENANTS {"processed":[1,1],"processedRowsByOrg":[1,1]}
+[2026-12-16T09:34:34.893Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #2
+[2026-12-16T09:34:34.893Z] INFO  connections: organization #2 synced 0 message(s) from b@example.test
+ONE_CORRUPTED_CREDENTIAL_BLOCKS_ALL_POLLS {"syncAllError":"Stored secret was encrypted with a different SECRETS_ENCRYPTION_KEY","results":null,"bUnchangedBeforeIsolatedPoll":true,"bErrorBeforeIsolatedPoll":"pre-existing B error","isolatedB":{"ran":true,"error":null,"lastError":""}}
+[2026-12-16T09:34:34.958Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.959Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.959Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.959Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.959Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.959Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+[2026-12-16T09:34:34.959Z] INFO  ingestion: 0 recent message(s) in sandbox inbox for organization #1
+[2026-12-16T09:34:34.959Z] INFO  connections: organization #1 synced 0 message(s) from intake@example.test
+LOOKBACK_EDGES {"resolved":{"zero":1,"negative":1,"huge":365,"nan":14,"exp":365,"fraction":1,"whitespace":14},"directOptionsPassedUnvalidated":[0,-1,9999,null]}
