@@ -195,7 +195,9 @@ async function processEmailResolved(
     };
   }
   try {
-    return await processEmailInner(email, ctx, opts);
+    const result = await processEmailInner(email, ctx, opts);
+    repo.completeProcessed(email.id, organizationId);
+    return result;
   } catch (e) {
     // Release the claim: the ingest dead-letter machinery owns retries.
     repo.unmarkProcessed(email.id, organizationId);

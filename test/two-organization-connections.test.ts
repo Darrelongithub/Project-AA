@@ -15,12 +15,19 @@ import type { Server } from "http";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
 import { seedDefaults } from "../src/db/seed";
+import { getPlanUsage } from "../src/billing/usage";
 import { hashPassword } from "../src/util/password";
 import { createApp } from "../src/web/server";
 import { MockSender, MockVisionAdapter, senderDeliversFor, type EmailSender, type SendExtras, type PipelineContext } from "../src/pipeline/adapters";
 import { makeHeuristicWatcher } from "../src/watcher";
-import { connectionCredentials, connectionIsConnected } from "../src/ingestion/connections";
+import { connectionCredentials, connectionIsConnected, transitionMailboxConnection } from "../src/ingestion/connections";
 import { webLogin } from "./helpers";
+
+const requiredScopes = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send";
+type ConnectionTestResult = { ok: boolean; error: Error | null; messageCount: number };
+let connectionTestHandler: ((organizationId: number) => Promise<ConnectionTestResult>) | undefined;
+let syncRouteCalls: number[];
+let backfillRouteCalls: Array<[number, number]>;
 
 let repo: Repo;
 let server: Server | undefined;
@@ -71,13 +78,21 @@ function stubGoogleGrant(scopes = "https://www.googleapis.com/auth/gmail.readonl
 }
 
 /** A connection A that must survive everything done to B. */
-function connectA(): void {
-  repo.saveGmailConnection(orgA, {
-    address: "intake@alpha.example", clientId: "alpha-client", clientSecret: "alpha-secret", refreshToken: "alpha-token",
+function connectMailbox(organizationId: number, address: string, refreshToken: string): void {
+  transitionMailboxConnection(repo, organizationId, "connect", {
+    actor: "test-admin", address, clientId: "test-client", clientSecret: "test-secret", refreshToken,
+    grantedScopes: requiredScopes, verifiedAt: "2026-12-16T00:00:00.000Z",
   });
 }
 
+function connectA(): void {
+  connectMailbox(orgA, "intake@alpha.example", "alpha-token");
+}
+
 beforeEach(async () => {
+  connectionTestHandler = undefined;
+  syncRouteCalls = [];
+  backfillRouteCalls = [];
   repo = new Repo(openDb(":memory:"));
   seedDefaults(repo);
   const org1 = repo.createOrganization({ name: "Alpha Cooperative", refPrefix: "ALP" });
@@ -90,7 +105,22 @@ beforeEach(async () => {
   const sender = new MockSender();
   const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender } };
   profileAddress = "intake@beta.example";
-  const app = createApp({ repo, ctx, gmailProfileVerifier: async () => ({ emailAddress: profileAddress, messagesTotal: 0 }) });
+  const app = createApp({
+    repo,
+    ctx,
+    gmailProfileVerifier: async () => ({ emailAddress: profileAddress, messagesTotal: 0 }),
+    organizationConnectionTest: async (organizationId) => connectionTestHandler
+      ? connectionTestHandler(organizationId)
+      : { ok: true, error: null, messageCount: 0 },
+    organizationSync: async (organizationId) => {
+      syncRouteCalls.push(organizationId);
+      return { ran: true, result: null };
+    },
+    organizationBackfill: async (organizationId, days) => {
+      backfillRouteCalls.push([organizationId, days]);
+      return { ran: true, result: null };
+    },
+  });
   await new Promise<void>((resolve) => { server = app.listen(0, "127.0.0.1", () => resolve()); });
   base = `http://127.0.0.1:${(server!.address() as { port: number }).port}`;
   a = await webLogin(base, "alpha-admin", "alpha-pass-1");
@@ -235,11 +265,106 @@ describe("two institutions, two mailboxes", () => {
     expect((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_cross_tenant'").get() as { n: number }).n).toBe(1);
   });
 
+  it("F03 — an unverified same-organization replacement reserves its prior address and token against adoption", async () => {
+    const oldAddress = "manual-a@example.test";
+    const oldToken = "manual-token-a";
+    const first = await post(a, "/settings/gmail/credentials", {
+      gmail_address: oldAddress, gmail_client_id: "manual-client", gmail_client_secret: "manual-secret", gmail_refresh_token_manual: oldToken,
+    });
+    expect(first.status).toBe(302);
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM organization_mail_connection_claims").get() as { n: number }).n)).toBe(2);
+
+    const replace = await post(a, "/settings/gmail/credentials", {
+      gmail_address: "manual-a2@example.test", gmail_client_id: "manual-client", gmail_client_secret: "manual-secret", gmail_refresh_token_manual: "manual-token-a2",
+    });
+    expect(replace.status).toBe(302);
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM organization_mail_connection_claims").get() as { n: number }).n)).toBe(4);
+
+    const adopt = await post(b, "/settings/gmail/credentials", {
+      gmail_address: oldAddress, gmail_client_id: "manual-client", gmail_client_secret: "manual-secret", gmail_refresh_token_manual: oldToken,
+    });
+    expect(decodeURIComponent(adopt.headers.get("location") ?? "")).toMatch(/already assigned to another organization/i);
+    expect(repo.getMailConnection(orgB)).toBeNull();
+    expect(repo.getMailConnection(orgA)?.address).toBe("manual-a2@example.test");
+    expect(repo.getMailConnection(orgA)?.lifecycle_state).toBe("needs_verification");
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_cross_tenant'").get() as { n: number }).n)).toBe(1);
+    expect(getPlanUsage(repo.db, orgA).used.mailboxConnections).toBe(0);
+    expect(getPlanUsage(repo.db, orgB).used.mailboxConnections).toBe(0);
+  });
+
+  it("F09 — a successful connection test cannot clear state on a newer generation", async () => {
+    connectA();
+    const oldGeneration = repo.getMailConnection(orgA)!.generation;
+    repo.recordMailSync(orgA, oldGeneration, { at: "2026-12-16T01:00:00.000Z", error: "pre-existing outage on old grant" });
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const testStarted = new Promise<void>((resolve) => { started = resolve; });
+    connectionTestHandler = async () => {
+      started();
+      await gate;
+      return { ok: true, error: null, messageCount: 1 };
+    };
+
+    const pendingTest = post(a, "/settings/gmail/test", {});
+    await testStarted;
+    connectMailbox(orgA, "intake@alpha.example", "alpha-new-token");
+    const newGeneration = repo.getMailConnection(orgA)!.generation;
+    release();
+    const response = await pendingTest;
+    const current = repo.getMailConnection(orgA)!;
+
+    expect(oldGeneration).toBeLessThan(newGeneration);
+    expect(current.generation).toBe(newGeneration);
+    expect(current.refresh_token).toBe("alpha-new-token");
+    expect(current.last_sync_error).toBe("pre-existing outage on old grant");
+    expect(current.last_sync_success_at).toBeNull();
+    expect(decodeURIComponent(response.headers.get("location") ?? "")).toMatch(/connection changed while its test was running/i);
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_test_stale_result'").get() as { n: number }).n)).toBe(1);
+  });
+
+  it("F12 — needs_reconnect sync and backfill guidance says reconnect, not verification", async () => {
+    connectA();
+    transitionMailboxConnection(repo, orgA, "revoke_confirmed", { actor: "test-system", reason: "invalid_grant" });
+
+    const sync = await post(a, "/settings/gmail/sync", {});
+    const backfill = await post(a, "/settings/gmail/backfill", { days: "30" });
+    const syncMessage = decodeURIComponent(sync.headers.get("location") ?? "");
+    const backfillMessage = decodeURIComponent(backfill.headers.get("location") ?? "");
+
+    expect(syncMessage).toMatch(/authorization needs reconnecting/i);
+    expect(backfillMessage).toMatch(/authorization needs reconnecting/i);
+    expect(syncMessage).not.toMatch(/verification is required/i);
+    expect(backfillMessage).not.toMatch(/verification is required/i);
+    expect(syncRouteCalls).toEqual([]);
+    expect(backfillRouteCalls).toEqual([]);
+  });
+
+  it("F13 — tokeninfo outage is audited and messaged as provider verification failure, not scope denial", async () => {
+    repo.saveMailConnection(orgB, { address: "typed@beta.example", clientId: "beta-client", clientSecret: "beta-secret" });
+    const before = JSON.stringify(repo.getMailConnection(orgB));
+    const flow = await startOAuth(b);
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("tokeninfo")) return new Response(JSON.stringify({ error: "temporary outage" }), { status: 503 });
+      return new Response(JSON.stringify({ refresh_token: "tokeninfo-outage-token", access_token: "sandbox-access-token", expires_in: 3600 }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    }));
+    const callback = await httpGet(`/settings/gmail/callback?state=${flow.state}&code=tokeninfo-outage`, `${b.cookie}; oauth_browser=${flow.browser}`);
+    const message = decodeURIComponent(callback.location);
+
+    expect(message).toMatch(/could not verify the Gmail permissions/i);
+    expect(message).not.toMatch(/did not grant both required permissions/i);
+    expect(JSON.stringify(repo.getMailConnection(orgB))).toBe(before);
+    expect(repo.getMailConnection(orgB)?.refresh_token).toBe("");
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_tokeninfo_unavailable'").get() as { n: number }).n)).toBe(1);
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_scope'").get() as { n: number }).n)).toBe(0);
+  });
+
   it("disconnecting B leaves A connected and able to send", async () => {
     connectA();
-    repo.saveGmailConnection(orgB, {
-      address: "intake@beta.example", clientId: "beta-client", clientSecret: "beta-secret", refreshToken: "beta-token",
-    });
+    connectMailbox(orgB, "intake@beta.example", "beta-token");
     const before = JSON.stringify(repo.getGmailConnection(orgA));
     const nativeFetch = globalThis.fetch.bind(globalThis);
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) =>
@@ -260,9 +385,7 @@ describe("two institutions, two mailboxes", () => {
 
   it("sync and backfill are asked for one institution, and only that one", async () => {
     connectA();
-    repo.saveGmailConnection(orgB, {
-      address: "intake@beta.example", clientId: "beta-client", clientSecret: "beta-secret", refreshToken: "beta-token",
-    });
+    connectMailbox(orgB, "intake@beta.example", "beta-token");
     const syncCalls: number[] = [];
     const backfillCalls: Array<[number, number]> = [];
     const ctx: PipelineContext = { repo, adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender: new MockSender() } };

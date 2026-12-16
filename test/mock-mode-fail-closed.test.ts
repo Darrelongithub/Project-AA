@@ -134,6 +134,9 @@ function seedCompleteConnection(): number {
       clientId: fakeClientId,
       clientSecret: fakeClientSecret,
       refreshToken: fakeRefreshToken,
+      lifecycleState: "connected",
+      grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
+      verifiedAt: "2026-12-16T00:00:00.000Z",
     });
     return org.id;
   } finally {

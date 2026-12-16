@@ -51,6 +51,9 @@ import { decryptSecret, encryptSecret, isEncryptedSecret, secretsEncryptionAvail
 
 const nowIso = () => new Date().toISOString();
 
+/** Abandoned in-flight intake claims become retryable after this bounded lease. */
+export const PROCESSED_EMAIL_CLAIM_LEASE_SECONDS = 30 * 60;
+
 export type OAuthPurpose = "google_login" | "google_link" | "gmail_connect" | "google_signup";
 
 /**
@@ -2674,10 +2677,34 @@ export class Repo {
     return row ? openMailSecrets(row) : null;
   }
 
-  /** Organizations that currently hold a connection (connected or paused). */
+  /** Organizations that currently hold a connection (connected or paused).
+   * A corrupt ciphertext is isolated to its tenant: record a safe local error,
+   * return that row without usable credentials, and let callers continue with
+   * every other organization's connection. */
   listMailConnections(): MailConnection[] {
-    return (this.db.prepare("SELECT * FROM organization_mail_connections ORDER BY organization_id").all() as MailConnection[])
-      .map(openMailSecrets);
+    const rows = this.db.prepare("SELECT * FROM organization_mail_connections ORDER BY organization_id").all() as MailConnection[];
+    return rows.map((row) => {
+      try {
+        return openMailSecrets(row);
+      } catch {
+        const at = nowIso();
+        const error = "Stored Gmail credentials could not be decrypted; check SECRETS_ENCRYPTION_KEY.";
+        this.recordMailSync(row.organization_id, row.generation, { at, error });
+        if (row.last_sync_error !== error) {
+          this.audit(null, "system", "mail_connection_decryption_failed", `organization ${row.organization_id}: stored credentials could not be decrypted`);
+        }
+        // Ciphertext is never returned to runtime consumers as though it were
+        // plaintext; the empty token makes this row ineligible for polling.
+        return {
+          ...row,
+          client_secret: "",
+          refresh_token: "",
+          last_sync_attempt_at: at,
+          last_sync_error: error,
+          last_sync_error_at: at,
+        };
+      }
+    });
   }
 
   /** Keep the compatibility billing registry transactionally mirrored from the
@@ -2732,9 +2759,13 @@ export class Repo {
       address.toLowerCase() !== existing.address.trim().toLowerCase() || clientId !== existing.client_id
       || clientSecretValue !== existing.client_secret || refreshToken !== existing.refresh_token
     ));
+    // A complete credential tuple is not proof that Google verified the
+    // mailbox identity or granted the required scopes. Only the OAuth callback
+    // lifecycle transition may opt a fresh row into `connected`; direct/env
+    // saves remain unverified until that provider check succeeds.
     const lifecycleState = input.lifecycleState ?? (existing
       ? existing.lifecycle_state === "connected" && credentialIdentityChanged ? "needs_verification" : existing.lifecycle_state
-      : address && clientId && clientSecretValue && refreshToken ? "connected" : "needs_verification");
+      : "needs_verification");
     const grantedScopes = input.grantedScopes === undefined
       ? credentialIdentityChanged ? "" : existing?.granted_scopes ?? ""
       : input.grantedScopes;
@@ -2801,15 +2832,16 @@ export class Repo {
       if (value.trim()) this.db.prepare(`INSERT OR IGNORE INTO organization_mail_connection_claims (claim_type,claim_hash,organization_id)
         VALUES (?,?,?)`).run(kind, claimHash(kind, value), owner);
     };
-    // Preserve prior verified ownership before a replace or credential change.
-    if (existing?.lifecycle_state === "connected") {
+    // Ownership is durable across replacement and verification: typed or
+    // otherwise unverified credentials still reserve the previous tenant's
+    // address/token fingerprints, just like a verified grant. This prevents a
+    // second tenant adopting them after the first tenant changes credentials.
+    if (existing) {
       storeClaim("address", existing.address);
       storeClaim("refresh_token", existing.refresh_token);
     }
-    if (lifecycleState === "connected") {
-      storeClaim("address", address);
-      storeClaim("refresh_token", refreshToken);
-    }
+    storeClaim("address", address);
+    storeClaim("refresh_token", refreshToken);
     this.synchronizeMailboxBillingMirror(owner);
     return this.getMailConnection(owner)!;
     }).immediate();
@@ -2851,28 +2883,27 @@ export class Repo {
     organizationId: number,
     generation: number,
     outcome: { at: string; error?: string | null } | { at: string; clearError: true }
-  ): void {
+  ): boolean {
     const owner = this.requireOrganizationId(organizationId, "recordMailSync");
     const error = "error" in outcome ? (outcome.error ?? "").slice(0, 300) : "";
     if (error) {
-      this.db.prepare(`UPDATE organization_mail_connections SET
+      return this.db.prepare(`UPDATE organization_mail_connections SET
           last_sync_attempt_at = ?,
           last_sync_error = ?,
           last_sync_error_at = ?,
           updated_at = datetime('now')
         WHERE organization_id = ? AND generation = ?`)
-        .run(outcome.at, error, outcome.at, owner, generation);
-    } else {
-      this.db.prepare(`UPDATE organization_mail_connections SET
-          last_sync_at = ?,
-          last_sync_attempt_at = ?,
-          last_sync_success_at = ?,
-          last_sync_error = '',
-          last_sync_error_at = NULL,
-          updated_at = datetime('now')
-        WHERE organization_id = ? AND generation = ?`)
-        .run(outcome.at, outcome.at, outcome.at, owner, generation);
+        .run(outcome.at, error, outcome.at, owner, generation).changes > 0;
     }
+    return this.db.prepare(`UPDATE organization_mail_connections SET
+        last_sync_at = ?,
+        last_sync_attempt_at = ?,
+        last_sync_success_at = ?,
+        last_sync_error = '',
+        last_sync_error_at = NULL,
+        updated_at = datetime('now')
+      WHERE organization_id = ? AND generation = ?`)
+      .run(outcome.at, outcome.at, outcome.at, owner, generation).changes > 0;
   }
 
   /** Remember the deepest one-off backfill this connection has completed. */
@@ -3416,11 +3447,30 @@ export class Repo {
   }
 
   /**
+   * Release only unfinished claims whose bounded lease expired. A live claim
+   * still blocks duplicate workers; a process that died after claiming no
+   * longer makes the message disappear forever. Called at poll start and also
+   * available to maintenance/recovery callers.
+   */
+  reconcileStaleProcessedClaims(organizationId: number): number {
+    const owner = this.requireOrganizationId(organizationId, "reconcileStaleProcessedClaims");
+    const released = this.db.transaction(() => this.db.prepare(`DELETE FROM processed_emails
+      WHERE organization_id=? AND completed_at IS NULL
+        AND COALESCE(claimed_at,processed_at) < datetime('now', ?)`)
+      .run(owner, `-${PROCESSED_EMAIL_CLAIM_LEASE_SECONDS} seconds`).changes).immediate();
+    if (released > 0) {
+      this.audit(null, "system", "processed_email_stale_claim_released",
+        `organization ${owner}: released ${released} unfinished message claim(s) after the ${PROCESSED_EMAIL_CLAIM_LEASE_SECONDS}-second lease`);
+    }
+    return released;
+  }
+
+  /**
    * Atomically claim a message at the START of the pipeline: false means
    * another (concurrent) run already owns it — treat as skipped. Claiming
-   * at the end instead let two concurrent runs of the same email both pass
-   * the isProcessed gate and double-process (double drafts, double sends).
-   * A mid-pipeline failure must unmarkProcessed() so retry can see it.
+   * at the end instead lets two concurrent runs pass the isProcessed gate and
+   * double-process (double drafts, double sends). Completion is recorded after
+   * the pipeline returns; a thrown error unmarks the claim for dead-letter retry.
    *
    * This is the ONLY way a message may be marked: the caller has to see the
    * verdict, which is why there is no fire-and-forget `markProcessed` variant —
@@ -3430,10 +3480,20 @@ export class Repo {
    */
   claimProcessed(emailId: string, threadId: string, organizationId: number): boolean {
     const owner = this.requireOrganizationId(organizationId, "claimProcessed");
-    const res = this.db
-      .prepare("INSERT OR IGNORE INTO processed_emails (organization_id, email_id, thread_id) VALUES (?, ?, ?)")
+    const res = this.db.prepare(`INSERT OR IGNORE INTO processed_emails
+      (organization_id,email_id,thread_id,processed_at,claimed_at,completed_at)
+      VALUES (?,?,?,datetime('now'),datetime('now'),NULL)`)
       .run(owner, emailId, threadId);
     return res.changes > 0;
+  }
+
+  /** Mark a successfully returned pipeline run complete; retain it for dedupe. */
+  completeProcessed(emailId: string, organizationId: number): void {
+    const owner = this.requireOrganizationId(organizationId, "completeProcessed");
+    this.db.prepare(`UPDATE processed_emails
+      SET processed_at=datetime('now'), completed_at=datetime('now')
+      WHERE organization_id=? AND email_id=? AND completed_at IS NULL`)
+      .run(owner, emailId);
   }
 
   /** Dead-letter retry: let the next poll see the message again. */

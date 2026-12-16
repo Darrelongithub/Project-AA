@@ -74,6 +74,7 @@ describe("GmailSender forwards extras on every path", () => {
     // factory stands in for the real Gmail client built from those credentials.
     repo.saveMailConnection(1, {
       address: "intake@example.org", clientId: "cid", clientSecret: "csecret", refreshToken: "rt",
+      lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
     });
     const sender = new GmailSender({
       repo,

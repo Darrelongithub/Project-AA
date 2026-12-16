@@ -45,6 +45,7 @@ async function bootWeb(): Promise<Boot> {
   repo.saveMailConnection(1, {
     address: "intake@example.org", clientId: "sandbox-client-id",
     clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token",
+    lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
   });
   const senderCalls = { count: 0 };
   let failWith: (() => unknown) | null = null;
@@ -696,7 +697,7 @@ describe("F8 — double-submitted sends are ignored by the 5-second guard", () =
       const a = b.repo.getOrCreateApplicant("dblpack@example.org", "thr-dp", { caseTypeCode: "SERVICE_REQUEST" });
       // The pack must be complete before the guard is reached: an empty set is
       // refused by the incomplete-pack block (PR #42) before any dispatch, so
-      // the double-submit would never be exercised. Give it a real file.
+      // the double-submit would never be exercised. Give it a real synthetic file.
       const pack = b.repo.createAttachmentSet(1, "Hunt Pack");
       b.repo.addAttachmentSetFile(pack.id, {
         filename: "hunt-pack-form.pdf", mime: "application/pdf",

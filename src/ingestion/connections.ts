@@ -81,6 +81,8 @@ export interface MailboxLifecycleInput {
   grantedScopes?: string;
   verifiedAt?: string;
   reason?: string;
+  /** Guard a stale provider observation against a newer authorization row. */
+  expectedGeneration?: number;
 }
 
 /**
@@ -95,6 +97,12 @@ export function transitionMailboxConnection(repo: Repo, organizationId: number, 
     const existing = repo.getMailConnection(owner);
     let result: MailConnection | null = existing;
     const actor = input.actor || "system";
+    if (event === "revoke_confirmed" && input.expectedGeneration !== undefined
+      && (!existing || existing.generation !== input.expectedGeneration)) {
+      repo.audit(null, actor, "gmail_stale_revoke_observed",
+        `organization ${owner}: invalid_grant observed for generation ${input.expectedGeneration}; current generation ${existing?.generation ?? "missing"} was not changed`);
+      return existing;
+    }
     const currentAddress = existing?.address.trim().toLowerCase() ?? "";
     if (["connect", "reconnect", "replace_address"].includes(event)) {
       const address = (input.address ?? existing?.address ?? "").trim();
@@ -329,6 +337,9 @@ export async function syncOrganizationMailbox(
         error: new Error(`Mailbox connection incomplete — missing: ${missingConnectionParts(connection, { clientSecret: envSecret }).join(", ")}`),
       };
     }
+    // A prior process may have exited after claiming but before completing an
+    // email. Reconcile abandoned leases before listing this mailbox again.
+    repo.reconcileStaleProcessedClaims(organizationId);
     const client = deps.clientFactory ? deps.clientFactory(credentials, connection) : gmailForConnection(credentials);
     const lookback = opts.lookbackDays ?? resolveLookbackDays(
       { getOrganizationSetting: (orgId: number, key: string, fallback: string) => repo.getOrganizationSetting(orgId, key, fallback) },
@@ -347,8 +358,14 @@ export async function syncOrganizationMailbox(
         : err.message.slice(0, 300);
       repo.recordMailSync(organizationId, connection.generation, { at, error: safeMessage });
       if (classified.outcome === "revoked_token") {
-        transitionMailboxConnection(repo, organizationId, "revoke_confirmed", { actor: "system", reason: classified.code });
-        log(`connections: organization #${organizationId} authorization revoked; reconnect required`, "warn");
+        const transitioned = transitionMailboxConnection(repo, organizationId, "revoke_confirmed", {
+          actor: "system", reason: classified.code, expectedGeneration: connection.generation,
+        });
+        if (transitioned?.lifecycle_state === "needs_reconnect" && transitioned.generation !== connection.generation) {
+          log(`connections: organization #${organizationId} authorization revoked; reconnect required`, "warn");
+        } else {
+          log(`connections: organization #${organizationId} stale invalid_grant observation ignored`, "warn");
+        }
       } else {
         repo.audit(null, "system", "mail_sync_failed", `organization ${organizationId}: ${classified.code}`);
         log(`connections: organization #${organizationId} sync failed — ${logField(err.message)}`, "error");

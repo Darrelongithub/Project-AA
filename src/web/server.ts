@@ -3221,7 +3221,12 @@ export function createApp(deps: WebDeps): Express {
       const infoResponse = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token.access_token)}`, {
         method: "GET", signal: AbortSignal.timeout(10_000),
       });
-      const tokenInfo = infoResponse.ok ? await infoResponse.json() as { scope?: string } : {};
+      if (!infoResponse.ok) {
+        repo.audit(null, req.staff!.username, "gmail_connect_tokeninfo_unavailable",
+          `organization ${orgId}: Google permission verification returned HTTP ${infoResponse.status}; no grant was saved`);
+        return res.redirect(settingsBack("Google could not verify the Gmail permissions just now. No credentials were saved; try connecting again shortly."));
+      }
+      const tokenInfo = await infoResponse.json() as { scope?: string };
       const grantedScopes = typeof tokenInfo.scope === "string" ? [...new Set(tokenInfo.scope.trim().split(/\s+/).filter(Boolean))].sort() : [];
       const scopeIdentifiersUnexpected = grantedScopes.some((scope) =>
         (/gmail\.(readonly|send)$/i.test(scope) || /\/auth\/gmail\./i.test(scope)) && !requiredScopes.includes(scope));
@@ -3229,7 +3234,7 @@ export function createApp(deps: WebDeps): Express {
         repo.audit(null, req.staff!.username, "gmail_connect_scope_strings_unexpected", `organization ${orgId}: Google permission identifiers differed from the expected values; connection stopped for owner review`);
         return res.redirect(settingsBack("Google returned an unexpected Gmail permission identifier. Nothing was saved; an owner must review the permission mapping before retrying."));
       }
-      if (!infoResponse.ok || requiredScopes.some((scope) => !grantedScopes.includes(scope))) {
+      if (requiredScopes.some((scope) => !grantedScopes.includes(scope))) {
         repo.audit(null, req.staff!.username, "gmail_connect_rejected_scope", `organization ${orgId}: Google did not grant the required Gmail read and send access`);
         return res.redirect(settingsBack("Google did not grant both required permissions to read and send Gmail. No mailbox credentials were saved; reconnect and approve both permissions."));
       }
@@ -3299,14 +3304,31 @@ export function createApp(deps: WebDeps): Express {
       return res.redirect(settingsBack("Connection testing is unavailable — this server was started without live mail sync."));
     }
     const result = await deps.organizationConnectionTest(orgId);
+    const currentAfterTest = repo.getMailConnection(orgId);
+    const staleTestMessage = "This mailbox connection changed while its test was running; the result was ignored. Test the current connection again.";
+    if (!currentAfterTest || currentAfterTest.generation !== connection.generation) {
+      repo.audit(null, req.staff!.username, "gmail_test_stale_result",
+        `organization ${orgId}: test result for generation ${connection.generation} ignored; current generation ${currentAfterTest?.generation ?? "missing"}`);
+      return res.redirect(settingsBack(staleTestMessage));
+    }
     if (!result.ok) {
       const classified = classifyGmailError(result.error);
       const message = classified.outcome === "revoked_token"
         ? "Google authorization is no longer valid; reconnect required."
         : result.error?.message ?? "Connection could not be verified.";
-      repo.recordMailSync(orgId, connection.generation, { at: new Date().toISOString(), error: message.slice(0, 300) });
+      const recorded = repo.recordMailSync(orgId, connection.generation, { at: new Date().toISOString(), error: message.slice(0, 300) });
+      if (!recorded) {
+        repo.audit(null, req.staff!.username, "gmail_test_stale_result", `organization ${orgId}: stale test failure for generation ${connection.generation} ignored`);
+        return res.redirect(settingsBack(staleTestMessage));
+      }
       if (classified.outcome === "revoked_token") {
-        transitionMailboxConnection(repo, orgId, "revoke_confirmed", { actor: req.staff!.username, reason: classified.code });
+        const revoked = transitionMailboxConnection(repo, orgId, "revoke_confirmed", {
+          actor: req.staff!.username, reason: classified.code, expectedGeneration: connection.generation,
+        });
+        if (!revoked || revoked.lifecycle_state !== "needs_reconnect" || revoked.lifecycle_reason !== "invalid_grant_confirmed") {
+          repo.audit(null, req.staff!.username, "gmail_test_stale_result", `organization ${orgId}: revoke result for generation ${connection.generation} was superseded`);
+          return res.redirect(settingsBack(staleTestMessage));
+        }
       } else {
         repo.audit(null, req.staff!.username, "gmail_test_failed", `organization ${orgId}: ${classified.code}`);
       }
@@ -3314,7 +3336,10 @@ export function createApp(deps: WebDeps): Express {
         ? "Not connected: Google authorization was revoked or expired. Reconnect this mailbox to restore service; its mailbox slot has been released."
         : `Gmail test connection failed for this organization: ${message}`));
     }
-    repo.recordMailSync(orgId, repo.getMailConnection(orgId)?.generation ?? 1, { at: new Date().toISOString(), clearError: true });
+    if (!repo.recordMailSync(orgId, connection.generation, { at: new Date().toISOString(), clearError: true })) {
+      repo.audit(null, req.staff!.username, "gmail_test_stale_result", `organization ${orgId}: stale test success for generation ${connection.generation} ignored`);
+      return res.redirect(settingsBack(staleTestMessage));
+    }
     repo.audit(null, req.staff!.username, "gmail_tested", `organization ${orgId}: test connection succeeded`);
     return res.redirect(settingsBack(
       result.messageCount
@@ -3354,7 +3379,11 @@ export function createApp(deps: WebDeps): Express {
       return res.redirect(settingsBack("No live mailbox — this server was started without mailbox sync."));
     }
     const connection = repo.getMailConnection(orgId);
-    if (connection?.lifecycle_state !== "connected") return res.redirect(settingsBack("Google verification is required before syncing this mailbox."));
+    if (connection?.lifecycle_state !== "connected") {
+      return res.redirect(settingsBack(connection?.lifecycle_state === "needs_reconnect"
+        ? "Google authorization needs reconnecting before syncing this mailbox. Reconnect to restore service; its mailbox slot has been released."
+        : "Google verification is required before syncing this mailbox."));
+    }
     const pass = await deps.organizationSync(orgId);
     if (!pass.ran) {
       return res.redirect(settingsBack("A sync for this organization is already running — give it a few seconds, then try again."));
@@ -3380,7 +3409,10 @@ export function createApp(deps: WebDeps): Express {
     }
     const connection = repo.getMailConnection(orgId);
     if (connection?.lifecycle_state !== "connected") {
-      return res.redirect(`/settings?msg=${encodeURIComponent("Google verification is required before backfilling this mailbox.")}#connections`);
+      const message = connection?.lifecycle_state === "needs_reconnect"
+        ? "Google authorization needs reconnecting before backfilling this mailbox. Reconnect to restore service; its mailbox slot has been released."
+        : "Google verification is required before backfilling this mailbox.";
+      return res.redirect(`/settings?msg=${encodeURIComponent(message)}#connections`);
     }
     const pass = await deps.organizationBackfill(orgId, days);
     if (!pass.ran) {

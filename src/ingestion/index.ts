@@ -14,7 +14,7 @@ import type { ProcessResult } from "../types";
 import { processEmail, type PipelineOptions } from "../pipeline";
 import type { PipelineContext } from "../pipeline/adapters";
 import { log, logField } from "../util/log";
-import { EmailTooLargeError, type GmailClient } from "./gmailClient";
+import { EmailTooLargeError, classifyGmailError, type GmailClient } from "./gmailClient";
 import { PlanLimitExceededError } from "../billing/plans";
 
 export async function ingestNewEmails(
@@ -74,6 +74,13 @@ export async function ingestNewEmails(
         repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null, null, organizationId, 0);
         log(`ingestion: ${id} parked — ${logField(msg)}`, "error");
         continue;
+      }
+      // Authentication failures are connection state, not message poison. Let
+      // the connection poll classify the revoke, record it generation-safely,
+      // and release the mailbox slot just as it does for listing failures.
+      if (classifyGmailError(e).outcome === "revoked_token") {
+        log(`ingestion: organization #${organizationId} authorization failed while fetching ${logField(id)}`, "error");
+        throw e;
       }
       const dl = repo.recordDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
       if (dl.dead) {
