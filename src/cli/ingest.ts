@@ -20,7 +20,7 @@ import { loadConfig } from "../config";
 import { openDb } from "../db/db";
 import { Repo } from "../db/repo";
 import { seedDefaults } from "../db/seed";
-import { ConnectionLocks, syncAllMailboxes, type ConnectionSyncDeps } from "../ingestion/connections";
+import { ConnectionLocks, connectionIsConnected, syncAllMailboxes, type ConnectionSyncDeps } from "../ingestion/connections";
 import { buildAdapters, type PipelineContext } from "../pipeline/adapters";
 import { GmailSender } from "../ingestion/sender";
 import { log, logField } from "../util/log";
@@ -50,15 +50,22 @@ async function main(): Promise<void> {
         clientSecret: cfg.gmail.clientSecret,
         refreshToken: cfg.gmail.refreshToken,
       });
-      log(`ingest: environment mailbox adopted by organization #${owner}`);
+      // F-05/PR #47: a complete credential tuple is not provider verification —
+      // the row is saved unverified and will not poll until Google confirms it.
+      log(`ingest: environment mailbox adopted by organization #${owner} — saved but unverified; it must be verified in Settings → Connections before it polls`);
     }
   }
 
-  const connected = repo.listMailConnections().filter((c) => c.refresh_token.trim() && c.address.trim());
-  if (connected.length === 0) {
+  const connections = repo.listMailConnections();
+  const pollable = connections.filter((c) => connectionIsConnected(c, { clientSecret: envSecret }));
+  if (pollable.length === 0) {
+    const unverified = connections.filter((c) => c.lifecycle_state === "needs_verification" && c.address.trim());
     console.error(
       [
         "No organization has a connected mailbox.",
+        ...(unverified.length
+          ? ["", `Mailbox connection(s) ${unverified.map((c) => `#${c.organization_id}`).join(", ")} are saved but UNVERIFIED — Google has not confirmed their identity or permissions, so they will not poll. Verify them in Settings → Connections.`]
+          : []),
         "",
         "Connect one through the console (Settings → Connections), or set GMAIL_* in .env",
         "for a single-customer deployment:",
@@ -86,7 +93,7 @@ async function main(): Promise<void> {
 
   const watch = process.argv.includes("--watch");
   do {
-    log(`ingest: pass starting across ${connected.length} connection(s)`);
+    log(`ingest: pass starting across ${pollable.length} connection(s)`);
     const results = await syncAllMailboxes(deps);
     let processed = 0;
     for (const result of results) {

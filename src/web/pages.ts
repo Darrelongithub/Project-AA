@@ -2516,7 +2516,12 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   const geminiKeySaved = repo.hasSecret("gemini_api_key", 1);
   const groqKeySaved = repo.hasSecret("groq_api_key", 1);
   const platformOperator = c.user.is_platform_owner === true || c.user.is_platform_admin === true;
-  const connected = Boolean(connection && connection.disabled !== "1" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
+  // A complete credential tuple is NOT provider verification (F-05): only a
+  // Google-verified row may claim "live sorting on" or offer sync/test. A
+  // saved-but-unverified row (manual save or environment adoption) offers the
+  // verify action and says plainly that it will not poll yet (R-47-1).
+  const connected = Boolean(connection && connection.lifecycle_state === "connected" && connection.disabled !== "1" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
+  const pendingVerification = Boolean(connection && connection.lifecycle_state === "needs_verification" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
   // AUX-2: a plain-`http://` redirect URI on a NON-LOOPBACK host can never
   // be registered with a Google OAuth web client — the classic
   // behind-a-proxy trap (the app sees the plain HTTP hop to the proxy,
@@ -2542,12 +2547,16 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
 <div class="card" id="gmail">
   <h2>Gmail mailbox connection ${connected
     ? `<span class="badge b-green">connected — live sorting on</span>`
-    : `<span class="badge b-orange">not connected</span>`}</h2>
+    : pendingVerification
+      ? `<span class="badge b-orange">saved — awaiting Google verification</span>`
+      : `<span class="badge b-orange">not connected</span>`}</h2>
   <p class="small muted" style="margin-top:-6px">Connect the case intake mailbox so incoming mail is fetched, triaged and sorted automatically every minute.</p>
   ${proxyUriWarning}
-  ${!connected && (gAddress || gClientId || gClientSecret || gRefresh)
-    ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail for this organization is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingConnectionParts(connection ?? null, { clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GMAIL_OAUTH_CLIENT_SECRET }).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
-    : ""}
+  ${pendingVerification
+    ? `<p class="small" style="color:var(--orange);margin-top:10px"><b>Saved, but NOT verified.</b> Google has not yet confirmed this mailbox's identity or its read and send permissions, so it is not counted and will not be polled. Press <b>Verify with Google</b> below — the mailbox becomes connected only when Google confirms it.</p>`
+    : !connected && (gAddress || gClientId || gClientSecret || gRefresh)
+      ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail for this organization is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingConnectionParts(connection ?? null, { clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GMAIL_OAUTH_CLIENT_SECRET }).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
+      : ""}
   <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
     <li><b>EASY:</b> if your admin set <span class="mono">GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET</span> in the environment, just press <b>Connect with Google…</b> — sign in as the intake Gmail and approve. No console steps needed. Otherwise:</li>
   <div class="card" style="background:#f0fdf4;border-color:#bbf7d0;margin-bottom:14px;padding:16px 18px">
@@ -2587,6 +2596,11 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
     </details>
   </form>
 
+  ${pendingVerification ? `
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+    <form method="post" action="/settings/gmail/verify" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn">Verify with Google</button></form>
+    <span class="small muted">Runs the provider check: mailbox identity, read and send permissions. Nothing is promoted unless Google confirms all of it.</span>
+  </div>` : ""}
   ${connected ? `
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
     <form method="post" action="/settings/gmail/test" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn ghost">Test connection</button></form>
