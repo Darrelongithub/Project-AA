@@ -122,7 +122,7 @@ async function main(): Promise<void> {
   // ONE sender for every organization: it resolves the tenant's OWN connection
   // per send and refuses when that tenant has none. A restore drill gets the
   // recording sender instead, so a restored copy can never mail a customer.
-  const sender: EmailSender = restoreDrill ? new MockSender() : new GmailSender({ repo, envSecret });
+  const sender: EmailSender = cfg.mode !== "live" || restoreDrill ? new MockSender() : new GmailSender({ repo, envSecret });
   const adapters = buildAdapters(cfg, sender, repo);
   const ctx: PipelineContext = { repo, adapters, jsonlPath: cfg.logToFile ? "./logs/decisions.jsonl" : undefined };
 
@@ -147,6 +147,7 @@ async function main(): Promise<void> {
   // manual sync for one tenant never waits on another tenant's poll, and a
   // failing mailbox is reported on its own connection without stopping the rest.
   const pollAll = async (): Promise<Error | null> => {
+    if (cfg.mode !== "live" || restoreDrill) return null;
     const results = await syncAllMailboxes(deps);
     const failed = results.filter((result) => result.error);
     if (failed.length) {
@@ -162,6 +163,7 @@ async function main(): Promise<void> {
 
   /** Settings → "Sync now" for the acting administrator's own organization. */
   const syncOne = async (organizationId: number): Promise<{ ran: boolean; result: Error | null }> => {
+    if (cfg.mode !== "live") return { ran: false, result: new Error("Mock mode: mailbox sync is disabled. Set MODE=live to sync mail.") };
     if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
     if (!repo.getMailConnection(organizationId)) {
       return { ran: true, result: new Error("No mailbox is connected for this organization yet.") };
@@ -172,6 +174,7 @@ async function main(): Promise<void> {
 
   /** Settings → "Pull older mail" for the acting administrator's own organization. */
   const backfillOne = async (organizationId: number, days: number): Promise<{ ran: boolean; result: Error | null }> => {
+    if (cfg.mode !== "live") return { ran: false, result: new Error("Mock mode: mailbox backfill is disabled. Set MODE=live to pull older mail.") };
     if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
     const result = await backfillOrganizationMailbox(deps, organizationId, days, { pipelineOptions });
     return { ran: result.ran, result: result.error };
@@ -182,9 +185,11 @@ async function main(): Promise<void> {
     ctx,
     organizationSync: syncOne,
     organizationBackfill: backfillOne,
-    organizationConnectionTest: (organizationId: number) => (restoreDrill
-      ? Promise.resolve({ ok: false, error: new Error("Restore drill: live mailbox polling is disabled."), messageCount: 0 })
-      : testOrganizationConnection({ repo, envSecret }, organizationId)),
+    organizationConnectionTest: (organizationId: number) => (cfg.mode !== "live"
+      ? Promise.resolve({ ok: false, error: new Error("Mock mode: mailbox connection test is disabled. Set MODE=live to test the connection."), messageCount: 0 })
+      : restoreDrill
+        ? Promise.resolve({ ok: false, error: new Error("Restore drill: live mailbox polling is disabled."), messageCount: 0 })
+        : testOrganizationConnection({ repo, envSecret }, organizationId)),
     gmailConfigured: cfg.mode === "live",
     gmailAddress: cfg.gmail?.address,
   });
@@ -200,7 +205,9 @@ async function main(): Promise<void> {
       );
     }
     const anyConnection = repo.listMailConnections().some((connection) => connection.refresh_token.trim() && connection.address.trim());
-    if (!anyConnection) {
+    if (cfg.mode !== "live") {
+      log("serve: mock mode — outbound mail is recorded only; mailbox polling, sync, backfill and connection tests are disabled.");
+    } else if (!anyConnection) {
       log(
         "serve: MAIL IS NOT CONNECTED for any organization — automated replies are held as queued drafts and NOT delivered. " +
         "Each organization connects its own mailbox under Settings → Connections.",
@@ -289,7 +296,7 @@ async function main(): Promise<void> {
   // Live inbox polling, one connection at a time inside the pass. Runs always
   // (apart from a restore drill): a mailbox connected from Settings is picked
   // up by the next tick, no restart needed.
-  if (!restoreDrill) {
+  if (cfg.mode === "live" && !restoreDrill) {
     await guardedPoll();
     setInterval(() => { void guardedPoll(); }, 60_000);
   }
