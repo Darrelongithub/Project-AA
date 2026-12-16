@@ -28,6 +28,9 @@ console.log("CHILD", child.stdout.trim(), child.stderr.trim());
 
 db = openDb(file);
 repo = new Repo(db);
+// The claim lease is 30 minutes. Advance the synthetic abandoned claim by
+// 31 minutes to model a process that crashed and remained down past the lease.
+db.prepare("UPDATE processed_emails SET claimed_at=datetime('now','-1861 seconds') WHERE organization_id=1 AND email_id='m-crash'").run();
 const before = {
   isProcessedAfterRestart: repo.isProcessed("m-crash", 1),
   applicants: (db.prepare("SELECT COUNT(*) AS n FROM applicants WHERE organization_id=1").get() as {n:number}).n,

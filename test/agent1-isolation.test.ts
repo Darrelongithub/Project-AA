@@ -95,10 +95,12 @@ beforeAll(async () => {
   repo.saveMailConnection(orgA, {
     address: "intake@alpha.example", clientId: "alpha-client-id",
     clientSecret: "alpha-client-secret", refreshToken: "alpha-refresh-token",
+    lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
   });
   repo.saveMailConnection(orgB, {
     address: "intake@beta.example", clientId: "beta-client-id",
     clientSecret: "beta-client-secret", refreshToken: "beta-refresh-token",
+    lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
   });
 
   const ctx: PipelineContext = {

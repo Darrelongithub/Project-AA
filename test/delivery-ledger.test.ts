@@ -127,6 +127,7 @@ function sandboxRepo(): { repo: Repo; sender: GmailSender } {
   repo.saveMailConnection(1, {
     address: "intake@example.org", clientId: "sandbox-client-id",
     clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token",
+    lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
   });
   return { repo, sender: new GmailSender({ repo, clientFor: () => sandboxClient() }) };
 }
@@ -253,6 +254,7 @@ describe("staff send path — ambiguity holds the draft and blocks resends", () 
     repo.saveMailConnection(1, {
       address: "intake@example.org", clientId: "sandbox-client-id",
       clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token",
+      lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
     });
     senderCalls = { count: 0 };
     failWith = null;

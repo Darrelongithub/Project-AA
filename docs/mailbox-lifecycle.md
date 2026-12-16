@@ -55,10 +55,24 @@ logs or audit details.
 ## Migration and rollback
 
 The migration adds lifecycle, scope and verification columns plus the
-non-secret ownership-claims table. Existing complete runtime rows are
-conservatively backfilled to `connected`; incomplete legacy rows become
-`needs_verification`. The compatibility billing mirror is reconciled from the
-backfilled contract, and new rows do not get legacy backfilled on later boots.
+non-secret ownership-claims table. Existing legacy rows are conservatively
+backfilled to `connected` when address, client ID, and refresh token are
+present and either a stored client secret or the installation's
+`GOOGLE_CLIENT_SECRET` / `GMAIL_OAUTH_CLIENT_SECRET` fallback is available;
+incomplete rows become `needs_verification`. The compatibility billing mirror
+is reconciled from the backfilled contract, and new rows do not get legacy
+backfilled on later boots. Direct/environment credential saves do not establish
+provider identity or scopes and therefore remain `needs_verification` until
+Google verification succeeds.
+
+The same additive migration adds `claimed_at` and `completed_at` to
+`processed_emails`. Existing rows are backfilled as completed so their dedupe
+behavior is preserved. New claims are completed only after the pipeline returns
+successfully; unfinished claims older than the 30-minute lease are released at
+the next mailbox poll, allowing a crashed worker's message to be retried. The
+lease intentionally avoids racing a still-running short-lived worker; recovery
+is not immediate on restart.
+
 Rollback is a code revert; the additive columns/table are harmless and are not
 destructive.
 

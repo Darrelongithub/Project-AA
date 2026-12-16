@@ -157,6 +157,7 @@ function sandboxRepo(organizationId = 1): Repo {
   repo.saveMailConnection(organizationId, {
     address: "intake@example.org", clientId: "sandbox-client-id",
     clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token",
+    lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
   });
   return repo;
 }
@@ -321,7 +322,10 @@ describe("end to end: a configured tenant's automated reply is delivered", () =>
       action: { ...statusRule.action, reply_action: "send" },
     });
 
-    repo.saveMailConnection(1, { address: "intake@example.org", clientId: "sandbox-client-id", clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token" });
+    repo.saveMailConnection(1, {
+      address: "intake@example.org", clientId: "sandbox-client-id", clientSecret: "sandbox-client-secret", refreshToken: "sandbox-refresh-token",
+      lifecycleState: "connected", grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", verifiedAt: "2026-12-16T00:00:00.000Z",
+    });
     const sender = senderForSandbox(repo);
     const ctx: PipelineContext = {
       repo,
