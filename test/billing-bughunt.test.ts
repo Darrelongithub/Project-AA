@@ -16,12 +16,23 @@ import { decryptBillingSecret, encryptBillingSecret } from "../src/billing/crypt
 import { PaystackClient, PaystackError, parsePaystackWebhook } from "../src/billing/paystack";
 import { billingAccess } from "../src/billing/policy";
 import {
+  BILLING_CARD_UPDATE_TERMS_VERSION,
+  BILLING_RECOVERY_TERMS_VERSION,
+  BILLING_TRIAL_TERMS_VERSION,
   beginBillingCheckout,
   handlePaystackWebhook,
   paystackEventId,
   runBillingSweep,
   verifyAndProcessCheckout,
 } from "../src/billing/service";
+import {
+  BILLING_TRIAL_TERMS_VERSION as TRIAL_TERMS_MODULE,
+  LEGACY_BILLING_TERMS_VERSIONS,
+  LEGACY_MONTHLY_PRICE_MINOR,
+  PLAN_PRICE_LABEL,
+  SUBSCRIPTION_PLAN,
+  monthlyAmountMinorForTerms,
+} from "../src/billing/plans";
 import type { BillingSubscription } from "../src/billing/types";
 import { createApp, runEscalationSweep } from "../src/web/server";
 import { processEmail } from "../src/pipeline";
@@ -149,7 +160,7 @@ describe("I1 — amount, currency, channel, and identity bound to intent", () =>
       reference: "ref_meta_bool",
       purpose: "card_setup",
       billingEmail: "café@example.test",
-      consentVersion: "kes7500-monthly-trial-v1",
+      consentVersion: BILLING_TRIAL_TERMS_VERSION,
       consentedAt: "2026-12-07T10:00:00.000Z",
       expiresAt: "2026-12-07T10:30:00.000Z",
     });
@@ -167,7 +178,7 @@ describe("I1 — amount, currency, channel, and identity bound to intent", () =>
         channel: "card",
         customer: { customer_code: "CUS_1", email: "café@example.test" },
         authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
-        metadata: { billing_org_id: true, billing_attempt: "card_setup", billing_terms: "kes7500-monthly-trial-v1" },
+        metadata: { billing_org_id: true, billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION },
       },
     })) as typeof fetch;
     await expect(verifyAndProcessCheckout(repo, "ref_meta_bool")).rejects.toMatchObject({ code: "checkout_metadata_mismatch" });
@@ -185,7 +196,7 @@ describe("I1 — amount, currency, channel, and identity bound to intent", () =>
         channel: "card",
         customer: { customer_code: "CUS_1", email: "café@example.test" },
         authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
-        metadata: { billing_org_id: [1], billing_attempt: "card_setup", billing_terms: "kes7500-monthly-trial-v1" },
+        metadata: { billing_org_id: [1], billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION },
       },
     })) as typeof fetch;
     await expect(verifyAndProcessCheckout(repo, "ref_meta_bool")).rejects.toMatchObject({ code: "checkout_metadata_mismatch" });
@@ -205,7 +216,7 @@ describe("I1 — amount, currency, channel, and identity bound to intent", () =>
           channel: "card",
           customer: { customer_code: "CUS_1", email: "CAFE\u0301@EXAMPLE.TEST" },
           authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
-          metadata: JSON.stringify({ billing_org_id: "1", billing_attempt: "card_setup", billing_terms: "kes7500-monthly-trial-v1" }),
+          metadata: JSON.stringify({ billing_org_id: "1", billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION }),
         },
       });
     }) as typeof fetch;
@@ -229,7 +240,7 @@ describe("I1 — amount, currency, channel, and identity bound to intent", () =>
         id: 2001,
         reference: "ren_noncard",
         status: "success",
-        amount: 750_000,
+        amount: SUBSCRIPTION_PLAN.monthlyPriceMinor,
         currency: "KES",
         paid_at: "2026-12-07T00:01:00.000Z",
         channel: "mobile_money",
@@ -324,7 +335,7 @@ describe("I3 — paid time cannot be revoked or truncated", () => {
     billing.applyVerifiedPayment({
       organizationId: 1, provider: "paystack", providerReference: "rec_now",
       idempotencyKey: "checkout:rec_now", kind: "manual_recovery",
-      amountMinor: 750_000, currency: "KES",
+      amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
       periodStart: "2026-12-01T00:00:00.000Z", periodEnd: "2027-01-01T00:00:00.000Z",
       paidAt: "2026-12-01T00:01:00.000Z", eventId: "evt_rec_now",
     });
@@ -333,7 +344,7 @@ describe("I3 — paid time cannot be revoked or truncated", () => {
     expect(() => billing.applyVerifiedPayment({
       organizationId: 1, provider: "paystack", providerReference: "tc_old",
       idempotencyKey: `renewal:1:${trialEnd}`, kind: "trial_conversion",
-      amountMinor: 750_000, currency: "KES",
+      amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
       periodStart: trialEnd, periodEnd: "2026-12-08T00:01:00.000Z",
       paidAt: "2026-11-08T00:02:00.000Z", eventId: "evt_late_tc_old",
     })).toThrow("does not match the current subscription period");
@@ -355,13 +366,13 @@ describe("I3 — paid time cannot be revoked or truncated", () => {
     // Older expired attempt rec_1 + newer attempt rec_2 (customer paid both tabs).
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "rec_1", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: new Date(now.getTime() - 60 * 60_000).toISOString(),
       expiresAt: new Date(now.getTime() - 30 * 60_000).toISOString(),
     });
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "rec_2", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: new Date(now.getTime() - 5 * 60_000).toISOString(),
       expiresAt: new Date(now.getTime() + 25 * 60_000).toISOString(),
     });
@@ -374,13 +385,13 @@ describe("I3 — paid time cannot be revoked or truncated", () => {
           id: ref === "rec_1" ? 3001 : 3002,
           reference: ref,
           status: "success",
-          amount: 750_000,
+          amount: SUBSCRIPTION_PLAN.monthlyPriceMinor,
           currency: "KES",
           paid_at: paidAt,
           channel: "card",
           customer: { customer_code: "CUS_1", email: "owner@example.test" },
           authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
-          metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: "kes7500-monthly-recovery-v2" },
+          metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
         },
       });
     }) as typeof fetch;
@@ -407,17 +418,17 @@ describe("I3 — paid time cannot be revoked or truncated", () => {
 
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "rec_unver", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: paidAt, expiresAt: new Date(now.getTime() + 30 * 60_000).toISOString(),
     });
     globalThis.fetch = (async () => jsonResponse({
       status: true,
       data: {
-        id: 3010, reference: "rec_unver", status: "success", amount: 750_000, currency: "KES",
+        id: 3010, reference: "rec_unver", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
         paid_at: paidAt, channel: "card",
         customer: { customer_code: "CUS_1", email: "owner@example.test" },
         authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
-        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: "kes7500-monthly-recovery-v2" },
+        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
       },
     })) as typeof fetch;
     await verifyAndProcessCheckout(repo, "rec_unver");
@@ -442,7 +453,7 @@ describe("I3 — paid time cannot be revoked or truncated", () => {
     billing.applyVerifiedPayment({
       organizationId: 1, provider: "paystack", providerReference: "rec_paid",
       idempotencyKey: "checkout:rec_paid", kind: "manual_recovery",
-      amountMinor: 750_000, currency: "KES",
+      amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
       periodStart: "2026-12-01T01:01:00.000Z", periodEnd: "2027-01-01T01:01:00.000Z",
       paidAt: "2026-12-01T01:01:00.000Z", eventId: "evt_rec_paid",
     });
@@ -481,18 +492,18 @@ describe("I4 — exactly-once side effects and webhook event ids", () => {
     db!.prepare("UPDATE billing_subscriptions SET status='payment_failed' WHERE organization_id=1").run();
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "rec_old_nonreuse", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: paidAt, expiresAt: "2026-12-07T08:30:00.000Z",
     });
 
     globalThis.fetch = (async () => jsonResponse({
       status: true,
       data: {
-        id: 4001, reference: "rec_old_nonreuse", status: "success", amount: 750_000, currency: "KES",
+        id: 4001, reference: "rec_old_nonreuse", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
         paid_at: paidAt, channel: "card",
         customer: { customer_code: "CUS_OLD", email: "owner@example.test" },
         authorization: { authorization_code: "AUTH_OLD", reusable: false, last4: "0000", brand: "Mastercard" },
-        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: "kes7500-monthly-recovery-v2" },
+        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
       },
     })) as typeof fetch;
 
@@ -525,7 +536,7 @@ describe("I4 — exactly-once side effects and webhook event ids", () => {
       card_last4='1111' WHERE organization_id=1`).run(originalCt);
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "rec_revoked", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: "2026-12-07T08:00:00.000Z", expiresAt: "2026-12-07T08:30:00.000Z",
     });
     // Revoke after checkout was started.
@@ -534,11 +545,11 @@ describe("I4 — exactly-once side effects and webhook event ids", () => {
     globalThis.fetch = (async () => jsonResponse({
       status: true,
       data: {
-        id: 4002, reference: "rec_revoked", status: "success", amount: 750_000, currency: "KES",
+        id: 4002, reference: "rec_revoked", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
         paid_at: "2026-12-07T08:06:00.000Z", channel: "card",
         customer: { customer_code: "CUS_ATTACK", email: "owner@example.test" },
         authorization: { authorization_code: "AUTH_NEW", reusable: false, last4: "9999", brand: "Visa" },
-        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: "kes7500-monthly-recovery-v2" },
+        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
       },
     })) as typeof fetch;
 
@@ -581,7 +592,7 @@ describe("I4 — exactly-once side effects and webhook event ids", () => {
     const paidAt = new Date().toISOString();
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "rec_race", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: paidAt, expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
     });
     globalThis.fetch = (async () => {
@@ -589,11 +600,11 @@ describe("I4 — exactly-once side effects and webhook event ids", () => {
       return jsonResponse({
         status: true,
         data: {
-          id: 4050, reference: "rec_race", status: "success", amount: 750_000, currency: "KES",
+          id: 4050, reference: "rec_race", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
           paid_at: paidAt, channel: "card",
           customer: { customer_code: "CUS_R", email: "owner@example.test" },
           authorization: { authorization_code: "AUTH_R", reusable: true, last4: "4242", brand: "Visa" },
-          metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: "kes7500-monthly-recovery-v2" },
+          metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
         },
       });
     }) as typeof fetch;
@@ -618,7 +629,7 @@ describe("I5 — KES 3 verification refund lifecycle and out-of-order webhooks",
     const { repo, billing } = setupRepo();
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "setup_ooo", purpose: "card_setup",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-trial-v1",
+      billingEmail: "owner@example.test", consentVersion: BILLING_TRIAL_TERMS_VERSION,
       consentedAt: "2026-12-07T10:00:00.000Z", expiresAt: "2026-12-07T10:30:00.000Z",
     });
 
@@ -640,7 +651,7 @@ describe("I5 — KES 3 verification refund lifecycle and out-of-order webhooks",
           paid_at: "2026-12-07T10:01:00.000Z", channel: "card",
           customer: { customer_code: "CUS_OOO", email: "owner@example.test" },
           authorization: { authorization_code: "AUTH_OOO", reusable: true, last4: "4242", brand: "Visa" },
-          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: "kes7500-monthly-trial-v1" },
+          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION },
         },
       });
     }) as typeof fetch;
@@ -664,7 +675,7 @@ describe("I5 — KES 3 verification refund lifecycle and out-of-order webhooks",
     billing.applyVerifiedPayment({
       organizationId: 1, provider: "paystack", providerReference: "plan_ref_1",
       idempotencyKey: "checkout:plan_ref_1", kind: "manual_recovery",
-      amountMinor: 750_000, currency: "KES",
+      amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
       periodStart: "2026-12-07T00:01:00.000Z", periodEnd: "2027-01-07T00:01:00.000Z",
       paidAt: "2026-12-07T00:01:00.000Z", eventId: "evt_plan_1",
     });
@@ -708,7 +719,7 @@ describe("I5 — KES 3 verification refund lifecycle and out-of-order webhooks",
 
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "setup_401", purpose: "card_setup",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-trial-v1",
+      billingEmail: "owner@example.test", consentVersion: BILLING_TRIAL_TERMS_VERSION,
       consentedAt: "2026-12-07T10:00:00.000Z", expiresAt: "2026-12-07T10:30:00.000Z",
     });
     globalThis.fetch = (async (url) => {
@@ -720,7 +731,7 @@ describe("I5 — KES 3 verification refund lifecycle and out-of-order webhooks",
           paid_at: "2026-12-07T10:01:00.000Z", channel: "card",
           customer: { customer_code: "CUS_401", email: "owner@example.test" },
           authorization: { authorization_code: "AUTH_401", reusable: true, last4: "4242", brand: "Visa" },
-          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: "kes7500-monthly-trial-v1" },
+          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION },
         },
       });
     }) as typeof fetch;
@@ -757,7 +768,7 @@ describe("I6 / I7 / I8 — no double debit, no charge after cancel/revoke, no st
         return jsonResponse({
           status: true,
           data: {
-            id: 6001, reference: ref, status: "success", amount: 750_000, currency: "KES",
+            id: 6001, reference: ref, status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
             paid_at: "2026-12-07T00:00:05.000Z", channel: "card",
             customer: { customer_code: "CUS_1", email: "owner@example.test" },
             authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
@@ -855,7 +866,7 @@ describe("I6 / I7 / I8 — no double debit, no charge after cancel/revoke, no st
       charge_customer_ref, charge_email, charge_authorization_ciphertext, kind, amount_minor, currency,
       status, period_start, period_end, attempt_count, next_attempt_at)
       VALUES (1, 'paystack', 'stale_claim_1', 'renewal:1:2026-12-01T00:00:00.000Z',
-      'CUS_OLD', 'owner@example.test', ?, 'trial_conversion', 750000, 'KES',
+      'CUS_OLD', 'owner@example.test', ?, 'trial_conversion', ${SUBSCRIPTION_PLAN.monthlyPriceMinor}, 'KES',
       'pending', '2026-12-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z', 0, '2026-12-01T00:00:00.000Z')`)
       .run(staleCt);
 
@@ -1275,7 +1286,7 @@ describe("§3 — time injection and displayed truth vs enforced truth", () => {
       return jsonResponse({
         status: true,
         data: {
-          id: 7001, reference: "iso_ref", status: "pending", amount: 750_000, currency: "KES",
+          id: 7001, reference: "iso_ref", status: "pending", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
           paid_at: null, channel: "card",
           customer: { customer_code: "CUS_1", email: "owner@example.test" },
           authorization: { authorization_code: "AUTH_1", reusable: true },
@@ -1323,7 +1334,7 @@ describe("§3 — time injection and displayed truth vs enforced truth", () => {
     // 1. Trial card_setup: webhook processes first, callback arrives second.
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "cb_after_wh_trial", purpose: "card_setup",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-trial-v1",
+      billingEmail: "owner@example.test", consentVersion: BILLING_TRIAL_TERMS_VERSION,
       consentedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
     });
     globalThis.fetch = (async (url) => {
@@ -1335,7 +1346,7 @@ describe("§3 — time injection and displayed truth vs enforced truth", () => {
           paid_at: new Date().toISOString(), channel: "card",
           customer: { customer_code: "CUS_CB", email: "owner@example.test" },
           authorization: { authorization_code: "AUTH_CB", reusable: true, last4: "4242", brand: "Visa" },
-          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: "kes7500-monthly-trial-v1" },
+          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION },
         },
       });
     }) as typeof fetch;
@@ -1353,17 +1364,17 @@ describe("§3 — time injection and displayed truth vs enforced truth", () => {
     const paidAt = new Date().toISOString();
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "paystack", reference: "cb_after_wh_rec", purpose: "manual_recovery",
-      billingEmail: "owner@example.test", consentVersion: "kes7500-monthly-recovery-v2",
+      billingEmail: "owner@example.test", consentVersion: BILLING_RECOVERY_TERMS_VERSION,
       consentedAt: paidAt, expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
     });
     globalThis.fetch = (async () => jsonResponse({
       status: true,
       data: {
-        id: 8002, reference: "cb_after_wh_rec", status: "success", amount: 750_000, currency: "KES",
+        id: 8002, reference: "cb_after_wh_rec", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
         paid_at: paidAt, channel: "card",
         customer: { customer_code: "CUS_CB", email: "owner@example.test" },
         authorization: { authorization_code: "AUTH_CB", reusable: true, last4: "4242", brand: "Visa" },
-        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: "kes7500-monthly-recovery-v2" },
+        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
       },
     })) as typeof fetch;
 
@@ -1374,5 +1385,116 @@ describe("§3 — time injection and displayed truth vs enforced truth", () => {
     });
     expect(cbRec.status).toBe(303);
     expect(cbRec.headers.get("location")).toBe("/billing?notice=payment-confirmed");
+  });
+});
+
+describe("terms versions — KES 20,000 current terms with grandfathered kes7500 records", () => {
+  const legacyTrial = "kes7500-monthly-trial-v1";
+  const legacyRecovery = "kes7500-monthly-recovery-v2";
+
+  it("exposes the approved KES 20,000 price, label, and new terms versions as the current terms", () => {
+    expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(2_000_000);
+    expect(PLAN_PRICE_LABEL).toBe("KES 20,000");
+    expect(BILLING_TRIAL_TERMS_VERSION).toBe(TRIAL_TERMS_MODULE);
+    expect(BILLING_TRIAL_TERMS_VERSION).not.toMatch(/kes7500/);
+    expect(BILLING_CARD_UPDATE_TERMS_VERSION).toBe("kes20000-monthly-card-update-v1");
+    expect(BILLING_RECOVERY_TERMS_VERSION).toBe("kes20000-monthly-recovery-v1");
+    expect(LEGACY_BILLING_TERMS_VERSIONS).toEqual(["kes7500-monthly-trial-v1", "kes7500-monthly-card-update-v1", "kes7500-monthly-recovery-v2"]);
+    expect(monthlyAmountMinorForTerms(BILLING_TRIAL_TERMS_VERSION)).toBe(2_000_000);
+    expect(monthlyAmountMinorForTerms(legacyTrial)).toBe(LEGACY_MONTHLY_PRICE_MINOR);
+    expect(monthlyAmountMinorForTerms(legacyRecovery)).toBe(750_000);
+  });
+
+  it("grandfathers a pre-existing kes7500 recovery checkout and webhook at KES 7,500 while new recovery charges KES 20,000", async () => {
+    const { repo, billing } = setupRepo();
+    db!.prepare("UPDATE billing_subscriptions SET status='payment_failed' WHERE organization_id=1").run();
+    const paidAt = "2026-12-10T08:00:00.000Z";
+
+    // Pre-existing checkout attempt recorded under the old KES 7,500 recovery terms.
+    billing.createCheckoutAttempt({
+      organizationId: 1, provider: "paystack", reference: "legacy_rec_1", purpose: "manual_recovery",
+      billingEmail: "owner@example.test", consentVersion: legacyRecovery,
+      consentedAt: "2026-12-10T07:50:00.000Z", expiresAt: "2026-12-10T08:20:00.000Z",
+    });
+    expect(billing.listPayments(1).find((p) => p.provider_reference === "legacy_rec_1"))
+      .toMatchObject({ kind: "manual_recovery", amount_minor: LEGACY_MONTHLY_PRICE_MINOR });
+
+    // A KES 20,000 settled amount must NOT satisfy the grandfathered KES 7,500 intent.
+    globalThis.fetch = (async () => jsonResponse({
+      status: true,
+      data: {
+        id: 9101, reference: "legacy_rec_1", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
+        paid_at: paidAt, channel: "card",
+        customer: { customer_code: "CUS_LEGACY", email: "owner@example.test" },
+        authorization: { authorization_code: "AUTH_L", reusable: true, last4: "4242", brand: "Visa" },
+        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: legacyRecovery },
+      },
+    })) as typeof fetch;
+    await expect(verifyAndProcessCheckout(repo, "legacy_rec_1")).rejects.toMatchObject({ code: "payment_mismatch" });
+
+    // The exact legacy 7,500 webhook + callback reconcile normally.
+    globalThis.fetch = (async () => jsonResponse({
+      status: true,
+      data: {
+        id: 9102, reference: "legacy_rec_1", status: "success", amount: LEGACY_MONTHLY_PRICE_MINOR, currency: "KES",
+        paid_at: paidAt, channel: "card",
+        customer: { customer_code: "CUS_LEGACY", email: "owner@example.test" },
+        authorization: { authorization_code: "AUTH_L", reusable: true, last4: "4242", brand: "Visa" },
+        metadata: { billing_org_id: 1, billing_attempt: "manual_recovery", billing_terms: legacyRecovery },
+      },
+    })) as typeof fetch;
+    const raw = Buffer.from(JSON.stringify({ event: "charge.success", data: { id: 9102, reference: "legacy_rec_1" } }));
+    expect((await handlePaystackWebhook(repo, raw, sign(raw))).outcome).toBe("payment_applied");
+    const sub = billing.get(1)!;
+    expect(sub.status).toBe("active");
+    expect(sub.consent_version).toBe(legacyRecovery);
+    expect(billingAccess(sub, new Date(paidAt)).decision).toBe("full_access");
+
+    // A brand-new recovery flow after the price change issues the KES 20,000 terms version.
+    db!.prepare("UPDATE billing_subscriptions SET status='payment_failed', current_period_verified=0, current_period_start=NULL, current_period_end=NULL WHERE organization_id=1").run();
+    let newInit: Record<string, unknown> | null = null;
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/transaction/initialize")) {
+        newInit = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({ status: true, data: {
+          authorization_url: "https://checkout.paystack.com/new_rec", access_code: "new_rec", reference: newInit.reference,
+        } });
+      }
+      throw new Error(`unexpected ${url}`);
+    }) as typeof fetch;
+    await beginBillingCheckout({ repo, organizationId: 1, purpose: "manual_recovery", email: "owner@example.test", consented: true });
+    expect(newInit).toMatchObject({ amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, metadata: { billing_terms: BILLING_RECOVERY_TERMS_VERSION } });
+  });
+
+  it("grandfathers a pre-existing kes7500 trial checkout whose provider metadata still echoes kes7500", async () => {
+    const { repo, billing } = setupRepo();
+    billing.createCheckoutAttempt({
+      organizationId: 1, provider: "paystack", reference: "legacy_setup_1", purpose: "card_setup",
+      billingEmail: "owner@example.test", consentVersion: legacyTrial,
+      consentedAt: "2026-12-07T10:00:00.000Z", expiresAt: "2026-12-07T10:30:00.000Z",
+    });
+    globalThis.fetch = (async (url) => {
+      if (String(url).endsWith("/refund")) return jsonResponse({ status: true, data: { status: "processed" } });
+      return jsonResponse({
+        status: true,
+        data: {
+          id: 9201, reference: "legacy_setup_1", status: "success", amount: 300, currency: "KES",
+          paid_at: "2026-12-07T10:01:00.000Z", channel: "card",
+          customer: { customer_code: "CUS_LEGACY", email: "owner@example.test" },
+          authorization: { authorization_code: "AUTH_LEGACY", reusable: true, last4: "4242", brand: "Visa" },
+          metadata: { billing_org_id: 1, billing_attempt: "card_setup", billing_terms: legacyTrial },
+        },
+      });
+    }) as typeof fetch;
+    expect((await verifyAndProcessCheckout(repo, "legacy_setup_1")).outcome).toBe("trial_started");
+    const sub = billing.get(1)!;
+    expect(sub.status).toBe("trialing");
+    expect(sub.consent_version).toBe(legacyTrial);
+
+    // Its trial conversion still charges the KES 7,500 the customer consented to.
+    const conversion = billing.claimDueCharge({ organizationId: 1, reference: "legacy_conv_1", dueAt: sub.trial_ends_at! });
+    expect(conversion?.claimed).toBe(true);
+    expect(billing.chargeDetails("paystack", "legacy_conv_1")?.amount_minor).toBe(LEGACY_MONTHLY_PRICE_MINOR);
   });
 });

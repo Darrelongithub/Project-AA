@@ -1,7 +1,7 @@
 /** Organization-scoped persistence for subscriptions and provider payment events. */
 import type { Database } from "better-sqlite3";
 import { billingAccess } from "../billing/policy";
-import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN } from "../billing/plans";
+import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN, monthlyAmountMinorForTerms } from "../billing/plans";
 import type { BillingPaymentStatus, BillingSubscription, BillingSubscriptionStatus } from "../billing/types";
 
 interface BillingRow extends Omit<BillingSubscription, "cancel_at_period_end" | "current_period_verified" | "card_auth_reusable"> {
@@ -133,7 +133,10 @@ export class BillingRepository {
     const email = input.billingEmail.trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("A valid billing email is required");
     if (!input.provider || !input.reference || !input.consentVersion || !input.consentedAt) throw new Error("Incomplete checkout consent details");
-    const amount = input.purpose === "card_setup" ? 300 : SUBSCRIPTION_PLAN.monthlyPriceMinor;
+    // The monthly amount is bound to the consent version being recorded: new
+    // kes20000-* consents record the current plan price, while grandfathered
+    // kes7500-* consents (pre-existing terms) keep their KES 7,500 amount.
+    const amount = input.purpose === "card_setup" ? 300 : monthlyAmountMinorForTerms(input.consentVersion);
     const result = this.db.transaction(() => {
       const subscription = this.get(input.organizationId);
       if (!subscription) throw new Error("Billing record not found");
@@ -428,7 +431,7 @@ export class BillingRepository {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
         .run(input.organizationId, sub.provider, input.reference, idempotencyKey,
           sub.provider_customer_ref, sub.billing_email, sub.provider_authorization_ciphertext,
-          kind, SUBSCRIPTION_PLAN.monthlyPriceMinor, SUBSCRIPTION_PLAN.currency,
+          kind, monthlyAmountMinorForTerms(sub.consent_version ?? ""), SUBSCRIPTION_PLAN.currency,
           periodStart, periodEnd, new Date(dueAt).toISOString());
       this.db.prepare(`UPDATE billing_subscriptions SET status = 'payment_pending', updated_at = datetime('now') WHERE organization_id = ?`)
         .run(input.organizationId);
@@ -528,7 +531,6 @@ export class BillingRepository {
   applyVerifiedPayment(input: VerifiedPaymentInput): boolean {
     if (!Number.isSafeInteger(input.organizationId) || input.organizationId < 1) throw new Error("Invalid organization ID");
     if (!input.provider.trim() || !input.providerReference.trim() || !input.idempotencyKey.trim() || !input.eventId.trim()) throw new Error("Missing provider payment identifiers");
-    if (input.amountMinor !== SUBSCRIPTION_PLAN.monthlyPriceMinor || input.currency !== SUBSCRIPTION_PLAN.currency) throw new Error(`Payment amount or currency does not match the ${PLAN_PRICE_LABEL} plan`);
     const start = Date.parse(input.periodStart);
     const end = Date.parse(input.periodEnd);
     const paid = Date.parse(input.paidAt);
@@ -549,8 +551,14 @@ export class BillingRepository {
         this.db.prepare(`INSERT INTO billing_webhook_events (provider, provider_event_id, body_sha256, status)
                          VALUES (?, ?, ?, 'received')`).run(input.provider, input.eventId, input.bodySha256 ?? "");
       }
-      const existingPayment = this.db.prepare("SELECT id, organization_id, status, kind, idempotency_key FROM billing_payments WHERE provider = ? AND provider_reference = ?")
-        .get(input.provider, input.providerReference) as { id: number; organization_id: number; status: BillingPaymentStatus; kind: string; idempotency_key: string } | undefined;
+      const existingPayment = this.db.prepare("SELECT id, organization_id, status, kind, idempotency_key, amount_minor FROM billing_payments WHERE provider = ? AND provider_reference = ?")
+        .get(input.provider, input.providerReference) as { id: number; organization_id: number; status: BillingPaymentStatus; kind: string; idempotency_key: string; amount_minor: number } | undefined;
+      // Amount validation is bound to the recorded intent / stored consent:
+      // a checkout or renewal intent recorded under grandfathered kes7500-*
+      // terms settles at the KES 7,500 the customer consented to; every new
+      // kes20000-* consent settles at the approved plan price.
+      const expectedAmountMinor = existingPayment?.amount_minor ?? monthlyAmountMinorForTerms(this.get(input.organizationId)?.consent_version ?? "");
+      if (input.amountMinor !== expectedAmountMinor || input.currency !== SUBSCRIPTION_PLAN.currency) throw new Error(`Payment amount or currency does not match the ${PLAN_PRICE_LABEL} plan`);
       if (input.kind !== "manual_recovery" && !existingPayment) throw new Error("Provider payment has no internal billing intent");
       if (existingPayment && (existingPayment.organization_id !== input.organizationId || existingPayment.kind !== input.kind || existingPayment.idempotency_key !== input.idempotencyKey)) {
         throw new Error("Provider reference does not match the organization billing intent");

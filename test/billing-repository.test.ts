@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { openDb } from "../src/db/db";
 import { BillingRepository } from "../src/db/billing";
+import { SUBSCRIPTION_PLAN } from "../src/billing/plans";
 import { Repo } from "../src/db/repo";
 import { billingAccess } from "../src/billing/policy";
 
@@ -129,7 +130,7 @@ describe("billing persistence", () => {
       providerReference: "txn_123",
       idempotencyKey: "renewal:1:2026-12-13T12:00:00.000Z",
       kind: "trial_conversion" as const,
-      amountMinor: 750_000,
+      amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor,
       currency: "KES",
       periodStart: "2026-12-13T12:00:00.000Z",
       periodEnd: "2027-01-13T12:00:00.000Z",
@@ -143,7 +144,7 @@ describe("billing persistence", () => {
     db!.prepare(`INSERT INTO billing_payments (organization_id, provider, provider_reference, idempotency_key,
       kind, amount_minor, currency, status, period_start, period_end)
       VALUES (1, 'provider-test', 'late_old_period', 'late_old_period_key', 'monthly_renewal',
-      750000, 'KES', 'failed', '2026-12-13T12:00:00.000Z', '2027-01-13T12:00:00.000Z')`).run();
+      ${SUBSCRIPTION_PLAN.monthlyPriceMinor}, 'KES', 'failed', '2026-12-13T12:00:00.000Z', '2027-01-13T12:00:00.000Z')`).run();
     expect(() => billing.applyVerifiedPayment({
       ...payment, providerReference: "late_old_period", idempotencyKey: "late_old_period_key",
       kind: "monthly_renewal", eventId: "late_old_period_event",
@@ -167,10 +168,10 @@ describe("billing persistence", () => {
     const input = {
       organizationId: 1, provider: "provider-test", providerReference: "shared_ref",
       idempotencyKey: "checkout:shared_ref", kind: "manual_recovery" as const,
-      amountMinor: 750_000, currency: "KES", periodStart: "2026-12-01T00:00:00.000Z",
+      amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES", periodStart: "2026-12-01T00:00:00.000Z",
       periodEnd: "2027-01-01T00:00:00.000Z", paidAt: "2026-12-01T00:00:00.000Z", eventId: "event_a",
     };
-    expect(() => billing.applyVerifiedPayment({ ...input, amountMinor: 750_001 })).toThrow("amount or currency");
+    expect(() => billing.applyVerifiedPayment({ ...input, amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor + 1 })).toThrow("amount or currency");
     billing.createCheckoutAttempt({
       organizationId: 1, provider: "provider-test", reference: "shared_ref", purpose: "manual_recovery",
       billingEmail: "owner@example.test", consentVersion: "v1", consentedAt: "2026-12-06T12:00:00.000Z",

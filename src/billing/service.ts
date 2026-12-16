@@ -6,9 +6,31 @@ import { PaystackClient, PaystackError, type PaystackTransaction } from "./payst
 import { routeSignedTopup } from "./topup-reconciliation";
 import { log } from "../util/log";
 import { billingAccess } from "./policy";
-import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN } from "./plans";
+import {
+  BILLING_CARD_UPDATE_TERMS_VERSION,
+  BILLING_RECOVERY_TERMS_VERSION,
+  BILLING_TRIAL_TERMS_VERSION,
+  LEGACY_BILLING_TERMS_VERSIONS,
+  PLAN_PRICE_LABEL,
+  SUBSCRIPTION_PLAN,
+  monthlyAmountMinorForTerms,
+} from "./plans";
 
-export const BILLING_TERMS_VERSION = "kes7500-monthly-trial-v1";
+export const BILLING_TERMS_VERSION = BILLING_TRIAL_TERMS_VERSION;
+export {
+  BILLING_CARD_UPDATE_TERMS_VERSION,
+  BILLING_RECOVERY_TERMS_VERSION,
+  BILLING_TRIAL_TERMS_VERSION,
+  LEGACY_BILLING_TERMS_VERSIONS,
+};
+
+/**
+ * Terms versions: NEW consents/checkouts always receive one of the current
+ * KES 20,000 versions. The pre-2026-12-15 `kes7500-*` versions are persisted
+ * consent on existing subscriptions/checkout attempts and are still accepted
+ * when reconciling those pre-existing records (see LEGACY_BILLING_TERMS_VERSIONS
+ * and monthlyAmountMinorForTerms) — they are never issued for new flows.
+ */
 export function billingConsentText(purpose: "card_setup" | "manual_recovery", startingTrial: boolean): string {
   if (purpose === "manual_recovery") return `I authorize an immediate ${PLAN_PRICE_LABEL} payment for one month of access and recurring ${PLAN_PRICE_LABEL} monthly charges thereafter until I cancel future renewals from Billing. Automatic renewal requires a reusable card authorization; if this card cannot be saved for renewals, I will need to add a reusable card before the next billing date.`;
   if (startingTrial) return `I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. My 7-day free trial starts after card verification. Unless I cancel, I authorize ${PLAN_PRICE_LABEL} monthly charges beginning when the trial ends. I can cancel future renewals from Billing.`;
@@ -16,8 +38,8 @@ export function billingConsentText(purpose: "card_setup" | "manual_recovery", st
 }
 
 function consentVersion(purpose: "card_setup" | "manual_recovery", startingTrial: boolean): string {
-  if (purpose === "manual_recovery") return "kes7500-monthly-recovery-v2";
-  return startingTrial ? BILLING_TERMS_VERSION : "kes7500-monthly-card-update-v1";
+  if (purpose === "manual_recovery") return BILLING_RECOVERY_TERMS_VERSION;
+  return startingTrial ? BILLING_TERMS_VERSION : BILLING_CARD_UPDATE_TERMS_VERSION;
 }
 const CARD_VERIFICATION_MINOR = 300;
 const MONTHLY_AMOUNT_MINOR = SUBSCRIPTION_PLAN.monthlyPriceMinor;
@@ -150,7 +172,16 @@ function addMonth(dateIso: string): string {
 
 function assertAttemptMetadata(transaction: PaystackTransaction, attempt: BillingCheckoutAttempt): void {
   const metadata = metadataObject(transaction.metadata);
-  if (parsePositiveInt(metadata.billing_org_id) !== attempt.organization_id || metadata.billing_attempt !== attempt.purpose || metadata.billing_terms !== attempt.consent_version) {
+  // Deliberate accept-set: the stored `consent_version` on the checkout attempt
+  // is the source of truth. It is either a current KES 20,000 version issued
+  // for this checkout or a grandfathered kes7500-* version persisted on a
+  // pre-existing checkout (LEGACY_BILLING_TERMS_VERSIONS). The provider
+  // metadata must echo that exact stored version — so old kes7500-* attempts
+  // still reconcile, while a new checkout can never be settled against an old
+  // version or vice versa.
+  const acceptedTermsVersions = new Set([attempt.consent_version]);
+  const matchesStoredVersion = typeof metadata.billing_terms === "string" && acceptedTermsVersions.has(metadata.billing_terms);
+  if (parsePositiveInt(metadata.billing_org_id) !== attempt.organization_id || metadata.billing_attempt !== attempt.purpose || !matchesStoredVersion) {
     throw new PaystackError("Payment metadata does not match the stored checkout intent", "checkout_metadata_mismatch");
   }
   if (normalizeEmail(transaction.customer.email) !== normalizeEmail(attempt.billing_email)) {
@@ -168,7 +199,12 @@ async function processVerifiedTransaction(
   const attempt = billing.getCheckoutAttempt(BILLING_PROVIDER, transaction.reference);
   if (!attempt) throw new PaystackError("No internal checkout intent exists for this reference", "checkout_intent_not_found");
   assertAttemptMetadata(transaction, attempt);
-  const expectedAmount = attempt.purpose === "card_setup" ? CARD_VERIFICATION_MINOR : MONTHLY_AMOUNT_MINOR;
+  // The expected amount is bound to the consent version stored on the attempt:
+  // new kes20000-* checkouts expect the current plan price; grandfathered
+  // kes7500-* checkouts still expect the KES 7,500 they consented to.
+  const expectedAmount = attempt.purpose === "card_setup"
+    ? CARD_VERIFICATION_MINOR
+    : monthlyAmountMinorForTerms(attempt.consent_version);
   if (transaction.status !== "success") {
     if (["failed", "abandoned", "reversed"].includes(transaction.status)) billing.markCheckoutFailure(BILLING_PROVIDER, transaction.reference, `provider_${transaction.status}`);
     return { outcome: "pending", organizationId: attempt.organization_id };
@@ -260,7 +296,7 @@ async function processVerifiedTransaction(
     providerReference: transaction.reference,
     idempotencyKey,
     kind: "manual_recovery",
-    amountMinor: MONTHLY_AMOUNT_MINOR,
+    amountMinor: expectedAmount,
     currency: "KES",
     periodStart,
     periodEnd,
@@ -383,7 +419,7 @@ function applyVerifiedRenewal(
   const subscription = billing.get(details.organization_id);
   if (!subscription || !details.expected_customer_ref ||
       tx.status !== "success" || tx.channel !== "card" ||
-      tx.amount !== MONTHLY_AMOUNT_MINOR || tx.currency !== "KES" ||
+      tx.amount !== details.amount_minor || tx.currency !== "KES" ||
       tx.customer.customer_code !== details.expected_customer_ref ||
       !tx.paid_at || !Number.isFinite(Date.parse(tx.paid_at)) ||
       !details.period_start || !details.period_end) {
