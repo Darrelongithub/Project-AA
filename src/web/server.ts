@@ -1271,9 +1271,6 @@ export function createApp(deps: WebDeps): Express {
     }
     const tpl = repo.getTemplate(String(req.body.template ?? ""), organizationId(req));
     if (!tpl) return res.redirect(backToCase(id, "Unknown template."));
-    if (req.body.preview === undefined && !sendGuardOk(`${req.staff!.id}:${id}:${tpl.key}`)) {
-      return res.redirect(backToCase(id, "Duplicate send ignored — that reply was just sent."));
-    }
     const activeDocs = repo.listDocuments(id, { activeOnly: true });
     const requirements = repo.effectiveRequirements(a).filter((r) => r.required);
     const present = activeDocs.map((d) => d.document_type);
@@ -1293,6 +1290,9 @@ export function createApp(deps: WebDeps): Express {
     const pack = packForTemplate(tpl.attach_pack, id, req.staff!.username);
     const incompletePack = incompletePackMessage(pack);
     if (incompletePack) return res.redirect(backToCase(id, incompletePack));
+    if (!sendGuardOk(`${req.staff!.id}:${id}:${tpl.key}`)) {
+      return res.redirect(backToCase(id, "Duplicate send ignored — that reply was just sent."));
+    }
     const sendKey = `manual:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
     try {
       const outcome = await sendOrgMail(a, rendered.subject, rendered.body, {

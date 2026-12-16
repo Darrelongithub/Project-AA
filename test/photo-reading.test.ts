@@ -5,12 +5,13 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { extractAttachment } from "../src/extraction/extract";
+import { encodePNG } from "../src/extraction/png";
 import type { Attachment } from "../src/types";
 
 const OCR_TEXT = "REPUBLIC OF KENYA\nNATIONAL ID\nNAME: JOHN DOE\nID NUMBER: 12345678";
 // A valid, tiny PNG keeps this test focused on injected OCR behavior while
 // exercising the real bounded Sharp preprocessing path.
-const TINY_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/WQAAAABJRU5ErkJggg==", "base64");
+const TINY_PNG = encodePNG(1, 1, 1, Buffer.from([255]));
 
 function photo(p: Partial<Attachment> = {}): Attachment {
   return {

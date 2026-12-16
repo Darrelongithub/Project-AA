@@ -150,13 +150,13 @@ export function computeConfidence(input: ConfidenceInput): ConfidenceVerdict {
     reasons.push("vision-model reading held below the auto-pass line pending human confirmation");
     score = 74;
   }
-  if ((input.method === "ocr" || input.method === "pdf_raster") && score > 74) {
+  if (input.method === "ocr" || input.method === "pdf_raster") {
     // OCR is inherently degraded evidence: plausible-looking character
     // recognition errors can still satisfy lexical and field-presence
     // heuristics. Keep all OCR-derived documents in human review rather than
     // letting a false-positive quality check auto-advance a case.
     reasons.push("OCR-derived reading held below the auto-pass line pending human confirmation");
-    score = 74;
+    score = Math.min(score, 74);
   }
   const confidence: Confidence = score >= MIN_AUTO_PASS_SCORE ? "high" : score >= 45 ? "medium" : "low";
   return { confidence, score: Math.max(5, Math.min(100, score)), reasons };
@@ -390,9 +390,9 @@ async function extractAttachmentInternal(
       const images = discovered.slice(0, MAX_EMBEDDED_PDF_IMAGES);
       const imageObjectCount = countPdfImageXObjects(att.content);
       const imageCoverageComplete = discovered.length <= MAX_EMBEDDED_PDF_IMAGES
-        && images.length === inspection.numPages
-        && images.length === imageObjectCount;
-      telemetry.pagesProcessed = imageCoverageComplete ? images.length : null;
+        && images.length === imageObjectCount
+        && (inspection.numPages === 1 || images.length === inspection.numPages);
+      telemetry.pagesProcessed = imageCoverageComplete ? Math.min(inspection.numPages, images.length) : null;
       const parts: string[] = [];
       for (const img of images) {
         const t = await deps.ocr(img.buffer, img.kind === "jpeg" ? "jpg" : "png");
