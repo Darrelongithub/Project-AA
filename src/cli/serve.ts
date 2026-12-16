@@ -168,14 +168,14 @@ async function main(): Promise<void> {
   const guardedPoll = onceAtATime(pollAll);
 
   /** Settings → "Sync now" for the acting administrator's own organization. */
-  const syncOne = async (organizationId: number): Promise<{ ran: boolean; result: Error | null }> => {
+  const syncOne = async (organizationId: number): Promise<{ ran: boolean; result: Error | null; outcome?: string }> => {
     if (cfg.mode !== "live") return { ran: false, result: new Error("Mock mode: mailbox sync is disabled. Set MODE=live to sync mail.") };
     if (restoreDrill) return { ran: false, result: new Error("Restore drill: live mailbox polling is disabled.") };
     if (!repo.getMailConnection(organizationId)) {
       return { ran: true, result: new Error("No mailbox is connected for this organization yet.") };
     }
     const result: ConnectionSyncResult = await syncOrganizationMailbox(deps, organizationId, { pipelineOptions });
-    return { ran: result.ran, result: result.error };
+    return { ran: result.ran, result: result.error, ...(result.outcome ? { outcome: result.outcome } : {}) };
   };
 
   /** Settings → "Pull older mail" for the acting administrator's own organization. */

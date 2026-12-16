@@ -5,6 +5,8 @@ import type { Repo } from "../db/repo";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, cardVerificationLabel, formatPlanLimit, minorAmountLabel, planUsageState, type PlanLimitKey } from "../billing/plans";
 import { getPlanUsage } from "../billing/usage";
+import { configuredProcessingAllowanceTerms, processingUsage } from "../billing/processing";
+import { usageMonth } from "../billing/credit-terms";
 import { billingConsentText, beginBillingCheckout, handlePaystackWebhook, verifyAndProcessCheckout } from "../billing/service";
 import { PaystackError } from "../billing/paystack";
 import express from "express";
@@ -213,9 +215,22 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
         : String(used);
       const warning = state === "approaching" ? `<span class="badge b-orange">Approaching limit</span>`
         : state === "exhausted" ? `<span class="badge b-red">Limit reached</span>` : "";
-      return `<div class="plan-usage-row"><div><b>${escapeHtml(PLAN_LIMIT_LABELS[key])}</b><span>${escapeHtml(usedLabel)} / ${escapeHtml(formatPlanLimit(key))}${key === "monthlyCases" || key === "monthlyAiCalls" ? " this month" : ""}</span>${warning}</div><progress aria-label="${escapeHtml(PLAN_LIMIT_LABELS[key])}" max="${limit}" value="${Math.min(used, limit)}"></progress></div>`;
+      const aiPrepaid = key === "monthlyAiCalls" && limit === 0;
+      const usageText = aiPrepaid ? `${usedLabel} requests recorded · 0 included AI calls · prepaid credits only`
+        : `${escapeHtml(usedLabel)} / ${escapeHtml(formatPlanLimit(key))}${key === "monthlyCases" ? " this month" : ""}`;
+      return `<div class="plan-usage-row"><div><b>${escapeHtml(PLAN_LIMIT_LABELS[key])}</b><span>${usageText}</span>${aiPrepaid ? "" : warning}</div><progress aria-label="${escapeHtml(PLAN_LIMIT_LABELS[key])}" max="${aiPrepaid ? 1 : limit}" value="${aiPrepaid ? 0 : Math.min(used, limit)}"></progress></div>`;
     }).join("");
-    const usagePanel = `<section class="card plan-usage"><div class="card-head"><h2>Plan usage</h2><span class="badge b-gray">${escapeHtml(SUBSCRIPTION_PLAN.code)}</span></div><div class="billing-card-body"><p class="small muted">Provisional pilot allowances — not measured capacity. Counts are tenant-scoped. AI usage counts provider requests; review provider invoices and observed file storage before treating these as cost estimates.</p>${usageRows}<p class="small muted">Limits: ${escapeHtml(SUBSCRIPTION_PLAN.allowancesStatus.replaceAll("_", " "))}. Monthly usage resets at 00:00 UTC on the first of each calendar month, not on renewal. <a href="/ai-usage">AI usage and prepaid credits</a> · automatic overage off.</p>${topupHistory(repo, organizationId(req))}</div></section>`;
+    const processingTerms = configuredProcessingAllowanceTerms();
+    const processing = processingTerms ? processingUsage(repo.db, organizationId(req), now) : null;
+    const processingRows = processingTerms && processing ? [
+      { label: "Processed emails this month", used: processing.messages, limit: processingTerms.monthlyMessages },
+      { label: "Attachments this month", used: processing.attachments, limit: processingTerms.monthlyAttachments },
+    ].map((meter) => {
+      const warning = meter.used >= meter.limit ? `<span class="badge b-red">Hard limit reached</span>`
+        : meter.used >= Math.ceil(meter.limit * 0.8) ? `<span class="badge b-orange">80% warning</span>` : "";
+      return `<div class="plan-usage-row"><div><b>${meter.label}</b><span>${meter.used} / ${meter.limit} · resets ${usageMonth(now, 1).slice(0, 10)} 00:00 UTC</span>${warning}</div><progress aria-label="${meter.label}" max="${meter.limit}" value="${Math.min(meter.used, meter.limit)}"></progress></div>`;
+    }).join("") : "";
+    const usagePanel = `<section class="card plan-usage"><div class="card-head"><h2>Plan usage</h2><span class="badge b-gray">${escapeHtml(SUBSCRIPTION_PLAN.code)}</span></div><div class="billing-card-body"><p class="small muted">Owner-approved workspace allowances; they are limits, not a measured capacity claim. Counts are tenant-scoped. AI requests require prepaid credits; none are included.</p>${usageRows}${processingRows}<p class="small muted">Monthly usage resets at 00:00 UTC on the first of each calendar month, not on renewal. <a href="/ai-usage">AI usage and prepaid credits</a> · automatic overage is off.</p>${topupHistory(repo, organizationId(req))}</div></section>`;
     const trialEnd = fmtDate(row.trial_ends_at);
     const paidThrough = fmtDate(row.current_period_end);
     const canCancel = isAdmin && !row.cancel_at_period_end && ["trialing", "payment_pending", "active", "payment_failed"].includes(row.status);

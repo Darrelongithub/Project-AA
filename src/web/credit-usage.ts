@@ -96,7 +96,7 @@ export function periodPanel(data: WorkspaceCreditUsage, available: number, payme
     ${warning ? `<p role="status" class="badge b-orange" style="white-space:normal">${warning}</p>` : ""}
     <p><b>Subscription:</b> ${data.periodStart && data.periodEnd ? `${utc(data.periodStart)} – ${utc(data.periodEnd)} UTC` : "No verified period"} · <a href="/billing">Billing</a></p>
     <p><b>Usage:</b> ${utc(data.start)} UTC · resets ${utc(data.end)} UTC, independently of renewal.</p>
-    ${p ? `<p>Included per eligible UTC month: <b>${p.included}</b> · ${p.rollover ? `rolls over ${p.rollover} more month(s)` : "no rollover"}. Earliest expiry first; ties use ${p.order === "expiry_then_included_then_purchased" ? "included" : "purchased"} credits first. Terms ${esc(p.version)}.</p>
+    ${p ? `<p>Workspace plan-included AI calls: <b>0</b>. AI credits granted by the separately approved AI terms: <b>${p.included}</b> per eligible UTC month · ${p.rollover ? `rolls over ${p.rollover} more month(s)` : "no rollover"}. Earliest expiry first; ties use ${p.order === "expiry_then_included_then_purchased" ? "AI-term credits" : "purchased"} credits first. Terms ${esc(p.version)}.</p>
       <p>Base processing: <b>${p.usage.messages} / ${p.messages}</b> messages · <b>${p.usage.attachments} / ${p.attachments}</b> attachments.</p>` : ""}
     <p class="small muted">Automatic overage is off. Template replies and local previews cost no AI credits. Base processing, storage and provider request limits still apply. Packs do not raise these limits.</p>
   </div>`;

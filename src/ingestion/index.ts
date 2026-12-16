@@ -10,12 +10,13 @@
  * expired) logs loudly and notifies staff instead of silently ending the
  * poll.
  */
-import type { ProcessResult } from "../types";
+import type { IncomingEmail, ProcessResult } from "../types";
 import { processEmail, type PipelineOptions } from "../pipeline";
 import type { PipelineContext } from "../pipeline/adapters";
 import { log, logField } from "../util/log";
 import { EmailTooLargeError, classifyGmailError, type GmailClient } from "./gmailClient";
 import { PlanLimitExceededError } from "../billing/plans";
+import { markMonthlyCaseLimit } from "../billing/processing";
 
 export async function ingestNewEmails(
   gmail: GmailClient,
@@ -25,7 +26,9 @@ export async function ingestNewEmails(
   /** The organization whose CONNECTION this mailbox is. Required: ownership is
    *  bound here, at the connector boundary, and is never re-derived later from
    *  a recipient header. */
-  organizationId: number
+  organizationId: number,
+  /** Resume-window work is ordered by message receivedAt, not Gmail's page order. */
+  oldestFirst = false
 ): Promise<ProcessResult[]> {
   const { repo } = ctx;
   // SUSPENSION: a suspended institution's mailbox is not polled at all. Nothing
@@ -37,7 +40,7 @@ export async function ingestNewEmails(
   }
   let ids: string[];
   try {
-    ids = await gmail.listRecentMessageIds(lookbackDays);
+    ids = await gmail.listRecentMessageIds(lookbackDays, oldestFirst ? { maxPages: Number.MAX_SAFE_INTEGER } : undefined);
   } catch (e) {
     // One refresh-token failure must not silently stop ingestion: report it
     // and try again on the next poll. The notification names the ORGANIZATION
@@ -54,6 +57,41 @@ export async function ingestNewEmails(
     );
     throw e;
   }
+  const cached = new Map<string, IncomingEmail | null>();
+  const handleFetchFailure = (id: string, e: unknown): void => {
+    const msg = (e as Error).message || String(e);
+    if (e instanceof EmailTooLargeError) {
+      repo.parkDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
+      repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null, null, organizationId, 0);
+      log(`ingestion: ${id} parked — ${logField(msg)}`, "error");
+      return;
+    }
+    if (classifyGmailError(e).outcome === "revoked_token") {
+      log(`ingestion: organization #${organizationId} authorization failed while fetching ${logField(id)}`, "error");
+      throw e;
+    }
+    const dl = repo.recordDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
+    if (dl.dead) {
+      repo.notify("review_needed", `Message ${id} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`, null, null, organizationId, 0);
+      log(`ingestion: ${id} dead-lettered after ${dl.attempts} attempts — ${logField(msg)}`, "error");
+    } else {
+      log(`ingestion: failed to fetch ${id} (attempt ${dl.attempts}): ${logField(msg)}`, "error");
+    }
+  };
+  if (oldestFirst) {
+    // Gmail page order is not used as a correctness assumption: fetch the
+    // resume window once, then order by the message's own receivedAt timestamp.
+    for (const id of ids) {
+      if (repo.isProcessed(id, organizationId) || repo.isDeadLetter(id, organizationId)) continue;
+      try { cached.set(id, await gmail.fetchEmail(id)); }
+      catch (error) { cached.set(id, null); handleFetchFailure(id, error); }
+    }
+    ids.sort((a, b) => {
+      const time = (cached.get(a)?.receivedAt ?? "9999-12-31T23:59:59.999Z");
+      const other = (cached.get(b)?.receivedAt ?? "9999-12-31T23:59:59.999Z");
+      return time.localeCompare(other) || a.localeCompare(b);
+    });
+  }
   log(`ingestion: ${ids.length} recent message(s) in ${gmail.watchTarget()} for organization #${organizationId}`);
   const results: ProcessResult[] = [];
 
@@ -64,32 +102,13 @@ export async function ingestNewEmails(
     if (repo.isProcessed(id, organizationId)) continue;
     if (repo.isDeadLetter(id, organizationId)) continue; // parked → a human owns it now
 
-    let email;
-    try {
-      email = await gmail.fetchEmail(id);
-    } catch (e) {
-      const msg = (e as Error).message || String(e);
-      if (e instanceof EmailTooLargeError) {
-        repo.parkDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
-        repo.notify("review_needed", `Oversized mail parked (~${(e.sizeEstimate / 1024 / 1024).toFixed(0)} MB): ask the sender for smaller scans`, null, null, organizationId, 0);
-        log(`ingestion: ${id} parked — ${logField(msg)}`, "error");
-        continue;
-      }
-      // Authentication failures are connection state, not message poison. Let
-      // the connection poll classify the revoke, record it generation-safely,
-      // and release the mailbox slot just as it does for listing failures.
-      if (classifyGmailError(e).outcome === "revoked_token") {
-        log(`ingestion: organization #${organizationId} authorization failed while fetching ${logField(id)}`, "error");
-        throw e;
-      }
-      const dl = repo.recordDeadLetter({ organizationId, message_id: id, subject: "", from_addr: "", error: msg });
-      if (dl.dead) {
-        repo.notify("review_needed", `Message ${id} failed ${dl.attempts} times and was parked: ${msg.slice(0, 200)}`, null, null, organizationId, 0);
-        log(`ingestion: ${id} dead-lettered after ${dl.attempts} attempts — ${logField(msg)}`, "error");
-      } else {
-        log(`ingestion: failed to fetch ${id} (attempt ${dl.attempts}): ${logField(msg)}`, "error");
-      }
-      continue;
+    let email: IncomingEmail | null;
+    if (cached.has(id)) {
+      email = cached.get(id) ?? null;
+      if (!email) continue;
+    } else {
+      try { email = await gmail.fetchEmail(id); }
+      catch (error) { handleFetchFailure(id, error); continue; }
     }
 
     // OWNERSHIP IS BOUND HERE — and checked, never assumed.
@@ -131,13 +150,18 @@ export async function ingestNewEmails(
       // connection only.
       repo.clearDeadLetterByMessage(email.id, organizationId);
     } catch (e) {
-      // A usage cap is not an accepted case. Keep it visible in the operator
-      // dead-letter queue with an immediate alert; the original Gmail remains
-      // untouched for explicit retry after the allowance is available.
+      // Message/attachment allowance denials are not poison mail. The pipeline
+      // wrapper released its claim; leave Gmail and dead-letter state untouched
+      // so the next UTC month can list and admit this message automatically.
       if (e instanceof PlanLimitExceededError) {
+        if (e.limitKey === "monthlyMessages" || e.limitKey === "monthlyAttachments" || e.limitKey === "monthlyCases") {
+          if (e.limitKey === "monthlyCases") markMonthlyCaseLimit(repo.db, organizationId, e.used, e.limit, opts?.now ?? new Date());
+          log(`ingestion: ${email.id} denied by retryable ${e.limitKey} allowance; left in Gmail`, "warn");
+          continue;
+        }
         const detail = `${e.message} Original message remains in Gmail; no case was created.`;
         repo.parkDeadLetter({ organizationId, message_id: email.id, subject: email.subject, from_addr: email.from, error: detail, demo: 0 });
-        repo.notify("review_needed", `Inbound message parked at ${e.limitKey} allowance — no case was created; keep it in the inbox and retry after resolving usage.`, null, null, organizationId, 0);
+        repo.notify("review_needed", `Inbound message parked at ${e.limitKey} allowance — no case was created; review usage before retrying.`, null, null, organizationId, 0);
         log(`ingestion: ${email.id} parked by ${e.limitKey} plan allowance`, "warn");
         continue;
       }

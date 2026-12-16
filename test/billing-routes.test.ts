@@ -133,6 +133,9 @@ describe("billing recovery and access routes", () => {
     expect(html).toContain("class=\"workspace preferences\"");
     expect(html).toContain("Billing operations");
     expect(html).not.toContain("private-other@example.test");
+    const planResponse = await fetch(`${base}/billing`, { headers: { cookie } });
+    expect(planResponse.status).toBe(200);
+    expect(await planResponse.text()).toContain("0 included AI calls");
   });
 
   it("requires the authenticated session CSRF token for cancellation writes", async () => {

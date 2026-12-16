@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { runtimeCreditLedger } from "../billing/credit-terms";
-import { SUBSCRIPTION_PLAN } from "../billing/plans";
-import { enforcePlanLimits } from "../billing/usage";
 import { AiCreditLedger, type CreditAllocationOrder, type CreditPolicy } from "./credits";
 import { AiGateway, type AiProviderExecutor, type AiProviderRegistry, type AiRuntimePolicy } from "./gateway";
 import { parseProviderPolicies, providerPolicyApproved, type ProviderPolicyMap } from "./provider-policy";
@@ -219,8 +217,9 @@ export function createAiRuntime(input: {
   const config = input.config ?? loadAiDeploymentConfig();
   const providers = input.providers ?? new Map<string, AiProviderExecutor>();
   const credits = runtimeCreditLedger(input.db, config);
-  const monthlyRequestLimit = enforcePlanLimits() ? SUBSCRIPTION_PLAN.limits.monthlyAiCalls : undefined;
-  const gateway = new AiGateway(input.db, credits, config.policy, providers, input.isWorkspacePaused, monthlyRequestLimit, {
+  // Subscription includes zero AI requests. Paid requests are gated only by
+  // the existing prepaid-credit ledger, not by the plan's included-call meter.
+  const gateway = new AiGateway(input.db, credits, config.policy, providers, input.isWorkspacePaused, undefined, {
     providerPolicies: config.providerPolicies,
     pricingVersion: config.pricingVersion,
     usageHooks: input.usageHooks,

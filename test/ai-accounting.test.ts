@@ -8,7 +8,7 @@ import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
 import { AiCreditLedger } from "../src/ai/credits";
 import { createAiRuntime, loadAiDeploymentConfig } from "../src/ai/policy";
-import { approvedTerms, ensureIncludedCredits, parseCreditTerms, usageMonth } from "../src/billing/credit-terms";
+import { approvedTerms, ensureIncludedCredits, parseCreditTerms, sha256, usageMonth } from "../src/billing/credit-terms";
 import { maintainCredits, resolveCreditHold, runCreditSweep } from "../src/billing/credit-maintenance";
 import { admitProcessing, processingUsage } from "../src/billing/processing";
 import { alertPolicy, creditAlerts, usageHealth } from "../src/ops/credit-health";
@@ -23,6 +23,14 @@ function configure(override = {}) {
   const env = testCreditEnv(org, staffId, override);
   for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
   return env;
+}
+function configureProcessing(monthlyMessages: number, monthlyAttachments: number) {
+  const runtime = JSON.stringify({ version: "synthetic-processing-runtime-v1", mode: "rules-only" });
+  vi.stubEnv("PROCESSING_ALLOWANCE_RUNTIME_JSON", runtime);
+  vi.stubEnv("PROCESSING_ALLOWANCE_TERMS_JSON", JSON.stringify({
+    version: "workspace-processing-v1", approvedAt: "2026-12-16", ownerApproval: "synthetic-owner-approval",
+    runtimeSha256: sha256(runtime), monthlyMessages, monthlyAttachments, rolloverMonths: 0, automaticOverage: false,
+  }));
 }
 const at = new Date("2026-12-19T09:00:00Z");
 const next = new Date(usageMonth(at, 1));
@@ -103,8 +111,9 @@ describe("credit journal and recovery", () => {
     expect(ledger.balance(org, new Date(usageMonth(next, 1))).available).toBe(0);
   });
 
-  it("rolls over only the approved number of months and caps base intake even without AI", () => {
+  it("rolls over only the approved AI-credit months and enforces processing terms with AI disabled", () => {
     configure({ rolloverMonths: 1, includedCredits: 4, monthlyMessages: 2, monthlyAttachments: 1 });
+    configureProcessing(2, 1);
     maintainCredits(repo.db, at); maintainCredits(repo.db, next);
     expect(ledger.balance(org, next).available).toBe(8);
     expect(maintainCredits(repo.db, new Date(usageMonth(next, 1)))).toBe(4);
@@ -156,6 +165,21 @@ describe("credit journal and recovery", () => {
     expect(ledger.expireCredits(org, new Date("2027-05-03"))).toBe(1);
     expect(ledger.reversePurchase({ ...reversal, businessKey: "rest", amountMinor: 300 })).toEqual({ reversed: 0, debt: 0 });
     expect(ledger.balance(org, new Date("2027-05-03")).available).toBe(12);
+  });
+
+  it("zero included credits block uncredited work but allow a prepaid purchase through the ledger", async () => {
+    configure({ includedCredits: 0 });
+    let providerCalls = 0;
+    const runtime = createAiRuntime({ db: repo.db, providers: new Map([["test-provider", async () => {
+      providerCalls++;
+      return { output: "ok" };
+    }]]) });
+    expect(await runtime.gateway.run(task(org, "no-credit"))).toMatchObject({ status: "queued", reasonCode: "insufficient_credits" });
+    expect(providerCalls).toBe(0);
+    purchase(); // synthetic verified top-up fixture; no live payment-provider request
+    expect((await runtime.gateway.run(task(org, "prepaid-credit"))).status).toBe("succeeded");
+    expect(providerCalls).toBe(1);
+    expect(runtime.credits.balance(org).includedGranted).toBe(0);
   });
 
   it("a failed document releases, regeneration has a separate key, missing costs retain the platform budget and require evidence", async () => {
