@@ -1,7 +1,7 @@
 /** Organization-scoped persistence for subscriptions and provider payment events. */
 import type { Database } from "better-sqlite3";
 import { billingAccess } from "../billing/policy";
-import { PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN, monthlyAmountMinorForTerms } from "../billing/plans";
+import { cardVerificationLabel, cardVerificationMinor, minorAmountLabel, monthlyChargeForTerms } from "../billing/plans";
 import type { BillingPaymentStatus, BillingSubscription, BillingSubscriptionStatus } from "../billing/types";
 
 interface BillingRow extends Omit<BillingSubscription, "cancel_at_period_end" | "current_period_verified" | "card_auth_reusable"> {
@@ -133,10 +133,11 @@ export class BillingRepository {
     const email = input.billingEmail.trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("A valid billing email is required");
     if (!input.provider || !input.reference || !input.consentVersion || !input.consentedAt) throw new Error("Incomplete checkout consent details");
-    // The monthly amount is bound to the consent version being recorded: new
-    // kes20000-* consents record the current plan price, while grandfathered
-    // kes7500-* consents (pre-existing terms) keep their KES 7,500 amount.
-    const amount = input.purpose === "card_setup" ? 300 : monthlyAmountMinorForTerms(input.consentVersion);
+    // The monthly amount AND currency are bound to the consent version being
+    // recorded: new usd155-* consents record the current USD plan price, while
+    // grandfathered kes7500-*/kes20000-* consents keep their KES amounts.
+    const terms = monthlyChargeForTerms(input.consentVersion);
+    const amount = input.purpose === "card_setup" ? cardVerificationMinor(terms.currency) : terms.amountMinor;
     const result = this.db.transaction(() => {
       const subscription = this.get(input.organizationId);
       if (!subscription) throw new Error("Billing record not found");
@@ -165,13 +166,15 @@ export class BillingRepository {
           input.consentVersion.slice(0, 80), consentedAt, expiresAt);
       this.db.prepare(`INSERT INTO billing_payments
         (organization_id, provider, provider_reference, idempotency_key, kind, amount_minor, currency, status)
-        VALUES (?, ?, ?, ?, ?, ?, 'KES', 'pending')`)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`)
         .run(input.organizationId, input.provider, input.reference, `checkout:${input.reference}`,
-          input.purpose, amount);
+          input.purpose, amount, terms.currency);
       this.db.prepare(`UPDATE billing_subscriptions SET billing_email = ?, consent_version = ?, consented_at = ?, updated_at = datetime('now')
         WHERE organization_id = ?`).run(email, input.consentVersion.slice(0, 80), consentedAt, input.organizationId);
       this.audit(input.organizationId, `staff`, `checkout_started_${input.purpose}`, subscription.status, subscription.status, input.reference,
-        input.purpose === "card_setup" ? "KES 3 card verification; refund requested after successful reusable-card verification." : `${PLAN_PRICE_LABEL} recovery payment started.`);
+        input.purpose === "card_setup"
+          ? `${minorAmountLabel(terms.currency, amount)} card verification; refund requested after successful reusable-card verification.`
+          : `${minorAmountLabel(terms.currency, amount)} recovery payment started.`);
       return this.db.prepare("SELECT * FROM billing_checkout_attempts WHERE provider = ? AND provider_reference = ?")
         .get(input.provider, input.reference) as BillingCheckoutAttempt;
     })();
@@ -229,8 +232,9 @@ export class BillingRepository {
           paidAt, attempt.billing_email, startedAt, trialEnd, attempt.organization_id);
       this.db.prepare(`UPDATE billing_checkout_attempts SET status = 'refund_required', updated_at = datetime('now')
         WHERE id = ?`).run(attempt.id);
+      const verificationLabel = cardVerificationLabel(monthlyChargeForTerms(attempt.consent_version).currency);
       this.audit(attempt.organization_id, "provider", "card_verified_refund_pending", subscription.status,
-        startTrial ? "trialing" : subscription.status, input.reference, "Reusable authorization verified; KES 3 refund queued.");
+        startTrial ? "trialing" : subscription.status, input.reference, `Reusable authorization verified; ${verificationLabel} refund queued.`);
       return { organizationId: attempt.organization_id, newlyStartedTrial: startTrial, startedTrialByAttempt: startTrial, status: "refund_required" as const };
     })();
   }
@@ -276,8 +280,9 @@ export class BillingRepository {
         .run(attempt.id);
       this.db.prepare(`UPDATE billing_subscriptions SET last_failure_code = 'card_not_reusable', updated_at = datetime('now') WHERE organization_id = ?`)
         .run(attempt.organization_id);
+      const verificationLabel = cardVerificationLabel(monthlyChargeForTerms(attempt.consent_version).currency);
       this.audit(attempt.organization_id, "provider", "card_rejected_non_reusable", sub?.status ?? null, sub?.status ?? null,
-        input.reference, "Non-reusable card rejected; KES 3 refund queued.");
+        input.reference, `Non-reusable card rejected; ${verificationLabel} refund queued.`);
     })();
   }
 
@@ -378,9 +383,14 @@ export class BillingRepository {
     this.audit(organizationId, actor, event, sub?.status ?? null, sub?.status ?? null, reference, detail);
   }
 
-  pendingSetupRefunds(): Array<{ provider: string; reference: string }> {
-    return this.db.prepare(`SELECT provider, provider_reference AS reference FROM billing_checkout_attempts
-      WHERE purpose = 'card_setup' AND status = 'refund_required' ORDER BY id LIMIT 50`).all() as Array<{ provider: string; reference: string }>;
+  /** Refund amounts/currency come from the stored card-setup payment row (KES 3 vs USD 2). */
+  pendingSetupRefunds(): Array<{ provider: string; reference: string; amountMinor: number; currency: string }> {
+    return this.db.prepare(`SELECT a.provider, a.provider_reference AS reference,
+        p.amount_minor AS amountMinor, p.currency AS currency
+      FROM billing_checkout_attempts a
+      JOIN billing_payments p ON p.provider = a.provider AND p.provider_reference = a.provider_reference
+        AND p.kind = 'card_setup'
+      WHERE a.purpose = 'card_setup' AND a.status = 'refund_required' ORDER BY a.id LIMIT 50`).all() as Array<{ provider: string; reference: string; amountMinor: number; currency: string }>;
   }
 
   dueSubscriptions(now: string): DueBillingSubscription[] {
@@ -421,6 +431,10 @@ export class BillingRepository {
       const periodEnd = new Date(Date.UTC(startDate.getUTCFullYear(), month, endDay, startDate.getUTCHours(), startDate.getUTCMinutes(), startDate.getUTCSeconds(), startDate.getUTCMilliseconds())).toISOString();
       const dueAt = Date.parse(input.dueAt);
       if (!Number.isFinite(dueAt) || dueAt < Date.parse(periodStart)) return null;
+      // Recurring charges are terms-bound: grandfathered kes7500-*/kes20000-*
+      // consent keeps its KES amount and currency; usd155-* consent renews in
+      // USD at the current plan price. Unknown consent fails closed.
+      const terms = monthlyChargeForTerms(sub.consent_version ?? "");
       const idempotencyKey = `renewal:${input.organizationId}:${periodStart}`;
       const existing = this.db.prepare("SELECT provider_reference, status FROM billing_payments WHERE provider = ? AND idempotency_key = ?")
         .get(sub.provider, idempotencyKey) as { provider_reference: string; status: string } | undefined;
@@ -431,7 +445,7 @@ export class BillingRepository {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
         .run(input.organizationId, sub.provider, input.reference, idempotencyKey,
           sub.provider_customer_ref, sub.billing_email, sub.provider_authorization_ciphertext,
-          kind, monthlyAmountMinorForTerms(sub.consent_version ?? ""), SUBSCRIPTION_PLAN.currency,
+          kind, terms.amountMinor, terms.currency,
           periodStart, periodEnd, new Date(dueAt).toISOString());
       this.db.prepare(`UPDATE billing_subscriptions SET status = 'payment_pending', updated_at = datetime('now') WHERE organization_id = ?`)
         .run(input.organizationId);
@@ -446,16 +460,16 @@ export class BillingRepository {
       ORDER BY id LIMIT ?`).all(now, Math.max(1, Math.min(100, Math.trunc(limit)))) as Array<{ organization_id: number; provider: string; provider_reference: string; idempotency_key: string; kind: string; period_start: string | null; period_end: string | null; created_at: string }>;
   }
 
-  chargeDetails(provider: string, reference: string): { organization_id: number; email: string | null; authorization_ciphertext: string | null; expected_customer_ref: string | null; amount_minor: number; kind: string; period_start: string | null; period_end: string | null; idempotency_key: string; status: BillingPaymentStatus; attempt_count: number; created_at: string; card_verified_at: string | null; current_customer_ref: string | null } | null {
+  chargeDetails(provider: string, reference: string): { organization_id: number; email: string | null; authorization_ciphertext: string | null; expected_customer_ref: string | null; amount_minor: number; currency: string; kind: string; period_start: string | null; period_end: string | null; idempotency_key: string; status: BillingPaymentStatus; attempt_count: number; created_at: string; card_verified_at: string | null; current_customer_ref: string | null } | null {
     return (this.db.prepare(`SELECT p.organization_id, COALESCE(p.charge_email, s.billing_email) AS email,
         COALESCE(p.charge_authorization_ciphertext, s.provider_authorization_ciphertext) AS authorization_ciphertext,
         COALESCE(p.charge_customer_ref, s.provider_customer_ref) AS expected_customer_ref,
         s.provider_customer_ref AS current_customer_ref, s.card_verified_at,
-        p.amount_minor, p.kind, p.period_start, p.period_end, p.idempotency_key,
+        p.amount_minor, p.currency, p.kind, p.period_start, p.period_end, p.idempotency_key,
         p.status, p.attempt_count, p.created_at
       FROM billing_payments p JOIN billing_subscriptions s ON s.organization_id = p.organization_id
       WHERE p.provider = ? AND p.provider_reference = ? AND p.kind IN ('trial_conversion','monthly_renewal')`)
-      .get(provider, reference) as { organization_id: number; email: string | null; authorization_ciphertext: string | null; expected_customer_ref: string | null; amount_minor: number; kind: string; period_start: string | null; period_end: string | null; idempotency_key: string; status: BillingPaymentStatus; attempt_count: number; created_at: string; card_verified_at: string | null; current_customer_ref: string | null } | undefined) ?? null;
+      .get(provider, reference) as { organization_id: number; email: string | null; authorization_ciphertext: string | null; expected_customer_ref: string | null; amount_minor: number; currency: string; kind: string; period_start: string | null; period_end: string | null; idempotency_key: string; status: BillingPaymentStatus; attempt_count: number; created_at: string; card_verified_at: string | null; current_customer_ref: string | null } | undefined) ?? null;
   }
 
   storeNonReusableAuthorization(input: {
@@ -551,14 +565,17 @@ export class BillingRepository {
         this.db.prepare(`INSERT INTO billing_webhook_events (provider, provider_event_id, body_sha256, status)
                          VALUES (?, ?, ?, 'received')`).run(input.provider, input.eventId, input.bodySha256 ?? "");
       }
-      const existingPayment = this.db.prepare("SELECT id, organization_id, status, kind, idempotency_key, amount_minor FROM billing_payments WHERE provider = ? AND provider_reference = ?")
-        .get(input.provider, input.providerReference) as { id: number; organization_id: number; status: BillingPaymentStatus; kind: string; idempotency_key: string; amount_minor: number } | undefined;
-      // Amount validation is bound to the recorded intent / stored consent:
-      // a checkout or renewal intent recorded under grandfathered kes7500-*
-      // terms settles at the KES 7,500 the customer consented to; every new
-      // kes20000-* consent settles at the approved plan price.
-      const expectedAmountMinor = existingPayment?.amount_minor ?? monthlyAmountMinorForTerms(this.get(input.organizationId)?.consent_version ?? "");
-      if (input.amountMinor !== expectedAmountMinor || input.currency !== SUBSCRIPTION_PLAN.currency) throw new Error(`Payment amount or currency does not match the ${PLAN_PRICE_LABEL} plan`);
+      const existingPayment = this.db.prepare("SELECT id, organization_id, status, kind, idempotency_key, amount_minor, currency FROM billing_payments WHERE provider = ? AND provider_reference = ?")
+        .get(input.provider, input.providerReference) as { id: number; organization_id: number; status: BillingPaymentStatus; kind: string; idempotency_key: string; amount_minor: number; currency: string } | undefined;
+      // Amount AND currency validation is bound to the recorded intent / stored
+      // consent: a checkout or renewal intent recorded under grandfathered
+      // kes7500-*/kes20000-* terms settles at the exact KES amount and currency
+      // the customer consented to; every new usd155-* consent settles at the
+      // approved USD plan price. No intent falls back to the plan default.
+      const expected = existingPayment
+        ? { amountMinor: existingPayment.amount_minor, currency: existingPayment.currency }
+        : monthlyChargeForTerms(this.get(input.organizationId)?.consent_version ?? "");
+      if (input.amountMinor !== expected.amountMinor || input.currency !== expected.currency) throw new Error(`Payment amount or currency does not match the stored billing intent`);
       if (input.kind !== "manual_recovery" && !existingPayment) throw new Error("Provider payment has no internal billing intent");
       if (existingPayment && (existingPayment.organization_id !== input.organizationId || existingPayment.kind !== input.kind || existingPayment.idempotency_key !== input.idempotencyKey)) {
         throw new Error("Provider reference does not match the organization billing intent");

@@ -50,12 +50,16 @@ describe("billing recovery and access routes", () => {
     const recovery = await fetch(`${base}/billing`, { headers: { cookie } });
     expect(recovery.status).toBe(200);
     const html = await recovery.text();
-    expect(html).toContain("KES 20,000 / month");
+    // Current plan copy is explicit USD: "USD 155 / month", never a bare "$155".
+    expect(html).toContain("USD 155 / month");
     expect(html).toContain(PLAN_PRICE_MONTHLY_LABEL);
-    expect(html).toContain("authorize KES 20,000 monthly charges");
-    expect(PLAN_PRICE_LABEL).toBe("KES 20,000");
-    expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(2_000_000);
+    expect(html).toContain("authorize USD 155 monthly charges");
+    expect(PLAN_PRICE_LABEL).toBe("USD 155");
+    expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(15_500);
+    expect(SUBSCRIPTION_PLAN.currency).toBe("USD");
+    expect(html).not.toContain("$155");
     expect(html).not.toContain("KES 7,500");
+    expect(html).not.toContain("KES 20,000 / month");
     expect(html).toContain("card required");
     expect(html).toContain("class=\"workspace preferences\"");
     expect(html).toContain("href=\"/billing\"");
@@ -75,6 +79,7 @@ describe("billing recovery and access routes", () => {
     expect(html).not.toContain("secret-billing@example.test");
     expect(html).not.toContain("KES 7,500");
     expect(html).not.toContain("KES 20,000");
+    expect(html).not.toContain("USD 155");
     expect(html).not.toContain(PLAN_PRICE_LABEL);
     expect(html).not.toContain("href=\"/billing\"");
 

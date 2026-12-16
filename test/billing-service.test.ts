@@ -12,7 +12,7 @@ import {
   handlePaystackWebhook,
   runBillingSweep,
 } from "../src/billing/service";
-import { SUBSCRIPTION_PLAN } from "../src/billing/plans";
+import { USD_CARD_VERIFICATION_MINOR, SUBSCRIPTION_PLAN } from "../src/billing/plans";
 import { billingAccess } from "../src/billing/policy";
 
 const previousEnv = {
@@ -75,8 +75,8 @@ function paystackHarness(options: { reusable?: boolean } = {}) {
         id: cardSetup ? 92001 : 92002,
         reference,
         status: cardSetup ? "success" : renewalStatus,
-        amount: cardSetup ? 300 : SUBSCRIPTION_PLAN.monthlyPriceMinor,
-        currency: "KES",
+        amount: cardSetup ? USD_CARD_VERIFICATION_MINOR : SUBSCRIPTION_PLAN.monthlyPriceMinor,
+        currency: "USD",
         paid_at: cardSetup ? "2026-12-06T12:05:00.000Z" : renewalPaidAt,
         channel: "card",
         customer: { customer_code: cardSetup ? "CUS_TEST_1" : recoveryCustomerCode, email: "owner@example.test" },
@@ -92,12 +92,12 @@ function paystackHarness(options: { reusable?: boolean } = {}) {
     if (url.endsWith("/transaction/charge_authorization")) {
       const charge = JSON.parse(String(init?.body)) as Record<string, unknown>;
       expect(charge.amount).toBe(SUBSCRIPTION_PLAN.monthlyPriceMinor);
-      expect(charge.currency).toBe("KES");
+      expect(charge.currency).toBe("USD");
       return new Response(JSON.stringify({ status: true, data: { status: "success", reference: charge.reference } }), { status: 200, headers: { "content-type": "application/json" } });
     }
     if (url.endsWith("/refund")) {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      expect(body.amount).toBe(300);
+      expect(body.amount).toBe(USD_CARD_VERIFICATION_MINOR);
       return new Response(JSON.stringify({ status: true, data: { status: "processed", id: 501 } }), { status: 200, headers: { "content-type": "application/json" } });
     }
     throw new Error(`Unexpected Paystack test URL ${url}`);
@@ -141,7 +141,7 @@ describe("Paystack billing lifecycle", () => {
     })).rejects.toMatchObject({ code: "recovery_not_available" });
   });
 
-  it("initializes hosted card setup, verifies provider facts, stores only encrypted authorization, refunds KES 3, and starts one seven-day trial", async () => {
+  it("initializes hosted card setup, verifies provider facts, stores only encrypted authorization, refunds USD 2, and starts one seven-day trial", async () => {
     const { repo, billing, organizationId } = fixture();
     const { result, rawBody, signature, testProvider, reference } = await setupWebhook(repo, organizationId);
     expect(result).toMatchObject({ duplicate: false, outcome: "trial_started" });
@@ -151,14 +151,16 @@ describe("Paystack billing lifecycle", () => {
     expect(row.provider_authorization_ciphertext).not.toContain("AUTH_TOKEN_PRIVATE");
     expect(decryptBillingSecret(row.provider_authorization_ciphertext!)).toBe("AUTH_TOKEN_PRIVATE");
     expect(Date.parse(row.trial_ends_at!) - Date.parse(row.trial_started_at!)).toBe(7 * 86_400_000);
-    expect(billing.listPayments(organizationId)).toMatchObject([{ kind: "card_setup", amount_minor: 300, status: "refunded", refund_status: "processed" }]);
-    // New card-setup consent is recorded under the approved KES 20,000 terms version.
+    expect(billing.listPayments(organizationId)).toMatchObject([{ kind: "card_setup", amount_minor: USD_CARD_VERIFICATION_MINOR, status: "refunded", refund_status: "processed" }]);
+    // New card-setup consent is recorded under the approved USD 155 terms version.
     expect(row.consent_version).toBe(BILLING_TRIAL_TERMS_VERSION);
     expect(testProvider.getInit()).toMatchObject({
-      amount: 300,
+      amount: USD_CARD_VERIFICATION_MINOR,
+      currency: "USD",
       metadata: { billing_attempt: "card_setup", billing_terms: BILLING_TRIAL_TERMS_VERSION },
     });
-    expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(2_000_000);
+    expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(15_500);
+    expect(SUBSCRIPTION_PLAN.currency).toBe("USD");
     billing.markCheckoutRefunded("paystack", reference, "pending");
     billing.markCheckoutRefundNeedsAttention("paystack", reference);
     expect(billing.listPayments(organizationId)[0]).toMatchObject({ status: "refunded", refund_status: "processed" });
@@ -174,19 +176,20 @@ describe("Paystack billing lifecycle", () => {
     expect(billing.get(organizationId)?.trial_started_at).toBe(row.trial_started_at);
   });
 
-  it("issues the KES 20,000 card-update terms version and stays at the card-verification amount after the trial has started", async () => {
+  it("issues the USD 155 card-update terms version and stays at the card-verification amount after the trial has started", async () => {
     const { repo, billing, organizationId } = fixture();
     const { testProvider } = await setupWebhook(repo, organizationId);
     // The trial has already started, so a card setup is a card update, not a new trial.
     await beginBillingCheckout({ repo, organizationId, purpose: "card_setup", email: "owner@example.test", consented: true });
     const init = testProvider.getInit()!;
     expect(init).toMatchObject({
-      amount: 300,
+      amount: USD_CARD_VERIFICATION_MINOR,
+      currency: "USD",
       metadata: { billing_attempt: "card_setup", billing_terms: BILLING_CARD_UPDATE_TERMS_VERSION },
     });
     const reference = String(init.reference);
     expect(billing.getCheckoutAttempt("paystack", reference)?.consent_version).toBe(BILLING_CARD_UPDATE_TERMS_VERSION);
-    // The card-update consent re-bases later renewals on the approved KES 20,000 terms.
+    // The card-update consent re-bases later renewals on the approved USD 155 terms.
     expect(billing.get(organizationId)?.consent_version).toBe(BILLING_CARD_UPDATE_TERMS_VERSION);
   });
 
@@ -204,6 +207,7 @@ describe("Paystack billing lifecycle", () => {
     const recoveryInit = testProvider.getInit()!;
     expect(recoveryInit).toMatchObject({
       amount: SUBSCRIPTION_PLAN.monthlyPriceMinor,
+      currency: "USD",
       metadata: { billing_attempt: "manual_recovery", billing_terms: BILLING_RECOVERY_TERMS_VERSION },
     });
     const reference = String(recoveryInit.reference);
@@ -346,7 +350,7 @@ describe("Paystack billing lifecycle", () => {
     await runBillingSweep(repo, new Date(nextPeriodEnd + 1));
     expect(testProvider.calls.filter((url) => url.endsWith("/transaction/charge_authorization"))).toHaveLength(2);
     const secondRenewal = billing.listPayments(organizationId).find((payment) => payment.kind === "monthly_renewal")!;
-    expect(secondRenewal).toMatchObject({ status: "pending", amount_minor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES" });
+    expect(secondRenewal).toMatchObject({ status: "pending", amount_minor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "USD" });
     await runBillingSweep(repo, new Date(nextPeriodEnd + 2));
     expect(testProvider.calls.filter((url) => url.endsWith("/transaction/charge_authorization"))).toHaveLength(2);
   });
@@ -367,6 +371,6 @@ describe("Paystack billing lifecycle", () => {
     expect(result.outcome).toBe("card_not_reusable");
     expect(testProvider.calls).toHaveLength(3);
     expect(billing.get(organizationId)).toMatchObject({ status: "card_required", trial_started_at: null, card_auth_reusable: false });
-    expect(billing.listPayments(organizationId)).toMatchObject([{ kind: "card_setup", amount_minor: 300, status: "refunded" }]);
+    expect(billing.listPayments(organizationId)).toMatchObject([{ kind: "card_setup", amount_minor: USD_CARD_VERIFICATION_MINOR, status: "refunded" }]);
   });
 });

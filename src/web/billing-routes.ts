@@ -3,7 +3,7 @@ import { mountTopupRoutes, topupHistory } from "./credit-usage";
 import { BillingRepository } from "../db/billing";
 import type { Repo } from "../db/repo";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
-import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, formatPlanLimit, planUsageState, type PlanLimitKey } from "../billing/plans";
+import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, cardVerificationLabel, formatPlanLimit, minorAmountLabel, planUsageState, type PlanLimitKey } from "../billing/plans";
 import { getPlanUsage } from "../billing/usage";
 import { billingConsentText, beginBillingCheckout, handlePaystackWebhook, verifyAndProcessCheckout } from "../billing/service";
 import { PaystackError } from "../billing/paystack";
@@ -189,6 +189,10 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const payments = isAdmin ? billing.listPayments(organizationId(req)) : [];
     const latestSetupPayment = payments.find((payment) => payment.kind === "card_setup");
     const refundStatus = String(latestSetupPayment?.refund_status ?? "");
+    // Verification/refund copy must name the currency that setup attempt charged
+    // (grandfathered KES attempts: "KES 3"; new USD attempts: "USD 2").
+    const setupCurrency = String(latestSetupPayment?.currency ?? SUBSCRIPTION_PLAN.currency);
+    const setupVerificationLabel = cardVerificationLabel(setupCurrency);
     noStore(res);
     const statusClass: Record<string, string> = {
       active: "b-green", trialing: "b-purple", payment_pending: "b-orange",
@@ -224,9 +228,9 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       ? `${escapeHtml(row.card_brand)} ending in <span class="mono">${escapeHtml(row.card_last4)}</span>`
       : "No reusable card on file";
     const noticeMessages: Record<string, { text: string; kind: string }> = {
-      "trial-started": { text: "Your 7-day free trial is active. The KES 3 card-verification refund has been requested.", kind: "success" },
-      "card-updated": { text: "Your reusable card details were updated. The KES 3 verification refund has been requested.", kind: "success" },
-      "card-not-reusable": { text: "This card cannot be used for monthly automatic renewals. Its KES 3 verification transaction is being refunded. Try another card.", kind: "warning" },
+      "trial-started": { text: `Your 7-day free trial is active. The ${setupVerificationLabel} card-verification refund has been requested.`, kind: "success" },
+      "card-updated": { text: `Your reusable card details were updated. The ${setupVerificationLabel} verification refund has been requested.`, kind: "success" },
+      "card-not-reusable": { text: `This card cannot be used for monthly automatic renewals. Its ${setupVerificationLabel} verification transaction is being refunded. Try another card.`, kind: "warning" },
       "payment-confirmed": { text: "Payment confirmed by Paystack. The verified billing period and receipt reference are shown in Payment history below.", kind: "success" },
       "payment-pending": { text: "Payment is still processing. No receipt or additional access is recorded until Paystack verifies it.", kind: "warning" },
       "payment-failed": { text: "Payment failed. No new paid period was added; use Restore access below to retry securely.", kind: "warning" },
@@ -235,11 +239,11 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     };
     const baseNotice = noticeMessages[String(req.query.notice ?? "")];
     const refundMessages: Record<string, string> = {
-      required: "The KES 3 refund request is queued for retry.",
-      pending: "The KES 3 refund is being processed; your bank may take several days to show it.",
-      needs_attention: "The KES 3 refund needs support attention. Please contact the workspace administrator.",
-      failed: "The KES 3 refund was not completed. Please contact the workspace administrator.",
-      processed: "The KES 3 refund was processed; your bank may take several days to show the credit.",
+      required: `The ${setupVerificationLabel} refund request is queued for retry.`,
+      pending: `The ${setupVerificationLabel} refund is being processed; your bank may take several days to show it.`,
+      needs_attention: `The ${setupVerificationLabel} refund needs support attention. Please contact the workspace administrator.`,
+      failed: `The ${setupVerificationLabel} refund was not completed. Please contact the workspace administrator.`,
+      processed: `The ${setupVerificationLabel} refund was processed; your bank may take several days to show the credit.`,
     };
     const notice = baseNotice && ["trial-started", "card-updated", "card-not-reusable"].includes(String(req.query.notice ?? ""))
       ? { ...baseNotice, text: `${baseNotice.text} ${refundMessages[refundStatus] ?? "Refund status is awaiting provider confirmation."}` }
@@ -257,7 +261,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       <div class="card-head"><h2>${row.card_auth_reusable ? "Update payment card" : "Add a card"}</h2></div>
       <div class="billing-card-body">
         <p class="muted">Card entry and 3-D Secure verification happen on Paystack's hosted checkout. Project AA never receives or stores the card number or CVV.</p>
-        <div class="billing-callout"><b>KES 3 card verification</b><span>Paystack will process a KES 3 verification transaction. We request a refund as soon as the transaction is confirmed; your bank may take several days to show the credit. This is not a subscription fee.</span></div>
+        <div class="billing-callout"><b>${escapeHtml(cardVerificationLabel(SUBSCRIPTION_PLAN.currency))} card verification</b><span>Paystack will process a ${escapeHtml(cardVerificationLabel(SUBSCRIPTION_PLAN.currency))} verification transaction. We request a refund as soon as the transaction is confirmed; your bank may take several days to show the credit. This is not a subscription fee.</span></div>
         <form method="post" action="/billing/card-setup" class="billing-form">
           <input type="hidden" name="_csrf" value="${escapeHtml(req.csrfToken)}">
           <label>Billing email<input type="email" name="billing_email" required maxlength="254" autocomplete="email" value="${emailValue}"></label>
@@ -281,10 +285,16 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     </section>` : "";
     const history = payments.length ? payments.map((payment) => {
       const amount = Number(payment.amount_minor);
-      const amountLabel = Number.isFinite(amount) ? `KES ${(amount / 100).toLocaleString("en-KE")}` : "—";
+      // Each receipt is labelled with its OWN stored currency — rows are never
+      // summed or netted across KES/USD (mixed-currency safe by construction).
+      const paymentCurrency = String(payment.currency ?? "");
+      const amountLabel = Number.isFinite(amount) && paymentCurrency ? minorAmountLabel(paymentCurrency, amount) : "—";
       const refundLabel = payment.refund_status ? String(payment.refund_status).replaceAll("_", " ") : "";
       const refundClass = payment.refund_status === "processed" ? "b-green" : payment.refund_status === "failed" || payment.refund_status === "needs_attention" ? "b-red" : "b-orange";
-      return `<tr><td class="nowrap">${escapeHtml(fmtDate(String(payment.created_at ?? "")))}</td><td>${escapeHtml(String(payment.kind ?? "").replaceAll("_", " "))}</td><td class="nowrap">${escapeHtml(amountLabel)}</td><td><span class="badge ${payment.status === "paid" || payment.status === "refunded" ? "b-green" : payment.status === "failed" ? "b-red" : "b-orange"}">${escapeHtml(payment.status)}</span>${refundLabel ? `<div class="billing-refund-state"><span class="badge ${refundClass}">KES 3 refund · ${escapeHtml(refundLabel)}</span></div>` : ""}</td><td class="mono billing-reference">${escapeHtml(payment.provider_reference)}</td></tr>`;
+      const refundBadgeLabel = payment.kind === "card_setup" && paymentCurrency
+        ? `${cardVerificationLabel(paymentCurrency)} refund`
+        : "verification refund";
+      return `<tr><td class="nowrap">${escapeHtml(fmtDate(String(payment.created_at ?? "")))}</td><td>${escapeHtml(String(payment.kind ?? "").replaceAll("_", " "))}</td><td class="nowrap">${escapeHtml(amountLabel)}</td><td><span class="badge ${payment.status === "paid" || payment.status === "refunded" ? "b-green" : payment.status === "failed" ? "b-red" : "b-orange"}">${escapeHtml(payment.status)}</span>${refundLabel ? `<div class="billing-refund-state"><span class="badge ${refundClass}">${escapeHtml(refundBadgeLabel)} · ${escapeHtml(refundLabel)}</span></div>` : ""}</td><td class="mono billing-reference">${escapeHtml(payment.provider_reference)}</td></tr>`;
     }).join("") : `<tr><td colspan="5" class="muted">No payment history yet.</td></tr>`;
     const paymentHistory = isAdmin ? `<section class="card nopad billing-history">
       <div class="card-head"><h2>Payment history</h2><span class="small muted">Latest ${payments.length} record${payments.length === 1 ? "" : "s"}</span></div>

@@ -27,7 +27,7 @@ describe("billing provider security", () => {
     expect(() => encryptBillingSecret("auth")).toThrow("32 bytes");
   });
 
-  it("builds server-side hosted card checkout with fixed KES currency and card-only channels", async () => {
+  it("builds server-side hosted card checkout with a validated currency and card-only channels", async () => {
     let requestBody: Record<string, unknown> | undefined;
     const client = new PaystackClient({
       secret: "sk_test_example",
@@ -41,19 +41,51 @@ describe("billing provider security", () => {
       },
     });
     const checkout = await client.initializeCardCheckout({
-      email: "owner@example.test", amountMinor: 300, reference: "ref_1",
+      email: "owner@example.test", amountMinor: 15_500, currency: "USD", reference: "ref_1",
       callbackUrl: "https://app.example.test/billing/paystack/callback",
       metadata: { billing_org_id: 1, billing_attempt: "card_setup" },
     });
     expect(checkout.authorizationUrl).toBe("https://checkout.paystack.com/access-code");
-    expect(requestBody).toMatchObject({ amount: 300, currency: "KES", channels: ["card"], reference: "ref_1" });
+    expect(requestBody).toMatchObject({ amount: 15_500, currency: "USD", channels: ["card"], reference: "ref_1" });
+
+    // Currency must be an uppercase ISO 4217 alpha-3 code — never a bare "$" or lowercase.
+    await expect(client.initializeCardCheckout({
+      email: "owner@example.test", amountMinor: 15_500, currency: "usd", reference: "ref_2",
+      callbackUrl: "https://app.example.test/billing/paystack/callback",
+      metadata: {},
+    })).rejects.toMatchObject({ code: "invalid_currency" });
+    await expect(client.initializeCardCheckout({
+      email: "owner@example.test", amountMinor: 15_500, currency: "KES1", reference: "ref_3",
+      callbackUrl: "https://app.example.test/billing/paystack/callback",
+      metadata: {},
+    })).rejects.toMatchObject({ code: "invalid_currency" });
+  });
+
+  it("charges stored authorizations in the caller's validated currency", async () => {
+    let requestBody: Record<string, unknown> | undefined;
+    const client = new PaystackClient({
+      secret: "sk_test_example",
+      apiBase: "https://paystack.test",
+      fetcher: async (_url, init) => {
+        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ status: true, data: { reference: "ren_1", status: "success" } }),
+          { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    await client.chargeAuthorization({
+      email: "owner@example.test", authorizationCode: "AUTH_1", amountMinor: 15_500, currency: "USD", reference: "ren_1",
+    });
+    expect(requestBody).toMatchObject({ amount: 15_500, currency: "USD", authorization_code: "AUTH_1" });
+    await expect(client.chargeAuthorization({
+      email: "owner@example.test", authorizationCode: "AUTH_1", amountMinor: 15_500, currency: "usd", reference: "ren_2",
+    })).rejects.toMatchObject({ code: "invalid_currency" });
   });
 
   it("verifies a transaction response against its requested reference and preserves authorization metadata", async () => {
     const client = new PaystackClient({
       secret: "sk_test_example", apiBase: "https://paystack.test",
       fetcher: async () => new Response(JSON.stringify({ status: true, data: {
-        id: 123, reference: "charge_123", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
+        id: 123, reference: "charge_123", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "USD",
         paid_at: "2026-12-13T12:01:00.000Z", channel: "card",
         customer: { customer_code: "CUS_1", email: "owner@example.test" },
         authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
@@ -61,7 +93,7 @@ describe("billing provider security", () => {
       } }), { status: 200, headers: { "content-type": "application/json" } }),
     });
     const tx = await client.verifyTransaction("charge_123");
-    expect(tx).toMatchObject({ reference: "charge_123", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES", authorization: { reusable: true, last4: "4242" } });
+    expect(tx).toMatchObject({ reference: "charge_123", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "USD", authorization: { reusable: true, last4: "4242" } });
   });
 
   it("uses constant-time Paystack SHA-512 webhook signature comparison", () => {
