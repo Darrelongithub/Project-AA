@@ -135,6 +135,9 @@ export function bannerFilename(mime: string): string {
 
 export class GmailClient {
   private gmail: any;
+  /** The OAuth2 auth object: kept so verification can refresh an access token
+   *  through the same (injectable/stubbable) client the mailbox uses. */
+  private oauth2: any;
   readonly address: string;
 
   readonly label?: string;
@@ -164,6 +167,7 @@ export class GmailClient {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { google } = require("googleapis");
     const oauth2 = new google.auth.OAuth2(cfg.clientId, cfg.clientSecret);
+    this.oauth2 = oauth2;
     oauth2.setCredentials({
       refresh_token: cfg.refreshToken,
       ...(cfg.accessToken
@@ -176,6 +180,21 @@ export class GmailClient {
     this.gmail = google.gmail({ version: "v1", auth: oauth2, ...(rootUrl ? { rootUrl } : {}) });
     this.address = cfg.address;
     this.label = cfg.label?.trim() || undefined;
+  }
+
+  /**
+   * A live access token for this grant, refreshing it when needed.
+   *
+   * Used by the mailbox verification flow: the granted scope set is read from
+   * Google's tokeninfo endpoint with THIS token, never inferred from what the
+   * deployment asked for. Tests inject a stub client factory, so no live
+   * refresh ever happens in tests.
+   */
+  async getAccessToken(): Promise<string> {
+    const result = await this.oauth2.getAccessToken();
+    const token = typeof result === "string" ? result : result?.token;
+    if (!token) throw new Error("Google did not return an access token for this grant");
+    return token;
   }
 
   /** Which mailbox region we read from — shown on the Configuration page. */

@@ -103,6 +103,16 @@ export function transitionMailboxConnection(repo: Repo, organizationId: number, 
         `organization ${owner}: invalid_grant observed for generation ${input.expectedGeneration}; current generation ${existing?.generation ?? "missing"} was not changed`);
       return existing;
     }
+    // Provider verification is guarded the same way (F-01/F-09 pattern): when
+    // the checks ran against generation N and the row has since changed, the
+    // completion is stale news — it is audited and ignored, never written over
+    // the newer row.
+    if (event !== "revoke_confirmed" && input.expectedGeneration !== undefined
+      && (!existing || existing.generation !== input.expectedGeneration)) {
+      repo.audit(null, actor, "gmail_stale_verification_ignored",
+        `organization ${owner}: verification completed for generation ${input.expectedGeneration}; current generation ${existing?.generation ?? "missing"} was not changed`);
+      return existing;
+    }
     const currentAddress = existing?.address.trim().toLowerCase() ?? "";
     if (["connect", "reconnect", "replace_address"].includes(event)) {
       const address = (input.address ?? existing?.address ?? "").trim();
@@ -125,7 +135,7 @@ export function transitionMailboxConnection(repo: Repo, organizationId: number, 
         lifecycleState: "connected",
         grantedScopes: input.grantedScopes ?? existing?.granted_scopes ?? "",
         verifiedAt: input.verifiedAt ?? existing?.verified_at ?? null,
-        lifecycleReason: "authorized",
+        lifecycleReason: input.reason ?? "authorized",
       });
       repo.audit(null, actor, `gmail_${event}`, `organization ${owner}: ${replacing ? "verified mailbox address replaced" : "mailbox authorization verified"}`);
     } else if (event === "manual_save") {
@@ -170,6 +180,25 @@ export interface ConnectionCredentials {
 }
 
 /**
+ * The credentials a connection actually holds, or null — regardless of
+ * lifecycle state. The `lifecycle_state` gate belongs to `connectionCredentials`
+ * below; provider verification needs the same fields for a row that is not yet
+ * `connected`, and polling/sending must never use this raw form.
+ */
+function completeConnectionCredentials(
+  connection: MailConnection,
+  env: { clientSecret?: string }
+): ConnectionCredentials | null {
+  const address = connection.address.trim();
+  const clientId = connection.client_id.trim();
+  const clientSecret = connection.client_secret.trim() || (env.clientSecret ?? "").trim();
+  const refreshToken = connection.refresh_token.trim();
+  return address && clientId && clientSecret && refreshToken
+    ? { address, clientId, clientSecret, refreshToken }
+    : null;
+}
+
+/**
  * The credentials a connection actually holds, or null.
  *
  * `clientSecret` is a property of the OAuth client, and an installation may
@@ -182,13 +211,7 @@ export function connectionCredentials(
   env: { clientSecret?: string } = { clientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() }
 ): ConnectionCredentials | null {
   if (!connection || connection.lifecycle_state !== "connected") return null;
-  const address = connection.address.trim();
-  const clientId = connection.client_id.trim();
-  const clientSecret = connection.client_secret.trim() || (env.clientSecret ?? "").trim();
-  const refreshToken = connection.refresh_token.trim();
-  return address && clientId && clientSecret && refreshToken
-    ? { address, clientId, clientSecret, refreshToken }
-    : null;
+  return completeConnectionCredentials(connection, env);
 }
 
 /** Which pieces of THIS organization's connection are missing, in plain words. */
@@ -198,7 +221,7 @@ export function missingConnectionParts(
 ): string[] {
   const missing: string[] = [];
   if (connection?.lifecycle_state === "needs_reconnect") missing.push("Google authorization — reconnect required");
-  else if (connection?.lifecycle_state === "needs_verification") missing.push("Google identity and permissions — verify with Connect with Google");
+  else if (connection?.lifecycle_state === "needs_verification") missing.push("Google identity and permissions — press Verify in Settings → Connections");
   if (!connection?.address.trim()) missing.push("mailbox address");
   if (!connection?.client_id.trim()) missing.push("client id");
   if (!(connection?.client_secret.trim() || (env.clientSecret ?? "").trim())) missing.push("client secret");
@@ -451,5 +474,236 @@ export async function testOrganizationConnection(
     // one tenant's broken mailbox never shows as another tenant's error.
     repo.recordMailSync(organizationId, connection.generation, { at: new Date().toISOString(), error: err.message });
     return { ok: false, error: err, messageCount: 0 };
+  }
+}
+
+// ── Settings verification (R-47-1) ──────────────────────────────────────────
+
+/** The exact scope set the OAuth callback requests and verifies. Kept in lock
+ *  step with `src/web/server.ts`; an identifier Google returns that looks like
+ *  a Gmail scope but is not one of these stops verification for owner review. */
+export const REQUIRED_GMAIL_SCOPES = [
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.send",
+] as const;
+
+/** Why a verification attempt did not promote the mailbox. Plain-words staff
+ *  messaging comes from `MailboxVerifyResult.message`; this is for callers and
+ *  tests that need the machine-readable reason. */
+export type MailboxVerifyFailure =
+  | "no_connection"
+  | "not_verifiable"
+  | "incomplete"
+  | "refresh_failed"
+  | "tokeninfo_unavailable"
+  | "unexpected_scopes"
+  | "missing_scopes"
+  | "invalid_profile"
+  | "identity_mismatch"
+  | "invalid_grant"
+  | "stale"
+  | "not_configured"
+  | "error";
+
+export interface MailboxVerifyResult {
+  /** The checks passed (or the row was already verified). */
+  ok: boolean;
+  /** True only when THIS call transitioned the row to `connected`. */
+  promoted: boolean;
+  failure?: MailboxVerifyFailure;
+  /** Staff-safe wording for the settings screen. Never contains secrets. */
+  message: string;
+}
+
+/**
+ * Verify ONE organization's saved-but-unverified mailbox against Google, and
+ * promote it to `connected` only when every provider check passes.
+ *
+ * This is the ONLY path from `needs_verification` to `connected` other than a
+ * full OAuth callback re-authorization — no operator attestation promotes a
+ * row (owner decision 2026-12-16). The checks mirror the OAuth callback:
+ *
+ *   1. refresh an access token through the (injected/stubbed) client factory;
+ *   2. read the granted scope set from Google's tokeninfo with that token;
+ *   3. an unexpected Gmail scope identifier stops for owner review;
+ *   4. both required scopes (`gmail.readonly`, `gmail.send`) must be granted;
+ *   5. the Gmail profile address must match the saved mailbox address.
+ *
+ * A tokeninfo outage is a retryable failure: nothing is saved or changed.
+ * Only when ALL checks pass does the row transition through
+ * `transitionMailboxConnection(..., "connect", …)` with `grantedScopes`,
+ * `verifiedAt`, `reason` and the `expectedGeneration` captured before the
+ * checks — a row that changed mid-check fails the generation guard, is left
+ * untouched and is audited (`gmail_stale_verification_ignored`).
+ *
+ * A provider-confirmed `invalid_grant` on refresh moves the row to
+ * `needs_reconnect` (counted 0): the counting table already counts
+ * `needs_verification` at 0, so no billing state changes — the transition
+ * only records that Google rejected the grant and reconnect is required.
+ *
+ * This never runs on an already-`connected` row (idempotent no-op) and a bare
+ * connectivity test / message listing can never promote anything: promotion
+ * requires this full check.
+ */
+export async function verifyOrganizationMailbox(
+  deps: Pick<ConnectionSyncDeps, "repo" | "envSecret" | "clientFactory">,
+  organizationId: number,
+  opts: { actor: string }
+): Promise<MailboxVerifyResult> {
+  const { repo, envSecret } = deps;
+  const actor = opts.actor || "system";
+  const connection = repo.getMailConnection(organizationId);
+  if (!connection) {
+    return {
+      ok: false, promoted: false, failure: "no_connection",
+      message: "There is no mailbox connection for this organization yet — save the mailbox address and credentials first.",
+    };
+  }
+  if (connection.lifecycle_state === "connected") {
+    return { ok: true, promoted: false, message: "This mailbox is already verified by Google — no further verification is needed." };
+  }
+  if (connection.lifecycle_state !== "needs_verification") {
+    return {
+      ok: false, promoted: false, failure: "not_verifiable",
+      message: connection.lifecycle_state === "needs_reconnect"
+        ? "Not connected: Google authorization needs reconnecting. Press “Connect with Google…” to restore this mailbox."
+        : "This mailbox connection was disconnected — save the mailbox credentials again before verifying.",
+    };
+  }
+  const expectedGeneration = connection.generation;
+  const credentials = completeConnectionCredentials(connection, { clientSecret: envSecret });
+  if (!credentials) {
+    return {
+      ok: false, promoted: false, failure: "incomplete",
+      message: `This mailbox cannot be verified yet — it is missing: ${missingConnectionParts(connection, { clientSecret: envSecret }).join(", ")}.`,
+    };
+  }
+  const client = deps.clientFactory ? deps.clientFactory(credentials, connection) : gmailForConnection(credentials);
+
+  /** Provider confirmed the grant is dead: needs_reconnect, counted 0. */
+  const invalidGrant = (code: string): MailboxVerifyResult => {
+    const revoked = transitionMailboxConnection(repo, organizationId, "revoke_confirmed", {
+      actor, reason: code, expectedGeneration,
+    });
+    if (revoked?.lifecycle_state === "needs_reconnect" && revoked.lifecycle_reason === "invalid_grant_confirmed") {
+      return {
+        ok: false, promoted: false, failure: "invalid_grant",
+        message: "Google rejected this mailbox's refresh token (invalid_grant), so it could not be verified. Nothing was verified — reconnect this mailbox with “Connect with Google…” to restore it.",
+      };
+    }
+    return staleResult();
+  };
+
+  const staleResult = (): MailboxVerifyResult => ({
+    ok: false, promoted: false, failure: "stale",
+    message: "This mailbox connection changed while it was being verified; nothing was changed. Verify the current connection again.",
+  });
+
+  try {
+    // 1. A fresh access token through the same client the mailbox uses — the
+    //    refresh itself is the provider's answer about the grant's validity.
+    const accessToken = await client.getAccessToken();
+
+    // 2. The actual granted scope set, from tokeninfo — never inferred from
+    //    what this deployment asked for. An outage changes nothing (F-13).
+    let infoResponse: Response;
+    try {
+      infoResponse = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`, {
+        method: "GET", signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      repo.audit(null, actor, "gmail_verify_tokeninfo_unavailable",
+        `organization ${organizationId}: Google permission verification could not be reached; nothing was changed`);
+      return {
+        ok: false, promoted: false, failure: "tokeninfo_unavailable",
+        message: "Google could not verify the Gmail permissions just now. Nothing was changed; try again shortly.",
+      };
+    }
+    if (!infoResponse.ok) {
+      repo.audit(null, actor, "gmail_verify_tokeninfo_unavailable",
+        `organization ${organizationId}: Google permission verification returned HTTP ${infoResponse.status}; nothing was changed`);
+      return {
+        ok: false, promoted: false, failure: "tokeninfo_unavailable",
+        message: "Google could not verify the Gmail permissions just now. Nothing was changed; try again shortly.",
+      };
+    }
+    const tokenInfo = await infoResponse.json() as { scope?: string };
+    const grantedScopes = typeof tokenInfo.scope === "string" ? [...new Set(tokenInfo.scope.trim().split(/\s+/).filter(Boolean))].sort() : [];
+
+    // 3. The callback's unexpected-identifier stop rule, verbatim: an
+    //    identifier that LOOKS like a Gmail scope but is not one of the two
+    //    expected strings stops for owner review — it is not a scope denial.
+    const scopeIdentifiersUnexpected = grantedScopes.some((scope) =>
+      (/gmail\.(readonly|send)$/i.test(scope) || /\/auth\/gmail\./i.test(scope)) && !(REQUIRED_GMAIL_SCOPES as readonly string[]).includes(scope));
+    if (scopeIdentifiersUnexpected) {
+      repo.audit(null, actor, "gmail_verify_scope_strings_unexpected",
+        `organization ${organizationId}: Google permission identifiers differed from the expected values; verification stopped for owner review`);
+      return {
+        ok: false, promoted: false, failure: "unexpected_scopes",
+        message: "Google returned an unexpected Gmail permission identifier. Nothing was changed; an owner must review the permission mapping before retrying.",
+      };
+    }
+
+    // 4. Both required scopes must be present.
+    if (REQUIRED_GMAIL_SCOPES.some((scope) => !grantedScopes.includes(scope))) {
+      repo.audit(null, actor, "gmail_verify_rejected_scope",
+        `organization ${organizationId}: Google did not grant the required Gmail read and send access; nothing was changed`);
+      return {
+        ok: false, promoted: false, failure: "missing_scopes",
+        message: "Google did not grant both required permissions to read and send Gmail. Nothing was changed; reconnect and approve both permissions.",
+      };
+    }
+
+    // 5. The provider-verified profile address must be the saved mailbox.
+    const profile = await client.getProfile();
+    const verifiedAddress = String(profile.emailAddress ?? "").trim().toLowerCase();
+    if (!verifiedAddress || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(verifiedAddress)) {
+      repo.audit(null, actor, "gmail_verify_rejected_profile",
+        `organization ${organizationId}: Gmail returned no usable profile address; nothing was changed`);
+      return {
+        ok: false, promoted: false, failure: "invalid_profile",
+        message: "Google could not verify the mailbox address. Nothing was changed; try verifying again shortly.",
+      };
+    }
+    const savedAddress = connection.address.trim().toLowerCase();
+    if (verifiedAddress !== savedAddress) {
+      repo.audit(null, actor, "gmail_verify_rejected_identity",
+        `organization ${organizationId}: Google verified a different mailbox address than the saved one; nothing was changed`);
+      return {
+        ok: false, promoted: false, failure: "identity_mismatch",
+        message: `Google verified a different mailbox (${verifiedAddress}) than the one saved for this organization (${savedAddress}). Nothing was changed; save the correct mailbox address or reconnect with the mailbox you intend to use.`,
+      };
+    }
+
+    // All checks passed — promote, generation-guarded against a row that
+    // changed while the provider checks were running.
+    const saved = transitionMailboxConnection(repo, organizationId, "connect", {
+      actor,
+      address: connection.address.trim(),
+      grantedScopes: grantedScopes.join(" "),
+      verifiedAt: new Date().toISOString(),
+      reason: "google_identity_and_scopes_verified",
+      expectedGeneration,
+    });
+    if (!saved || saved.lifecycle_state !== "connected" || saved.lifecycle_reason !== "google_identity_and_scopes_verified") {
+      // The transition already audited gmail_stale_verification_ignored.
+      return staleResult();
+    }
+    repo.audit(null, actor, "gmail_verify_promoted",
+      `organization ${organizationId}: Google verified mailbox identity and required read/send scopes; connection promoted to connected`);
+    return {
+      ok: true, promoted: true,
+      message: `Gmail verified for ${saved.address} — Google confirmed the mailbox identity and the required read and send access. This mailbox will now be polled.`,
+    };
+  } catch (error) {
+    const classified = classifyGmailError(error);
+    if (classified.outcome === "revoked_token") return invalidGrant(classified.code);
+    // A transient refresh/tokeninfo failure: retryable, nothing saved.
+    repo.audit(null, actor, "gmail_verify_failed",
+      `organization ${organizationId}: ${classified.code}`);
+    return {
+      ok: false, promoted: false, failure: "refresh_failed",
+      message: "Google could not verify this mailbox just now; nothing was changed. Try again shortly.",
+    };
   }
 }

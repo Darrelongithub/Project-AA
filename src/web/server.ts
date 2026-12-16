@@ -12,7 +12,7 @@ import { FONT_GEIST_MONO_WOFF2, FONT_GEIST_WOFF2, FONT_MANROPE_WOFF2 } from "./f
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { MailConnectionOwnershipError, Repo } from "../db/repo";
 import { GmailClient, classifyGmailError } from "../ingestion/gmailClient";
-import { transitionMailboxConnection } from "../ingestion/connections";
+import { transitionMailboxConnection, type MailboxVerifyResult } from "../ingestion/connections";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { workspaceCreditUsage } from "./credit-usage";
@@ -73,6 +73,10 @@ export interface WebDeps {
   organizationBackfill?: (organizationId: number, days: number) => Promise<OnceResult<Error | null>>;
   /** Per-organization connectivity test: this administrator's own mailbox only. */
   organizationConnectionTest?: (organizationId: number) => Promise<{ ok: boolean; error: Error | null; messageCount: number }>;
+  /** Per-organization mailbox verification (needs_verification → connected):
+   *  the full Google identity + scope check for THIS administrator's own
+   *  mailbox only. Injected so tests never reach a provider. */
+  organizationConnectionVerify?: (organizationId: number, actor: string) => Promise<MailboxVerifyResult>;
   /** Injectable Gmail profile call for local OAuth/Gmail sandbox tests. */
   gmailProfileVerifier?: (input: { address: string; clientId: string; clientSecret: string; refreshToken: string; accessToken: string }) => Promise<{ emailAddress: string; messagesTotal: number }>;
   /** True when the running process has live environment Gmail credentials. */
@@ -3346,6 +3350,43 @@ export function createApp(deps: WebDeps): Express {
         ? "Gmail test connection succeeded — this organization's mailbox is reachable, recent mail found."
         : "Gmail test connection succeeded — this organization's mailbox is reachable (no mail in the last day, which is fine)."
     ));
+  });
+
+  // R-47-1: a saved-but-unverified mailbox (manual save or GMAIL_* environment
+  // adoption) only becomes `connected` through the FULL provider check —
+  // refresh, tokeninfo scopes (with the callback's unexpected-identifier stop
+  // rule) and the profile address — never through an operator attestation or a
+  // bare connectivity test. Same permission surface as the test route above.
+  app.post("/settings/gmail/verify", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {
+    const orgId = ownOrganizationId(req);
+    const connection = repo.getMailConnection(orgId);
+    if (!connection) {
+      return res.redirect(settingsBack("There is no mailbox connection for this organization yet — save the mailbox address and credentials first."));
+    }
+    if (connection.lifecycle_state === "connected") {
+      return res.redirect(settingsBack("This mailbox is already verified by Google — no further verification is needed."));
+    }
+    if (connection.lifecycle_state === "needs_reconnect") {
+      return res.redirect(settingsBack("Not connected: Google authorization needs reconnecting. Press “Connect with Google…” to restore this mailbox."));
+    }
+    if (connection.lifecycle_state !== "needs_verification") {
+      return res.redirect(settingsBack("This mailbox connection was disconnected — save the mailbox credentials again before verifying."));
+    }
+    if (deps.gmailConfigured === false) {
+      return res.redirect(settingsBack("Mock mode: mailbox verification is disabled. Set MODE=live to verify with Google."));
+    }
+    if (!deps.organizationConnectionVerify) {
+      return res.redirect(settingsBack("Verification is unavailable — this server was started without live mail sync."));
+    }
+    try {
+      const result = await deps.organizationConnectionVerify(orgId, req.staff!.username);
+      return res.redirect(settingsBack(result.message));
+    } catch (error) {
+      // Never surface a raw provider/transaction failure: plain words, audited.
+      const classified = classifyGmailError(error);
+      repo.audit(null, req.staff!.username, "gmail_verify_failed", `organization ${orgId}: ${classified.code}`);
+      return res.redirect(settingsBack("Google could not verify this mailbox just now; nothing was changed. Try again shortly."));
+    }
   });
 
   app.post("/settings/gmail/disconnect", requireLogin, requireRole("admin"), csrfCheck, async (req, res) => {

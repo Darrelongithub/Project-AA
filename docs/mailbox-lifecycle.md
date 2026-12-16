@@ -52,6 +52,45 @@ best-effort remote token revocation; local disconnect and slot release do not
 depend on Google's response. Tokens and client secrets are never written to
 logs or audit details.
 
+## Environment adoption and Settings verification (R-47-1)
+
+A complete mailbox supplied through `GMAIL_*` environment variables (or typed
+manually) is adopted exactly like any other direct save: the row lands in
+`needs_verification` — saved, counted 0, unpollable — because a credential
+tuple is not provider verification (F-05 / PR #47). Adoption logs and the
+boot/ingest reports say so in plain words, and only rows passing
+`connectionIsConnected()` are ever listed as "will be polled".
+
+The Settings **Verify with Google** action (`POST /settings/gmail/verify`,
+admin permission, same surface as the test-connection route) runs the one
+promotion flow for such rows, reusing the OAuth callback's checks against the
+saved grant:
+
+1. refresh an access token through the connection's (injectable/stubbable)
+   Gmail client — a provider-confirmed `invalid_grant` here moves the row to
+   `needs_reconnect` (counted 0; `needs_verification` already counted 0, so no
+   billing state changes — the counting table's "invalid_grant observed" row
+   applies and reconnect is required);
+2. read the actual granted scope set from Google's tokeninfo with that token;
+   an outage is a retryable failure that changes nothing (F-13);
+3. an identifier that looks like a Gmail scope but is not one of the two
+   expected strings stops verification for owner review — the callback's
+   stop rule, not a scope denial;
+4. both `gmail.readonly` and `gmail.send` must be granted;
+5. the Gmail profile address must equal the saved mailbox address.
+
+Only when every check passes does `transitionMailboxConnection(..., "connect",
+…)` promote the row to `connected` with `granted_scopes`, `verified_at`, the
+verification reason, and the `expectedGeneration` captured before the checks.
+A row that changed while the checks ran fails the generation guard (the same
+F-01/F-09 pattern): the stale completion is ignored, audited
+(`gmail_stale_verification_ignored`) and the current row is left untouched.
+A connectivity test or a bare message listing never promotes anything, an
+already-`connected` row answers the action idempotently without contacting the
+provider, and verification for one organization can never read or modify
+another organization's row. Mock mode and restore drills refuse before any
+provider interaction.
+
 ## Migration and rollback
 
 The migration adds lifecycle, scope and verification columns plus the

@@ -24,12 +24,15 @@ import { GmailSender } from "../ingestion/sender";
 import {
   backfillOrganizationMailbox,
   ConnectionLocks,
+  connectionIsConnected,
   missingConnectionParts,
   syncAllMailboxes,
   syncOrganizationMailbox,
   testOrganizationConnection,
+  verifyOrganizationMailbox,
   type ConnectionSyncDeps,
   type ConnectionSyncResult,
+  type MailboxVerifyResult,
 } from "../ingestion/connections";
 import { createApp, runEscalationSweep } from "../web/server";
 import { onceAtATime } from "../util/once";
@@ -62,8 +65,11 @@ function adoptEnvironmentMailbox(repo: Repo, env: EnvMailbox): number | null {
     clientSecret: env.clientSecret,
     refreshToken: env.refreshToken,
   });
+  // A complete credential tuple is not provider verification (F-05): the row
+  // lands in needs_verification, uncounted and unpollable, until Google
+  // confirms identity and scopes through the Settings verification action.
   repo.audit(null, "system", "mail_connection_from_environment",
-    `organization ${owner}: the environment mailbox (${logField(env.address, 120)}) was adopted as this organization's connection`);
+    `organization ${owner}: the environment mailbox (${logField(env.address, 120)}) was adopted as this organization's connection — saved but unverified; it must be verified in Settings → Connections before it polls`);
   return owner;
 }
 
@@ -114,7 +120,7 @@ async function main(): Promise<void> {
   const envSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || undefined;
   if (cfg.mode === "live" && cfg.gmail) {
     const owned = adoptEnvironmentMailbox(repo, cfg.gmail);
-    if (owned !== null) log(`serve: live mode — environment mailbox attached to organization #${owned}`);
+    if (owned !== null) log(`serve: live mode — environment mailbox attached to organization #${owned} (saved, unverified — verify it in Settings → Connections before it polls)`);
     else if (repo.getMailConnection(repo.listOrganizations()[0]?.id ?? 0)) log("serve: a saved connection exists — the environment mailbox was not adopted");
     else log("serve: no organization exists yet, so the environment mailbox has no owner; connect mail after first-run setup", "warn");
   }
@@ -190,6 +196,14 @@ async function main(): Promise<void> {
       : restoreDrill
         ? Promise.resolve({ ok: false, error: new Error("Restore drill: live mailbox polling is disabled."), messageCount: 0 })
         : testOrganizationConnection({ repo, envSecret }, organizationId)),
+    // The one path from saved-but-unverified to connected: the full Google
+    // identity + scope check. Mock mode and a restore drill refuse before any
+    // provider interaction can happen.
+    organizationConnectionVerify: (organizationId: number, actor: string): Promise<MailboxVerifyResult> => (cfg.mode !== "live"
+      ? Promise.resolve({ ok: false, promoted: false, failure: "not_configured", message: "Mock mode: mailbox verification is disabled. Set MODE=live to verify with Google." })
+      : restoreDrill
+        ? Promise.resolve({ ok: false, promoted: false, failure: "not_configured", message: "Restore drill: live mailbox verification is disabled." })
+        : verifyOrganizationMailbox({ repo, envSecret }, organizationId, { actor })),
     gmailConfigured: cfg.mode === "live",
     gmailAddress: cfg.gmail?.address,
   });
@@ -204,20 +218,30 @@ async function main(): Promise<void> {
         "warn",
       );
     }
-    const anyConnection = repo.listMailConnections().some((connection) => connection.refresh_token.trim() && connection.address.trim());
+    // Truthful boot report: only rows Google has actually verified are
+    // polled (`connectionIsConnected`), and a saved-but-unverified row is
+    // named as such instead of being listed as pollable (R-47-1).
+    const pollable = repo.listMailConnections()
+      .filter((connection) => connectionIsConnected(connection, { clientSecret: envSecret }));
+    const unverified = repo.listMailConnections()
+      .filter((connection) => connection.lifecycle_state === "needs_verification" && connection.address.trim());
     if (cfg.mode !== "live") {
       log("serve: mock mode — outbound mail is recorded only; mailbox polling, sync, backfill and connection tests are disabled.");
-    } else if (!anyConnection) {
+    } else if (pollable.length > 0) {
+      const connected = pollable.map((connection) => `#${connection.organization_id} (${logField(connection.address, 80)})`);
+      log(`serve: ${connected.length} mailbox connection(s) will be polled: ${connected.join(", ")}`);
+    } else {
       log(
         "serve: MAIL IS NOT CONNECTED for any organization — automated replies are held as queued drafts and NOT delivered. " +
         "Each organization connects its own mailbox under Settings → Connections.",
         "warn"
       );
-    } else {
-      const connected = repo.listMailConnections()
-        .filter((connection) => connection.refresh_token.trim() && connection.address.trim())
-        .map((connection) => `#${connection.organization_id} (${logField(connection.address, 80)})`);
-      log(`serve: ${connected.length} mailbox connection(s) will be polled: ${connected.join(", ")}`);
+    }
+    for (const connection of unverified) {
+      log(
+        `serve: organization #${connection.organization_id} (${logField(connection.address, 80)}) mailbox is SAVED BUT UNVERIFIED — Google must confirm its identity and permissions in Settings → Connections before it polls`,
+        "warn"
+      );
     }
     log(`serve: staff console → /login — on a fresh install you name your organization and create the administrator account on first visit`);
     log(`serve: a fresh workspace is empty — configure case types, checklists and rules before connecting mail`);
