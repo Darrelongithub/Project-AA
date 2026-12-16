@@ -27,6 +27,9 @@ import { log, logField } from "../util/log";
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
+  if (cfg.mode !== "live") {
+    throw new Error("Mock mode: ingestion is disabled. Set MODE=live to poll connected mailboxes.");
+  }
   const repo = new Repo(openDb(cfg.dbPath));
   seedDefaults(repo, { live: cfg.mode === "live" });
   if (!repo.listOrganizations().length) throw new Error("Complete first-run setup and configure an organization before ingestion.");
