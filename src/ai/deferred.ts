@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import type { Repo } from "../db/repo";
 import { decryptSecret } from "../util/secretbox";
 import {
-  AiGateway, authorizedAiStaffContext, authorizedAiSystemContext,
+  AiGateway, AiGatewayDisabledError, authorizedAiStaffContext, authorizedAiSystemContext,
   type AiAuthorizationContext, type AiDeferredSourceKind, type AiQueuedTask,
 } from "./gateway";
 import type { AiRuntime } from "./policy";
@@ -74,13 +74,33 @@ export class AiDeferredWorker {
     this.leaseMs = typeof leaseMs === "number" && Number.isSafeInteger(leaseMs) && leaseMs >= 1_000 ? leaseMs : 300_000;
   }
 
-  /** One bounded pass: recover, cancel expired/deleted work, then claim one fair job. */
+  /** One bounded pass: recover safe leases, honor durable holds, then claim one fair job. */
   async processOnce(now = new Date()): Promise<AiDeferredProcessResult> {
     const nowIso = now.toISOString();
+    // A global policy-off/restart must be observational only: do not recover,
+    // expire, lease, increment attempts, or purge any queued work while AI is off.
+    if (!this.runtime.config.enabled || !this.gateway.isEnabled()) {
+      const queued = this.db.prepare(`SELECT id FROM ai_task_queue WHERE status='queued' ORDER BY id LIMIT 1`)
+        .get() as { id: number } | undefined;
+      return { jobId: queued?.id ?? null, status: "queued", reason: "ai_disabled" };
+    }
     this.recoverStale(now, nowIso);
     this.purgeExpired(nowIso);
     const job = this.claim(nowIso);
-    if (!job) return { jobId: null, status: "idle", reason: "" };
+    if (!job) {
+      const paused = this.pausedQueuedJob(nowIso);
+      return paused
+        ? { jobId: paused.id, status: "queued", reason: "workspace_ai_paused" }
+        : { jobId: null, status: "idle", reason: "" };
+    }
+    // Close the claim-to-dispatch window before validation can terminalize or
+    // purge work. Gateway.run repeats these gates immediately before reserving
+    // the operation; this check returns a newly blocked safe lease unchanged.
+    const blocked = this.blockedBeforeDispatch(job.organization_id);
+    if (blocked) {
+      this.releaseBlockedClaim(job, blocked, nowIso);
+      return { jobId: job.id, status: "queued", reason: blocked };
+    }
     if (!this.sourceExists(job)) {
       this.setJobState(job.id, "needs_review", "deferred_source_deleted", true, nowIso);
       return { jobId: job.id, status: "needs_review", reason: "deferred_source_deleted" };
@@ -91,11 +111,6 @@ export class AiDeferredWorker {
         job.prompt_version !== policy.promptVersion || job.pipeline_version !== policy.pipelineVersion) {
       this.setJobState(job.id, "needs_review", "deferred_policy_changed", true, nowIso);
       return { jobId: job.id, status: "needs_review", reason: "deferred_policy_changed" };
-    }
-    if (this.repo.isOrganizationSuspended(job.organization_id) ||
-        this.repo.getOrganizationSetting(job.organization_id, "ai_paused", "0") === "1") {
-      const outcome = this.requeue(job, "workspace_ai_paused", now, nowIso);
-      return { jobId: job.id, status: outcome.status, reason: outcome.reason };
     }
     if (job.task === "classify_intent" || job.task === "extract_unresolved_fields") {
       // The original caller already used deterministic fallback. Do not spend a
@@ -140,12 +155,26 @@ export class AiDeferredWorker {
         idempotencyKey: rawKey,
         input,
         validateOutput: (value) => this.validateFor(job, input, value),
+        ...(job.task === "draft_reply" ? {
+          persistOutput: (value: unknown, operationId: string) => {
+            const draft = record(value)?.draft;
+            if (typeof draft !== "string") throw new Error("deferred_apply_failed");
+            const reply = input as unknown as ReplyDraftInput;
+            writeAiReplyDraft(this.repo, reply, operationId, draft);
+            this.repo.audit(null, "system", "ai_reply_draft_created",
+              `deferred_job=${job.id}; operation=${operationId}; needs_approval=1; sent=0; approved=0`);
+          },
+        } : {}),
         replay: {
           sourceKind: job.source_kind ?? "operator_instruction",
           sourceId: job.source_id ?? `job:${job.id}`,
           ...(job.regeneration_of ? { regenerationOf: job.regeneration_of } : {}),
         },
       }, now);
+      if (result.status === "held" && result.reasonCode === "workspace_ai_paused") {
+        this.releaseBlockedClaim(job, "workspace_ai_paused", nowIso);
+        return { jobId: job.id, status: "queued", reason: "workspace_ai_paused" };
+      }
       if (result.status === "queued") {
         const outcome = this.requeue(job, `deferred_${result.reasonCode}`, now, nowIso);
         return { jobId: job.id, status: outcome.status, reason: outcome.reason };
@@ -159,18 +188,26 @@ export class AiDeferredWorker {
         this.setJobState(job.id, "needs_review", reason.slice(0, 100), true, nowIso);
         return { jobId: job.id, status: "needs_review", reason: reason.slice(0, 100) };
       }
-      try {
-        this.db.transaction(() => {
-          this.applyOutput(job, input, result.output, result.operationId);
-          this.setJobStateRaw(job.id, "completed", "succeeded", true, nowIso);
-        }).immediate();
-      } catch {
-        this.setJobState(job.id, "needs_review", "deferred_apply_failed", true, nowIso);
-        return { jobId: job.id, status: "needs_review", reason: "deferred_apply_failed" };
+      if (job.task !== "draft_reply") {
+        try {
+          this.db.transaction(() => {
+            this.applyOutput(job, input, result.output, result.operationId);
+            this.setJobStateRaw(job.id, "completed", "succeeded", true, nowIso);
+          }).immediate();
+        } catch {
+          this.setJobState(job.id, "needs_review", "deferred_apply_failed", true, nowIso);
+          return { jobId: job.id, status: "needs_review", reason: "deferred_apply_failed" };
+        }
       }
+      // draft_reply has already been written, settled, and marked complete by
+      // AiGateway in one transaction. Other task outputs are applied here.
       return { jobId: job.id, status: "completed", reason: "succeeded" };
-    } catch {
+    } catch (error) {
       const claimed = this.db.prepare("SELECT operation_id FROM ai_task_queue WHERE id=?").get(job.id) as { operation_id: string | null } | undefined;
+      if (error instanceof AiGatewayDisabledError && !claimed?.operation_id) {
+        this.releaseBlockedClaim(job, "ai_disabled", nowIso);
+        return { jobId: job.id, status: "queued", reason: "ai_disabled" };
+      }
       if (claimed?.operation_id) {
         this.setJobState(job.id, "needs_review", "deferred_worker_interrupted", true, nowIso);
         return { jobId: job.id, status: "needs_review", reason: "deferred_worker_interrupted" };
@@ -222,11 +259,21 @@ export class AiDeferredWorker {
   private recoverStale(now: Date, nowIso: string): void {
     this.gateway.markStaleOperationsUncertain(new Date(now.getTime() - this.leaseMs));
     this.db.transaction(() => {
-      const rows = this.db.prepare(`SELECT id,attempt_count,max_attempts FROM ai_task_queue
-        WHERE status='running' AND operation_id IS NULL AND lease_until IS NOT NULL AND datetime(lease_until)<=datetime(?)`)
-        .all(nowIso) as Array<{ id: number; attempt_count: number; max_attempts: number }>;
+      const rows = this.db.prepare(`SELECT q.id,q.attempt_count,q.max_attempts,
+          CASE WHEN EXISTS (SELECT 1 FROM organizations o WHERE o.id=q.organization_id AND o.suspended_at IS NOT NULL)
+                 OR EXISTS (SELECT 1 FROM organization_settings s WHERE s.organization_id=q.organization_id
+                   AND s.key='ai_paused' AND s.value='1') THEN 1 ELSE 0 END AS paused
+        FROM ai_task_queue q
+        WHERE q.status='running' AND q.operation_id IS NULL AND q.lease_until IS NOT NULL AND datetime(q.lease_until)<=datetime(?)`)
+        .all(nowIso) as Array<{ id: number; attempt_count: number; max_attempts: number; paused: number }>;
       for (const row of rows) {
-        if (row.attempt_count >= row.max_attempts) {
+        if (row.paused) {
+          // This was only a safe pre-dispatch lease. Returning it because its
+          // tenant is paused releases the claim and restores the consumed slot.
+          this.db.prepare(`UPDATE ai_task_queue SET status='queued',reason_code='workspace_ai_paused',
+            attempt_count=MAX(0,attempt_count-1),lease_owner=NULL,lease_until=NULL,last_error_code=NULL,updated_at=?
+            WHERE id=? AND status='running' AND operation_id IS NULL`).run(nowIso, row.id);
+        } else if (row.attempt_count >= row.max_attempts) {
           this.setJobStateRaw(row.id, "needs_review", "deferred_attempts_exhausted", true, nowIso);
         } else {
           this.db.prepare(`UPDATE ai_task_queue SET status='queued',reason_code='safe_lease_recovered',lease_owner=NULL,
@@ -239,32 +286,76 @@ export class AiDeferredWorker {
 
   private purgeExpired(nowIso: string): void {
     this.db.transaction(() => {
-      const rows = this.db.prepare(`SELECT id FROM ai_task_queue WHERE status='queued'
-        AND expires_at IS NOT NULL AND datetime(expires_at)<=datetime(?)`).all(nowIso) as Array<{ id: number }>;
+      const rows = this.db.prepare(`SELECT q.id FROM ai_task_queue q
+        WHERE q.status='queued' AND q.expires_at IS NOT NULL AND datetime(q.expires_at)<=datetime(?)
+          AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id=q.organization_id AND o.suspended_at IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM organization_settings s WHERE s.organization_id=q.organization_id
+            AND s.key='ai_paused' AND s.value='1')`).all(nowIso) as Array<{ id: number }>;
       for (const row of rows) this.setJobStateRaw(row.id, "cancelled", "deferred_input_expired", true, nowIso);
-      this.db.prepare("DELETE FROM ai_deferred_inputs WHERE datetime(expires_at)<=datetime(?)").run(nowIso);
+      this.db.prepare(`DELETE FROM ai_deferred_inputs
+        WHERE datetime(expires_at)<=datetime(?) AND NOT EXISTS (
+          SELECT 1 FROM ai_task_queue q WHERE q.id=ai_deferred_inputs.job_id AND q.status='queued'
+            AND (EXISTS (SELECT 1 FROM organizations o WHERE o.id=q.organization_id AND o.suspended_at IS NOT NULL)
+              OR EXISTS (SELECT 1 FROM organization_settings s WHERE s.organization_id=q.organization_id
+                AND s.key='ai_paused' AND s.value='1'))
+        )`).run(nowIso);
     }).immediate();
   }
 
   private claim(nowIso: string): AiDeferredJob | null {
-    const candidate = this.db.prepare(`WITH ranked AS (
-      SELECT id, ROW_NUMBER() OVER (PARTITION BY organization_id ORDER BY COALESCE(next_attempt_at,created_at),id) AS tenant_rank
-      FROM ai_task_queue WHERE status='queued'
-        AND datetime(COALESCE(next_attempt_at,created_at))<=datetime(?)
-        AND (expires_at IS NULL OR datetime(expires_at)>datetime(?))
+    if (!this.runtime.config.enabled || !this.gateway.isEnabled()) return null;
+    const candidate = this.db.prepare(`WITH eligible AS (
+      SELECT q.id,q.organization_id,COALESCE(q.next_attempt_at,q.created_at) AS scheduled_at
+      FROM ai_task_queue q WHERE q.status='queued'
+        AND datetime(COALESCE(q.next_attempt_at,q.created_at))<=datetime(?)
+        AND (q.expires_at IS NULL OR datetime(q.expires_at)>datetime(?))
+        AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id=q.organization_id AND o.suspended_at IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM organization_settings s WHERE s.organization_id=q.organization_id
+          AND s.key='ai_paused' AND s.value='1')
+    ), ranked AS (
+      SELECT id,ROW_NUMBER() OVER (PARTITION BY organization_id ORDER BY scheduled_at,id) AS tenant_rank FROM eligible
     ) SELECT q.* FROM ai_task_queue q JOIN ranked r ON r.id=q.id
-      WHERE r.tenant_rank=1 ORDER BY q.next_attempt_at,q.id LIMIT 1`).get(nowIso, nowIso) as AiDeferredJob | undefined;
+      WHERE r.tenant_rank=1 ORDER BY COALESCE(q.next_attempt_at,q.created_at),q.id LIMIT 1`).get(nowIso, nowIso) as AiDeferredJob | undefined;
     if (!candidate) return null;
     const leaseUntil = new Date(Date.parse(nowIso) + this.leaseMs).toISOString();
     return this.db.transaction(() => {
       const update = this.db.prepare(`UPDATE ai_task_queue SET status='running',lease_owner=?,lease_until=?,
         attempt_count=attempt_count+1,last_error_code=NULL,updated_at=?
         WHERE id=? AND status='queued' AND datetime(COALESCE(next_attempt_at,created_at))<=datetime(?)
-          AND (expires_at IS NULL OR datetime(expires_at)>datetime(?))`)
+          AND (expires_at IS NULL OR datetime(expires_at)>datetime(?))
+          AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id=ai_task_queue.organization_id AND o.suspended_at IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM organization_settings s WHERE s.organization_id=ai_task_queue.organization_id
+            AND s.key='ai_paused' AND s.value='1')`)
         .run(this.leaseOwner, leaseUntil, nowIso, candidate.id, nowIso, nowIso);
       if (update.changes !== 1) return null;
       return { ...candidate, status: "running", lease_owner: this.leaseOwner, lease_until: leaseUntil, attempt_count: candidate.attempt_count + 1 } as AiDeferredJob;
     }).immediate();
+  }
+
+  private pausedQueuedJob(nowIso: string): { id: number } | null {
+    const row = this.db.prepare(`SELECT q.id FROM ai_task_queue q WHERE q.status='queued'
+        AND (EXISTS (SELECT 1 FROM organizations o WHERE o.id=q.organization_id AND o.suspended_at IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM organization_settings s WHERE s.organization_id=q.organization_id
+            AND s.key='ai_paused' AND s.value='1'))
+        ORDER BY COALESCE(q.next_attempt_at,q.created_at),q.id LIMIT 1`).get() as { id: number } | undefined;
+    if (!row) return null;
+    this.db.prepare(`UPDATE ai_task_queue SET reason_code='workspace_ai_paused',last_error_code=NULL,updated_at=?
+      WHERE id=? AND status='queued' AND operation_id IS NULL AND reason_code<>'workspace_ai_paused'`).run(nowIso, row.id);
+    return row;
+  }
+
+  private blockedBeforeDispatch(organizationId: number): "ai_disabled" | "workspace_ai_paused" | null {
+    if (!this.runtime.config.enabled || !this.gateway.isEnabled()) return "ai_disabled";
+    if (this.repo.isOrganizationSuspended(organizationId) ||
+        this.repo.getOrganizationSetting(organizationId, "ai_paused", "0") === "1") return "workspace_ai_paused";
+    return null;
+  }
+
+  private releaseBlockedClaim(job: AiDeferredJob, reason: "ai_disabled" | "workspace_ai_paused", nowIso: string): void {
+    this.db.prepare(`UPDATE ai_task_queue SET status='queued',reason_code=?,attempt_count=MAX(0,attempt_count-1),
+        lease_owner=NULL,lease_until=NULL,last_error_code=NULL,updated_at=?
+      WHERE id=? AND status='running' AND operation_id IS NULL AND lease_owner=?`)
+      .run(reason, nowIso, job.id, this.leaseOwner);
   }
 
   private sourceExists(job: AiDeferredJob): boolean {

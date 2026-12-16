@@ -1,7 +1,9 @@
 /**
- * Repro harness for AI-GW-HUNT-REPORT.md (read-only hunt; fake providers only).
- * Probes P-A…P-P reproduce every Confirmed finding in the report and pin the
- * checked-clean behaviours listed there. Keep it green alongside the suite.
+ * Characterization harness for the unchanged cases in AI-GW-HUNT-REPORT.md.
+ * F1/F2 were promoted to named regression tests with fixed-behaviour assertions
+ * in ai-gateway-f1-pause.test.ts and ai-gateway-f2-draft-accounting.test.ts.
+ * Remaining probes (including F3/F4/F6/F7) are characterization only, not fixes.
+ * All providers here are synthetic stubs; no live calls or spend.
  */
 import { describe, expect, it } from "vitest";
 import { freshRepo } from "./helpers";
@@ -345,48 +347,6 @@ describe("P-F: paused/suspended orgs", () => {
   });
 });
 
-describe("P-G: deferred attempt exhaustion under a transient pause", () => {
-  it("queued work drops to needs_review (ciphertext purged) after 3 pause requeues", async () => {
-    const repo = freshRepo();
-    const org = repo.onlyOrganizationId()!;
-    let calls = 0;
-    const provider: AiProviderExecutor = async () => {
-      calls += 1;
-      return { output: { draft: "hello", abstain: false }, usage: { inputTokens: 5, outputTokens: 5, actualCostMinor: 1, costCurrency: "KES" } };
-    };
-    const runtime = runtimeWith(repo, { draft_reply: testTask() }, new Map([["test-provider", provider]]));
-    const enq = await runtime.gateway.run({
-      context: sysCtx(org), task: "draft_reply", idempotencyKey: "pause-burn-1",
-      input: { template: "t", facts: {} },
-      validateOutput: (v: unknown) => v,
-    });
-    expect(enq.status).toBe("queued");
-    grantCredits(runtime, org, 50);
-    repo.setOrganizationSetting(org, "ai_paused", "1");
-    const worker = new AiDeferredWorker({ db: repo.db, repo, runtime });
-    const passes = [];
-    let t = Date.now();
-    for (let i = 0; i < 3; i += 1) {
-      t += 60_000;
-      passes.push(await worker.processOnce(new Date(t)));
-    }
-    console.log("P-G passes:", JSON.stringify(passes), "calls=", calls);
-    const job = repo.db.prepare("SELECT status,reason_code FROM ai_task_queue WHERE organization_id=?").get(org) as { status: string; reason_code: string };
-    const input = repo.db.prepare("SELECT COUNT(*) n FROM ai_deferred_inputs").get() as { n: number };
-    console.log("P-G final job:", JSON.stringify(job), "remaining ciphertext rows:", input.n);
-    expect(job.status).toBe("needs_review");
-    expect(job.reason_code).toBe("deferred_attempts_exhausted");
-    expect(input.n).toBe(0);
-    expect(calls).toBe(0);
-    // un-pause and confirm the work is gone (must be re-requested)
-    repo.setOrganizationSetting(org, "ai_paused", "0");
-    const after = await worker.processOnce(new Date(t + 60_000));
-    console.log("P-G after unpause:", JSON.stringify(after));
-    expect(after.status).toBe("idle");
-    repo.db.close();
-  });
-});
-
 describe("P-H: workflow activation with references that no longer exist", () => {
   it("rollback to a version whose case type was retired is refused; live rules unchanged", () => {
     const repo = freshRepo();
@@ -648,73 +608,6 @@ describe("P-M: AI draft written while a non-AI queued draft exists", () => {
     const rows = repo.db.prepare("SELECT id,needs_approval,source_ai_operation_id,body FROM outbox WHERE applicant_id=?").all(applicant.id) as Array<Record<string, unknown>>;
     console.log("P-M outbox before:", before, "after:", after, JSON.stringify(rows));
     expect(after).toBe(before + 1);
-    repo.db.close();
-  });
-});
-
-describe("P-N: gateway charges before the draft write; source deleted between", () => {
-  it("credits settle even though writeAiReplyDraft then fails", async () => {
-    const repo = freshRepo();
-    const org = repo.onlyOrganizationId()!;
-    let calls = 0;
-    const provider: AiProviderExecutor = async () => {
-      calls += 1;
-      return { output: { draft: "Valid draft with case ref and institution", abstain: false }, usage: { inputTokens: 5, outputTokens: 5, actualCostMinor: 1, costCurrency: "KES" } };
-    };
-    const runtime = runtimeWith(repo, { draft_reply: testTask() }, new Map([["test-provider", provider]]));
-    const applicant = repo.createCase({ emailAddress: "gone@example.test", threadId: "gone-thread", organizationId: org, fullName: "Gone Contact" });
-    const input = buildReplyDraftInput(repo, applicant.id, org, "status_answer");
-    grantCredits(runtime, org, 50);
-    const result = await runtime.gateway.run({
-      context: sysCtx(org), task: "draft_reply", idempotencyKey: "charge-then-fail",
-      input: { ...input, template: input.renderedTemplate, facts: input.facts, conversation: input.conversation, untrustedContentNotice: "n" },
-      validateOutput: (v) => v,
-    });
-    expect(result.status).toBe("succeeded");
-    // case deleted between success and the only durable write
-    repo.deleteApplicantFull(applicant.id);
-    const { writeAiReplyDraft } = await import("../src/ai/reply-draft");
-    let err: unknown = null;
-    try { writeAiReplyDraft(repo, input, (result as { operationId: string }).operationId, "draft"); } catch (e) { err = e; }
-    const bal = runtime.credits.balance(org);
-    console.log("P-N write error:", err instanceof Error ? err.message : String(err), "used credits:", bal.used, "providerCalls:", calls);
-    expect(err).toBeTruthy();
-    expect(bal.used).toBe(2); // charged, no draft exists
-    repo.db.close();
-  });
-});
-
-describe("P-O: owner disables AI (enabled:false) while a queued job waits", () => {
-  it("job burns attempts as 'worker_interrupted' and purges ciphertext instead of a policy hold", async () => {
-    const repo = freshRepo();
-    const org = repo.onlyOrganizationId()!;
-    let calls = 0;
-    const provider: AiProviderExecutor = async () => {
-      calls += 1;
-      return { output: { draft: "hello", abstain: false }, usage: { inputTokens: 5, outputTokens: 5, actualCostMinor: 1, costCurrency: "KES" } };
-    };
-    const runtimeOn = runtimeWith(repo, { draft_reply: testTask() }, new Map([["test-provider", provider]]));
-    const enq = await runtimeOn.gateway.run({
-      context: sysCtx(org), task: "draft_reply", idempotencyKey: "policy-off-1",
-      input: { template: "t", facts: {} }, validateOutput: (v: unknown) => v,
-    });
-    expect(enq.status).toBe("queued");
-    const raw = JSON.parse(testDeploymentJson({ draft_reply: testTask() } as never)) as Record<string, unknown>;
-    const off = parseAiDeploymentConfig(JSON.stringify({ ...raw, policy: { ...(raw.policy as Record<string, unknown>), enabled: false } }));
-    expect(off.enabled).toBe(false);
-    expect(Object.keys(off.policy.tasks)).toContain("draft_reply");
-    expect(off.pricingVersion).toBe(runtimeOn.config.pricingVersion); // the enabled flag is NOT part of the pricing hash
-    const runtimeOff = createAiRuntime({ db: repo.db, config: off, providers: new Map([["test-provider", provider]]) });
-    const worker = new AiDeferredWorker({ db: repo.db, repo, runtime: runtimeOff });
-    const passes = [];
-    let t = Date.now();
-    for (let i = 0; i < 3; i += 1) { t += 60_000; passes.push(await worker.processOnce(new Date(t))); }
-    const job = repo.db.prepare("SELECT status,reason_code,last_error_code FROM ai_task_queue WHERE organization_id=?").get(org) as Record<string, string>;
-    const cipher = Number((repo.db.prepare("SELECT COUNT(*) n FROM ai_deferred_inputs").get() as { n: number }).n);
-    console.log("P-O passes:", JSON.stringify(passes), "job:", JSON.stringify(job), "ciphertext:", cipher, "calls:", calls);
-    expect(calls).toBe(0);
-    expect(job.status).toBe("needs_review");
-    expect(cipher).toBe(0);
     repo.db.close();
   });
 });

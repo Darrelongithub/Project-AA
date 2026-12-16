@@ -17,16 +17,34 @@ async function main(): Promise<void> {
   const repo = new Repo(openDb(cfg.dbPath));
   const adapters = buildAdapters(cfg, new MockSender(), repo);
   const runtime = adapters.aiRuntime;
-  if (!runtime || !runtime.config.enabled || runtime.providers.size === 0) {
-    log(`ai:worker: idle — ${runtime?.config.disabledReason ?? "runtime_not_configured"}; no provider work`);
+  if (!runtime) {
+    log("ai:worker: idle — runtime_not_configured; no provider work");
+    if (process.argv.includes("--once")) repo.db.close();
+    return;
+  }
+  if (!runtime.config.enabled) {
+    const reason = runtime.config.disabledReason ?? "AI policy disabled";
+    if (reason === "policy_not_configured") {
+      log("ai:worker: idle — policy_not_configured; no provider work");
+    } else {
+      const queued = Number((repo.db.prepare("SELECT COUNT(*) AS n FROM ai_task_queue WHERE status='queued'").get() as { n: number }).n);
+      log(`ai:worker: paused/blocked — AI is disabled (${logField(reason)}); ${queued} queued job(s) preserved; attempt budgets unchanged; no provider work`);
+    }
+    if (process.argv.includes("--once")) repo.db.close();
+    return;
+  }
+  if (runtime.providers.size === 0) {
+    log("ai:worker: idle — runtime_not_configured; no provider work");
     if (process.argv.includes("--once")) repo.db.close();
     return;
   }
   const worker = new AiDeferredWorker({ db: repo.db, repo, runtime });
   const once = process.argv.includes("--once");
+  const displayedStatus = (result: Awaited<ReturnType<AiDeferredWorker["processOnce"]>>): string =>
+    result.reason === "ai_disabled" || result.reason === "workspace_ai_paused" ? "paused/blocked" : result.status;
   if (once) {
     const result = await worker.processOnce();
-    log(`ai:worker: job=${result.jobId ?? "none"}; status=${result.status}; reason=${logField(result.reason || "idle")}`);
+    log(`ai:worker: job=${result.jobId ?? "none"}; status=${displayedStatus(result)}; reason=${logField(result.reason || "idle")}`);
     repo.db.close();
     return;
   }
@@ -37,7 +55,7 @@ async function main(): Promise<void> {
   const pass = async (): Promise<void> => {
     try {
       const result = await worker.processOnce();
-      if (result.jobId !== null) log(`ai:worker: job=${result.jobId}; status=${result.status}; reason=${logField(result.reason)}`);
+      if (result.jobId !== null) log(`ai:worker: job=${result.jobId}; status=${displayedStatus(result)}; reason=${logField(result.reason)}`);
     } catch (error) {
       log(`ai:worker: pass failed: ${error instanceof Error ? error.name : "unknown"}`, "error");
     }

@@ -7,6 +7,8 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
+import { authorizedAiSystemContext, type AiProviderExecutor } from "../src/ai/gateway";
+import { createAiRuntime, parseAiDeploymentConfig } from "../src/ai/policy";
 import { testDeploymentJson, testTask } from "./agent1-helpers";
 
 const root = resolve(__dirname, "..");
@@ -199,6 +201,52 @@ describe("standalone deferred AI worker", () => {
     expect(worker.output).not.toContain("ai:worker: started");
     expect(worker.output).not.toContain(stopped);
     assertNoProvider(worker);
+  });
+
+  it("worker restart with AI disabled preserves queued ciphertext and the attempt budget", async () => {
+    seed();
+    const repo = new Repo(openDb(file));
+    let providerCalls = 0;
+    const provider: AiProviderExecutor = async () => {
+      providerCalls += 1;
+      throw new Error("synthetic provider must not run in the disabled process");
+    };
+    const runtime = createAiRuntime({
+      db: repo.db,
+      config: parseAiDeploymentConfig(policy),
+      providers: new Map([["groq", provider]]),
+    });
+    const enqueued = await runtime.gateway.run({
+      context: authorizedAiSystemContext({ organizationId: 1, actor: "system", source: "authorized_system_job", tenantResolved: true }),
+      task: "draft_reply",
+      idempotencyKey: "liveness-ai-disabled-restart-001",
+      input: { template: "synthetic", facts: { source: "liveness test" } },
+      validateOutput: (value) => value,
+    });
+    expect(enqueued.status).toBe("queued");
+    const job = repo.db.prepare(`SELECT id,status,reason_code,attempt_count,updated_at FROM ai_task_queue`).get() as {
+      id: number; status: string; reason_code: string; attempt_count: number; updated_at: string;
+    };
+    const ciphertext = repo.db.prepare("SELECT encrypted_input FROM ai_deferred_inputs WHERE job_id=?").get(job.id) as { encrypted_input: string };
+    expect(job).toMatchObject({ status: "queued", attempt_count: 0 });
+    repo.db.close();
+
+    const raw = JSON.parse(policy) as Record<string, unknown>;
+    (raw.policy as Record<string, unknown>).enabled = false;
+    const worker = start(["--once"], { AI_RUNTIME_POLICY_JSON: JSON.stringify(raw) });
+    expect(await within(worker, 10_000)).toEqual({ code: 0, signal: null });
+    expect(worker.output).toContain("ai:worker: paused/blocked — AI is disabled");
+    expect(worker.output).toContain("attempt budgets unchanged");
+    expect(worker.output).not.toContain(providerTraffic);
+    expect(providerCalls).toBe(0);
+
+    const after = new Repo(openDb(file));
+    try {
+      expect(after.db.prepare(`SELECT id,status,reason_code,attempt_count,updated_at FROM ai_task_queue WHERE id=?`).get(job.id)).toEqual(job);
+      expect(after.db.prepare("SELECT encrypted_input FROM ai_deferred_inputs WHERE job_id=?").get(job.id)).toEqual(ciphertext);
+      expect(after.db.prepare("SELECT COUNT(*) AS n FROM ai_operations").get()).toEqual({ n: 0 });
+      expect(after.db.prepare("SELECT COUNT(*) AS n FROM ai_provider_attempts").get()).toEqual({ n: 0 });
+    } finally { after.db.close(); }
   });
 
   it.each([

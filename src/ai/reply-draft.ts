@@ -165,8 +165,9 @@ export function replyDraftProviderInput(input: ReplyDraftInput): ReplyDraftProvi
   };
 }
 
-/** Gateway-backed drafting; the caller alone decides where a validated draft is stored. */
+/** Gateway-backed drafting; the durable approval-only write participates in settlement. */
 export async function draftAiReply(runtime: AiRuntime, args: {
+  repo: Repo;
   context: AiAuthorizationContext;
   idempotencyKey: string;
   input: ReplyDraftInput;
@@ -180,6 +181,7 @@ export async function draftAiReply(runtime: AiRuntime, args: {
     idempotencyKey: args.idempotencyKey,
     input: providerInput,
     validateOutput: (value) => validateReplyDraft(value, args.input),
+    persistOutput: (output, operationId) => writeAiReplyDraft(args.repo, args.input, operationId, output.draft),
     replay: {
       sourceKind: "case",
       sourceId: String(args.input.applicantId),
@@ -188,22 +190,35 @@ export async function draftAiReply(runtime: AiRuntime, args: {
   });
 }
 
-/** Write an AI draft into the EXISTING outbox as human-approval-only work. */
+/**
+ * Write one AI draft into the EXISTING outbox as human-approval-only work.
+ * Normally called inside AiGateway's transaction, before credit settlement.
+ * The operation lookup also makes a repeated callback a no-op rather than a
+ * second approval row.
+ */
 export function writeAiReplyDraft(repo: Repo, input: ReplyDraftInput, operationId: string, draft: string): void {
-  const applicant = repo.getApplicant(input.applicantId);
-  if (!applicant || (applicant.organization_id ?? input.organizationId) !== input.organizationId) throw new Error("draft_source_deleted");
-  const active = new WorkflowVersionRepository(repo.db).activeVersion(input.organizationId);
-  const existing = repo.queuedOutbox(input.applicantId);
-  if (existing?.source_ai_operation_id && existing.source_ai_operation_id !== operationId) repo.deleteOutbox(existing.id);
-  repo.addOutbox({
-    applicant_id: input.applicantId,
-    to_address: applicant.email_address,
-    subject: input.subject,
-    body: sanitizeDraftText(draft),
-    mode: "queued",
-    template_key: input.templateKey,
-    needs_approval: 1,
-    source_ai_operation_id: operationId,
-    source_workflow_version_id: active?.id ?? null,
-  });
+  repo.db.transaction(() => {
+    const applicant = repo.getApplicant(input.applicantId);
+    if (!applicant || (applicant.organization_id ?? input.organizationId) !== input.organizationId) throw new Error("draft_source_deleted");
+    const prior = repo.db.prepare(`SELECT applicant_id FROM outbox WHERE source_ai_operation_id=? ORDER BY id LIMIT 1`)
+      .get(operationId) as { applicant_id: number } | undefined;
+    if (prior) {
+      if (prior.applicant_id !== input.applicantId) throw new Error("draft_operation_conflict");
+      return;
+    }
+    const active = new WorkflowVersionRepository(repo.db).activeVersion(input.organizationId);
+    const existing = repo.queuedOutbox(input.applicantId);
+    if (existing?.source_ai_operation_id && existing.source_ai_operation_id !== operationId) repo.deleteOutbox(existing.id);
+    repo.addOutbox({
+      applicant_id: input.applicantId,
+      to_address: applicant.email_address,
+      subject: input.subject,
+      body: sanitizeDraftText(draft),
+      mode: "queued",
+      template_key: input.templateKey,
+      needs_approval: 1,
+      source_ai_operation_id: operationId,
+      source_workflow_version_id: active?.id ?? null,
+    });
+  }).immediate();
 }

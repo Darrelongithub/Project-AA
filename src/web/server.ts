@@ -45,7 +45,7 @@ import { authorizedAiStaffContext } from "../ai/gateway";
 import { compileWorkflowDraft, previewWorkflow, validateWorkflowDefinition, WorkflowVersionRepository, type WorkflowPreview, type WorkflowReferences } from "../ai/workflow";
 import { WorkflowActivationError, WorkflowActivationService } from "../ai/workflow-activation";
 import { WorkflowInstructionHold } from "../ai/workflow-instructions";
-import { buildReplyDraftInput, draftAiReply, writeAiReplyDraft } from "../ai/reply-draft";
+import { buildReplyDraftInput, draftAiReply } from "../ai/reply-draft";
 import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_TEMPLATES, type ProcessTemplateId } from "../db/seed";
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
@@ -1458,6 +1458,7 @@ export function createApp(deps: WebDeps): Express {
     }
     try {
       const result = await draftAiReply(runtime, {
+        repo,
         context: authorizedAiStaffContext({
           id: req.staff!.id, organization_id: orgId, role: req.staff!.role, active: req.staff!.active, permissionChecked: true,
         }),
@@ -1482,7 +1483,6 @@ export function createApp(deps: WebDeps): Express {
       if (result.status !== "succeeded") {
         return hold("draft_failure_unknown_status", "AI drafting did not complete. Intake and template processing are unchanged; no mail was sent.");
       }
-      writeAiReplyDraft(repo, input, result.operationId, result.output.draft);
       repo.audit(id, req.staff!.username, action === "regenerate" ? "ai_reply_regenerated" : "ai_reply_draft_created",
         `operation=${result.operationId}; provider=${taskPolicy.provider}; model=${taskPolicy.model}; needs_approval=1; sent=0; approved=0${input.regenerationOf ? `; regeneration_of=${input.regenerationOf}` : ""}`);
       return res.redirect(backToCase(id, "AI-generated draft saved for human approval. It was not sent, approved or used as a case outcome."));
