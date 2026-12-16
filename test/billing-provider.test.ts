@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { decryptBillingSecret, encryptBillingSecret } from "../src/billing/crypto";
 import { PaystackClient, PaystackError, parsePaystackWebhook } from "../src/billing/paystack";
+import { SUBSCRIPTION_PLAN } from "../src/billing/plans";
 
 const priorKey = process.env.BILLING_ENCRYPTION_KEY;
 afterEach(() => {
@@ -52,7 +53,7 @@ describe("billing provider security", () => {
     const client = new PaystackClient({
       secret: "sk_test_example", apiBase: "https://paystack.test",
       fetcher: async () => new Response(JSON.stringify({ status: true, data: {
-        id: 123, reference: "charge_123", status: "success", amount: 750000, currency: "KES",
+        id: 123, reference: "charge_123", status: "success", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES",
         paid_at: "2026-12-13T12:01:00.000Z", channel: "card",
         customer: { customer_code: "CUS_1", email: "owner@example.test" },
         authorization: { authorization_code: "AUTH_1", reusable: true, last4: "4242", brand: "Visa" },
@@ -60,7 +61,7 @@ describe("billing provider security", () => {
       } }), { status: 200, headers: { "content-type": "application/json" } }),
     });
     const tx = await client.verifyTransaction("charge_123");
-    expect(tx).toMatchObject({ reference: "charge_123", amount: 750000, currency: "KES", authorization: { reusable: true, last4: "4242" } });
+    expect(tx).toMatchObject({ reference: "charge_123", amount: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "KES", authorization: { reusable: true, last4: "4242" } });
   });
 
   it("uses constant-time Paystack SHA-512 webhook signature comparison", () => {

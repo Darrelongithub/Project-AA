@@ -8,6 +8,7 @@ import { configureTestOrganization } from "./helpers";
 import { hashPassword } from "../src/util/password";
 import { authMiddleware } from "../src/web/auth";
 import { mountBillingRoutes } from "../src/web/billing-routes";
+import { PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN } from "../src/billing/plans";
 
 let server: Server | undefined;
 let db: ReturnType<typeof openDb> | undefined;
@@ -49,7 +50,12 @@ describe("billing recovery and access routes", () => {
     const recovery = await fetch(`${base}/billing`, { headers: { cookie } });
     expect(recovery.status).toBe(200);
     const html = await recovery.text();
-    expect(html).toContain("KES 7,500 / month");
+    expect(html).toContain("KES 20,000 / month");
+    expect(html).toContain(PLAN_PRICE_MONTHLY_LABEL);
+    expect(html).toContain("authorize KES 20,000 monthly charges");
+    expect(PLAN_PRICE_LABEL).toBe("KES 20,000");
+    expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(2_000_000);
+    expect(html).not.toContain("KES 7,500");
     expect(html).toContain("card required");
     expect(html).toContain("class=\"workspace preferences\"");
     expect(html).toContain("href=\"/billing\"");
@@ -68,6 +74,8 @@ describe("billing recovery and access routes", () => {
     expect(html).toContain("Ask your workspace administrator");
     expect(html).not.toContain("secret-billing@example.test");
     expect(html).not.toContain("KES 7,500");
+    expect(html).not.toContain("KES 20,000");
+    expect(html).not.toContain(PLAN_PRICE_LABEL);
     expect(html).not.toContain("href=\"/billing\"");
 
     const operations = await fetch(`${base}/admin/billing`, { headers: { cookie: staffCookie } });
