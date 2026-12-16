@@ -99,7 +99,8 @@ export async function beginTopup(repo: Repo, input: {
   if (!intent) return null;
   const { order, product, email } = intent;
   try {
-    const checkout = await new PaystackClient().initializeCardCheckout({ email, amountMinor: order.amount_minor,
+    // AI credit top-ups stay on the existing KES policy — currency is explicit.
+    const checkout = await new PaystackClient().initializeCardCheckout({ email, amountMinor: order.amount_minor, currency: "KES",
       reference: order.provider_reference, callbackUrl: `${input.publicUrl}/billing/ai-topups/return`,
       metadata: { billing_attempt: "ai_topup", billing_org_id: org, topup_order: order.id,
         topup_product: product.id, topup_price: product.pricing_version, billing_terms: terms.version } });

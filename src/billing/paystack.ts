@@ -42,6 +42,12 @@ export class PaystackError extends Error {
 
 type FetchLike = typeof fetch;
 
+/** ISO 4217 alpha-3 currency code. Provider payloads must never be hardcoded to KES. */
+function assertCurrency(currency: string): string {
+  if (!/^[A-Z]{3}$/.test(currency)) throw new PaystackError("Invalid payment currency code", "invalid_currency");
+  return currency;
+}
+
 export class PaystackClient {
   private readonly secret: string;
   private readonly fetcher: FetchLike;
@@ -58,6 +64,7 @@ export class PaystackClient {
   async initializeCardCheckout(input: {
     email: string;
     amountMinor: number;
+    currency: string;
     reference: string;
     callbackUrl: string;
     metadata: Record<string, string | number>;
@@ -65,7 +72,7 @@ export class PaystackClient {
     const json = await this.request("POST", "/transaction/initialize", {
       email: input.email,
       amount: input.amountMinor,
-      currency: "KES",
+      currency: assertCurrency(input.currency),
       reference: input.reference,
       callback_url: input.callbackUrl,
       channels: ["card"],
@@ -138,12 +145,12 @@ export class PaystackClient {
     return json.data.map(asRecord);
   }
 
-  async chargeAuthorization(input: { email: string; authorizationCode: string; amountMinor: number; reference: string }): Promise<void> {
+  async chargeAuthorization(input: { email: string; authorizationCode: string; amountMinor: number; currency: string; reference: string }): Promise<void> {
     const json = await this.request("POST", "/transaction/charge_authorization", {
       email: input.email,
       authorization_code: input.authorizationCode,
       amount: input.amountMinor,
-      currency: "KES",
+      currency: assertCurrency(input.currency),
       reference: input.reference,
     });
     const data = asRecord(json.data);

@@ -5,9 +5,10 @@
  */
 export const SUBSCRIPTION_PLAN = {
   code: "workspace_monthly",
-  // Owner-approved price effective 2026-12-15: KES 20,000 per workspace per month.
-  monthlyPriceMinor: 2_000_000,
-  currency: "KES",
+  // Owner-approved price effective 2026-12-16: US$155 per workspace per month,
+  // charged and settled in USD (displayed explicitly as USD, never a bare "$").
+  monthlyPriceMinor: 15_500,
+  currency: "USD",
   limits: {
     staff: 5,
     mailboxConnections: 1,
@@ -18,7 +19,16 @@ export const SUBSCRIPTION_PLAN = {
   allowancesStatus: "provisional_pilot",
 } as const;
 
-export const PLAN_PRICE_LABEL = `${SUBSCRIPTION_PLAN.currency} ${(SUBSCRIPTION_PLAN.monthlyPriceMinor / 100).toLocaleString("en-KE")}`;
+/**
+ * Explicit currency-coded amount label with en-US grouping. Never renders a
+ * bare "$" — e.g. minorAmountLabel("USD", 15500) === "USD 155".
+ */
+export function minorAmountLabel(currency: string, amountMinor: number): string {
+  const major = (amountMinor / 100).toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  return `${currency} ${major}`;
+}
+
+export const PLAN_PRICE_LABEL = minorAmountLabel(SUBSCRIPTION_PLAN.currency, SUBSCRIPTION_PLAN.monthlyPriceMinor);
 export const PLAN_PRICE_MONTHLY_LABEL = `${PLAN_PRICE_LABEL} / month`;
 
 /**
@@ -28,14 +38,21 @@ export const PLAN_PRICE_MONTHLY_LABEL = `${PLAN_PRICE_LABEL} / month`;
  * Never edit an existing version string in place — issue a new version and
  * keep the old one in the grandfathered set below.
  *
- * KES 20,000/workspace/month was approved by the owner on 2026-12-15.
+ * US$155/workspace/month (USD) was approved by the owner on 2026-12-16.
  */
-export const BILLING_TRIAL_TERMS_VERSION = "kes20000-monthly-trial-v1";
-export const BILLING_CARD_UPDATE_TERMS_VERSION = "kes20000-monthly-card-update-v1";
-export const BILLING_RECOVERY_TERMS_VERSION = "kes20000-monthly-recovery-v1";
+export const BILLING_TRIAL_TERMS_VERSION = "usd155-monthly-trial-v1";
+export const BILLING_CARD_UPDATE_TERMS_VERSION = "usd155-monthly-card-update-v1";
+export const BILLING_RECOVERY_TERMS_VERSION = "usd155-monthly-recovery-v1";
+
+/** The monthly amount/currency bound to each issued terms version. */
+const USD155_TERMS_VERSIONS = [
+  BILLING_TRIAL_TERMS_VERSION,
+  BILLING_CARD_UPDATE_TERMS_VERSION,
+  BILLING_RECOVERY_TERMS_VERSION,
+] as const;
 
 /**
- * Pre-2026-12-15 KES 7,500/month terms. These versions are already persisted
+ * Pre-2026-12-16 KES 7,500/month terms. These versions are already persisted
  * on existing subscriptions/checkout attempts and echoed in webhook metadata;
  * they stay accepted for those pre-existing records (grandfathered) and are
  * never issued for new consents/checkouts.
@@ -46,28 +63,84 @@ export const LEGACY_BILLING_TERMS_VERSIONS = [
   "kes7500-monthly-recovery-v2",
 ] as const;
 
+/**
+ * KES 20,000/month terms issued 2026-12-15..2026-12-16. Grandfathered like
+ * the KES 7,500 set: persisted consent keeps its amount AND currency (KES),
+ * and these versions are never issued for new consents/checkouts.
+ */
+export const KES20000_BILLING_TERMS_VERSIONS = [
+  "kes20000-monthly-trial-v1",
+  "kes20000-monthly-card-update-v1",
+  "kes20000-monthly-recovery-v1",
+] as const;
+
+/** Every grandfathered (pre-USD 155) terms version still accepted on old records. */
+export const GRANDFATHERED_BILLING_TERMS_VERSIONS = [
+  ...LEGACY_BILLING_TERMS_VERSIONS,
+  ...KES20000_BILLING_TERMS_VERSIONS,
+] as const;
+
 /** Every terms version the billing flow may encounter (old + new). */
 export const BILLING_TERMS_VERSIONS = [
-  BILLING_TRIAL_TERMS_VERSION,
-  BILLING_CARD_UPDATE_TERMS_VERSION,
-  BILLING_RECOVERY_TERMS_VERSION,
-  ...LEGACY_BILLING_TERMS_VERSIONS,
+  ...USD155_TERMS_VERSIONS,
+  ...GRANDFATHERED_BILLING_TERMS_VERSIONS,
 ] as const;
 
 /** The monthly amount recorded under the grandfathered KES 7,500 terms. */
 export const LEGACY_MONTHLY_PRICE_MINOR = 750_000;
+/** The monthly amount recorded under the grandfathered KES 20,000 terms. */
+export const KES20000_MONTHLY_PRICE_MINOR = 2_000_000;
+
+export type MonthlyTermsCurrency = "KES" | "USD";
+export type MonthlyTermsCharge = { amountMinor: number; currency: MonthlyTermsCurrency };
 
 /**
- * Monthly charge amount bound to a consent/terms version. Grandfathered
- * KES 7,500 terms keep their recorded KES 7,500 amount so pre-existing
- * checkout intents, pending renewals and webhooks reconcile at the price the
- * customer actually consented to; every other (current) version uses the
- * owner-approved plan price.
+ * Monthly charge amount AND currency bound to a consent/terms version.
+ * - `kes7500-*` keeps KES 750,000 minor, `kes20000-*` keeps KES 2,000,000 minor
+ *   (grandfathered consent: amount and currency are both persisted terms).
+ * - `usd155-*` and any current issued version use the owner-approved plan price
+ *   (US$155 = 15,500 minor USD).
+ * Unknown versions fail closed (throw) so a stray/legacy string can never be
+ * silently repriced or charged in the wrong currency.
  */
-export function monthlyAmountMinorForTerms(termsVersion: string): number {
-  return (LEGACY_BILLING_TERMS_VERSIONS as readonly string[]).includes(termsVersion)
-    ? LEGACY_MONTHLY_PRICE_MINOR
-    : SUBSCRIPTION_PLAN.monthlyPriceMinor;
+export function monthlyChargeForTerms(termsVersion: string): MonthlyTermsCharge {
+  if ((LEGACY_BILLING_TERMS_VERSIONS as readonly string[]).includes(termsVersion)) {
+    return { amountMinor: LEGACY_MONTHLY_PRICE_MINOR, currency: "KES" };
+  }
+  if ((KES20000_BILLING_TERMS_VERSIONS as readonly string[]).includes(termsVersion)) {
+    return { amountMinor: KES20000_MONTHLY_PRICE_MINOR, currency: "KES" };
+  }
+  if ((USD155_TERMS_VERSIONS as readonly string[]).includes(termsVersion)) {
+    return { amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: "USD" };
+  }
+  throw new Error(`Unknown billing terms version: ${termsVersion}`);
+}
+
+/** True for the persisted pre-USD-155 consent versions (KES, grandfathered). */
+export function isGrandfatheredTerms(termsVersion: string): boolean {
+  return (GRANDFATHERED_BILLING_TERMS_VERSIONS as readonly string[]).includes(termsVersion);
+}
+
+/**
+ * Refundable card-verification (tokenization) debits, per currency.
+ * - KES 3.00 keeps the pre-existing amount (Paystack's documented KES minimum).
+ * - USD 2.00 is Paystack's documented USD transaction minimum / recommended
+ *   first-charge amount for recurring card tokenization (official docs cited
+ *   in docs/billing-usd155.md). Never reuse 300 here: that would mean USD 3.00.
+ */
+export const KES_CARD_VERIFICATION_MINOR = 300;
+export const USD_CARD_VERIFICATION_MINOR = 200;
+
+/** Fail closed on any currency without a documented verification amount. */
+export function cardVerificationMinor(currency: string): number {
+  if (currency === "KES") return KES_CARD_VERIFICATION_MINOR;
+  if (currency === "USD") return USD_CARD_VERIFICATION_MINOR;
+  throw new Error(`Unsupported card verification currency: ${currency}`);
+}
+
+/** Explicitly currency-coded verification label, e.g. "KES 3" or "USD 2". */
+export function cardVerificationLabel(currency: string): string {
+  return minorAmountLabel(currency, cardVerificationMinor(currency));
 }
 
 export type PlanLimitKey = keyof typeof SUBSCRIPTION_PLAN.limits;

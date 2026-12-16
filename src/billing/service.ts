@@ -10,10 +10,16 @@ import {
   BILLING_CARD_UPDATE_TERMS_VERSION,
   BILLING_RECOVERY_TERMS_VERSION,
   BILLING_TRIAL_TERMS_VERSION,
+  GRANDFATHERED_BILLING_TERMS_VERSIONS,
+  KES20000_MONTHLY_PRICE_MINOR,
   LEGACY_BILLING_TERMS_VERSIONS,
   PLAN_PRICE_LABEL,
   SUBSCRIPTION_PLAN,
-  monthlyAmountMinorForTerms,
+  cardVerificationLabel,
+  cardVerificationMinor,
+  minorAmountLabel,
+  monthlyChargeForTerms,
+  type MonthlyTermsCharge,
 } from "./plans";
 
 export const BILLING_TERMS_VERSION = BILLING_TRIAL_TERMS_VERSION;
@@ -21,28 +27,41 @@ export {
   BILLING_CARD_UPDATE_TERMS_VERSION,
   BILLING_RECOVERY_TERMS_VERSION,
   BILLING_TRIAL_TERMS_VERSION,
+  GRANDFATHERED_BILLING_TERMS_VERSIONS,
   LEGACY_BILLING_TERMS_VERSIONS,
 };
 
 /**
  * Terms versions: NEW consents/checkouts always receive one of the current
- * KES 20,000 versions. The pre-2026-12-15 `kes7500-*` versions are persisted
- * consent on existing subscriptions/checkout attempts and are still accepted
- * when reconciling those pre-existing records (see LEGACY_BILLING_TERMS_VERSIONS
- * and monthlyAmountMinorForTerms) — they are never issued for new flows.
+ * `usd155-*` versions (US$155/month, USD). The persisted `kes7500-*` and
+ * `kes20000-*` versions are grandfathered consent on existing subscriptions/
+ * checkout attempts and are still accepted when reconciling those pre-existing
+ * records (see GRANDFATHERED_BILLING_TERMS_VERSIONS and monthlyChargeForTerms)
+ * — they are never issued for new flows.
+ *
+ * `currency` exists so trial/card-update consent copy names the verification
+ * debit in the currency that flow will actually charge (new flows: USD).
  */
-export function billingConsentText(purpose: "card_setup" | "manual_recovery", startingTrial: boolean): string {
-  if (purpose === "manual_recovery") return `I authorize an immediate ${PLAN_PRICE_LABEL} payment for one month of access and recurring ${PLAN_PRICE_LABEL} monthly charges thereafter until I cancel future renewals from Billing. Automatic renewal requires a reusable card authorization; if this card cannot be saved for renewals, I will need to add a reusable card before the next billing date.`;
-  if (startingTrial) return `I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. My 7-day free trial starts after card verification. Unless I cancel, I authorize ${PLAN_PRICE_LABEL} monthly charges beginning when the trial ends. I can cancel future renewals from Billing.`;
-  return `I agree that my card will be verified with a KES 3 transaction that will be refunded after verification. This does not restart or extend my existing trial or paid period. I authorize ${PLAN_PRICE_LABEL} monthly renewals at the scheduled billing date until I cancel from Billing.`;
+export function billingConsentText(
+  purpose: "card_setup" | "manual_recovery",
+  startingTrial: boolean,
+  currency: string = SUBSCRIPTION_PLAN.currency,
+): string {
+  const verification = cardVerificationLabel(currency);
+  // The monthly price shown in consent is the current plan price for the
+  // currency the new checkout will be issued under.
+  const price = currency === SUBSCRIPTION_PLAN.currency
+    ? PLAN_PRICE_LABEL
+    : minorAmountLabel(currency, KES20000_MONTHLY_PRICE_MINOR);
+  if (purpose === "manual_recovery") return `I authorize an immediate ${price} payment for one month of access and recurring ${price} monthly charges thereafter until I cancel future renewals from Billing. Automatic renewal requires a reusable card authorization; if this card cannot be saved for renewals, I will need to add a reusable card before the next billing date.`;
+  if (startingTrial) return `I agree that my card will be verified with a ${verification} transaction that will be refunded after verification. My 7-day free trial starts after card verification. Unless I cancel, I authorize ${price} monthly charges beginning when the trial ends. I can cancel future renewals from Billing.`;
+  return `I agree that my card will be verified with a ${verification} transaction that will be refunded after verification. This does not restart or extend my existing trial or paid period. I authorize ${price} monthly renewals at the scheduled billing date until I cancel from Billing.`;
 }
 
 function consentVersion(purpose: "card_setup" | "manual_recovery", startingTrial: boolean): string {
   if (purpose === "manual_recovery") return BILLING_RECOVERY_TERMS_VERSION;
   return startingTrial ? BILLING_TERMS_VERSION : BILLING_CARD_UPDATE_TERMS_VERSION;
 }
-const CARD_VERIFICATION_MINOR = 300;
-const MONTHLY_AMOUNT_MINOR = SUBSCRIPTION_PLAN.monthlyPriceMinor;
 const BILLING_PROVIDER = "paystack";
 
 export function requirePublicAppUrl(): string {
@@ -91,6 +110,8 @@ export async function beginBillingCheckout(input: {
   }
   const startingTrial = input.purpose === "card_setup" && currentSubscription.status === "card_required" && !currentSubscription.trial_started_at;
   const termsVersion = consentVersion(input.purpose, startingTrial);
+  // Amount AND currency are bound to the terms version this checkout issues.
+  const terms = monthlyChargeForTerms(termsVersion);
   const attempt = billing.createCheckoutAttempt({
     organizationId: input.organizationId,
     provider: BILLING_PROVIDER,
@@ -104,7 +125,8 @@ export async function beginBillingCheckout(input: {
   try {
     const checkout = await provider.initializeCardCheckout({
       email: attempt.billing_email,
-      amountMinor: input.purpose === "card_setup" ? CARD_VERIFICATION_MINOR : MONTHLY_AMOUNT_MINOR,
+      amountMinor: input.purpose === "card_setup" ? cardVerificationMinor(terms.currency) : terms.amountMinor,
+      currency: terms.currency,
       reference,
       callbackUrl: `${publicUrl}/billing/paystack/callback`,
       metadata: {
@@ -173,12 +195,12 @@ function addMonth(dateIso: string): string {
 function assertAttemptMetadata(transaction: PaystackTransaction, attempt: BillingCheckoutAttempt): void {
   const metadata = metadataObject(transaction.metadata);
   // Deliberate accept-set: the stored `consent_version` on the checkout attempt
-  // is the source of truth. It is either a current KES 20,000 version issued
-  // for this checkout or a grandfathered kes7500-* version persisted on a
-  // pre-existing checkout (LEGACY_BILLING_TERMS_VERSIONS). The provider
-  // metadata must echo that exact stored version — so old kes7500-* attempts
-  // still reconcile, while a new checkout can never be settled against an old
-  // version or vice versa.
+  // is the source of truth. It is either a current usd155-* version issued for
+  // this checkout or a grandfathered kes7500-*/kes20000-* version persisted on
+  // a pre-existing checkout (GRANDFATHERED_BILLING_TERMS_VERSIONS). The provider
+  // metadata must echo that exact stored version — so old KES attempts still
+  // reconcile, while a new checkout can never be settled against an old version
+  // or vice versa.
   const acceptedTermsVersions = new Set([attempt.consent_version]);
   const matchesStoredVersion = typeof metadata.billing_terms === "string" && acceptedTermsVersions.has(metadata.billing_terms);
   if (parsePositiveInt(metadata.billing_org_id) !== attempt.organization_id || metadata.billing_attempt !== attempt.purpose || !matchesStoredVersion) {
@@ -199,17 +221,20 @@ async function processVerifiedTransaction(
   const attempt = billing.getCheckoutAttempt(BILLING_PROVIDER, transaction.reference);
   if (!attempt) throw new PaystackError("No internal checkout intent exists for this reference", "checkout_intent_not_found");
   assertAttemptMetadata(transaction, attempt);
-  // The expected amount is bound to the consent version stored on the attempt:
-  // new kes20000-* checkouts expect the current plan price; grandfathered
-  // kes7500-* checkouts still expect the KES 7,500 they consented to.
+  // The expected amount AND currency are bound to the consent version stored on
+  // the attempt: new usd155-* checkouts expect the current plan price in USD
+  // (or the USD verification debit for card setup); grandfathered
+  // kes7500-*/kes20000-* checkouts still expect the exact KES amount and
+  // currency they consented to.
+  const terms: MonthlyTermsCharge = monthlyChargeForTerms(attempt.consent_version);
   const expectedAmount = attempt.purpose === "card_setup"
-    ? CARD_VERIFICATION_MINOR
-    : monthlyAmountMinorForTerms(attempt.consent_version);
+    ? cardVerificationMinor(terms.currency)
+    : terms.amountMinor;
   if (transaction.status !== "success") {
     if (["failed", "abandoned", "reversed"].includes(transaction.status)) billing.markCheckoutFailure(BILLING_PROVIDER, transaction.reference, `provider_${transaction.status}`);
     return { outcome: "pending", organizationId: attempt.organization_id };
   }
-  if (transaction.amount !== expectedAmount || transaction.currency !== "KES" || transaction.channel !== "card") {
+  if (transaction.amount !== expectedAmount || transaction.currency !== terms.currency || transaction.channel !== "card") {
     throw new PaystackError("Verified payment amount, currency, or channel did not match the intent", "payment_mismatch");
   }
   if (!transaction.paid_at || !Number.isFinite(Date.parse(transaction.paid_at))) throw new PaystackError("Verified transaction has no valid paid timestamp", "invalid_paid_at");
@@ -219,7 +244,7 @@ async function processVerifiedTransaction(
       billing.rejectNonReusableCard({ provider: BILLING_PROVIDER, reference: transaction.reference, paidAt: transaction.paid_at });
       if (billing.claimSetupRefund(BILLING_PROVIDER, transaction.reference)) {
         try {
-          const refundState = await provider.refundTransaction(transaction.reference, CARD_VERIFICATION_MINOR);
+          const refundState = await provider.refundTransaction(transaction.reference, expectedAmount);
           billing.markCheckoutRefunded(BILLING_PROVIDER, transaction.reference, refundState);
         } catch (error) {
           if (error instanceof PaystackError && !error.retryable && !isProviderCredentialError(error)) {
@@ -241,11 +266,12 @@ async function processVerifiedTransaction(
       paidAt: transaction.paid_at,
       now: new Date().toISOString(),
     });
-    // The trial starts only after card verification. A KES 3 verification debit
-    // is not a plan payment; request its refund exactly once and retry if needed.
+    // The trial starts only after card verification. The verification debit
+    // (KES 3 or USD 2, per the attempt's terms currency) is not a plan
+    // payment; request its refund exactly once and retry if needed.
     if (billing.claimSetupRefund(BILLING_PROVIDER, transaction.reference)) {
       try {
-        const refundState = await provider.refundTransaction(transaction.reference, CARD_VERIFICATION_MINOR);
+        const refundState = await provider.refundTransaction(transaction.reference, expectedAmount);
         billing.markCheckoutRefunded(BILLING_PROVIDER, transaction.reference, refundState);
       } catch (error) {
         if (error instanceof PaystackError && !error.retryable && !isProviderCredentialError(error)) {
@@ -297,7 +323,7 @@ async function processVerifiedTransaction(
     idempotencyKey,
     kind: "manual_recovery",
     amountMinor: expectedAmount,
-    currency: "KES",
+    currency: terms.currency,
     periodStart,
     periodEnd,
     paidAt: transaction.paid_at,
@@ -419,7 +445,7 @@ function applyVerifiedRenewal(
   const subscription = billing.get(details.organization_id);
   if (!subscription || !details.expected_customer_ref ||
       tx.status !== "success" || tx.channel !== "card" ||
-      tx.amount !== details.amount_minor || tx.currency !== "KES" ||
+      tx.amount !== details.amount_minor || tx.currency !== details.currency ||
       tx.customer.customer_code !== details.expected_customer_ref ||
       !tx.paid_at || !Number.isFinite(Date.parse(tx.paid_at)) ||
       !details.period_start || !details.period_end) {
@@ -473,7 +499,7 @@ function isDefinitiveChargeRejection(error: unknown): error is PaystackError {
 async function issueClaimedCharge(
   billing: BillingRepository,
   provider: PaystackClient,
-  details: { organization_id: number; email: string | null; authorization_ciphertext: string | null; amount_minor: number },
+  details: { organization_id: number; email: string | null; authorization_ciphertext: string | null; amount_minor: number; currency: string },
   reference: string,
   deferUntil: string,
 ): Promise<void> {
@@ -498,6 +524,7 @@ async function issueClaimedCharge(
       email: details.email,
       authorizationCode,
       amountMinor: details.amount_minor,
+      currency: details.currency,
       reference,
     });
   } catch (chargeError) {
@@ -620,10 +647,11 @@ export async function runBillingSweep(repo: Repo, now = new Date()): Promise<voi
   if (!process.env.PAYSTACK_SECRET_KEY || !process.env.BILLING_ENCRYPTION_KEY) return;
   const provider = new PaystackClient();
   const billing = new BillingRepository(repo.db);
-  for (const { provider: p, reference } of billing.pendingSetupRefunds()) {
+  for (const { provider: p, reference, amountMinor } of billing.pendingSetupRefunds()) {
     if (p !== BILLING_PROVIDER || !billing.claimSetupRefund(p, reference)) continue;
     try {
-      const state = await provider.refundTransaction(reference, CARD_VERIFICATION_MINOR);
+      // Refund exactly what that attempt's terms currency charged (KES 3 / USD 2).
+      const state = await provider.refundTransaction(reference, amountMinor);
       billing.markCheckoutRefunded(p, reference, state);
     } catch (error) {
       if (error instanceof PaystackError && !error.retryable && !isProviderCredentialError(error)) {
