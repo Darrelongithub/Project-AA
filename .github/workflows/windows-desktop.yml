@@ -191,7 +191,15 @@ jobs:
           $env:ARS_SMOKE_SHOT = "$outDir\dashboard-account-a.png"
           $p2 = Start-Process $exe -ArgumentList "--ars-smoke=signin-isolation" -Wait -PassThru -WindowStyle Hidden
           Write-Output "signin-isolation exit=$($p2.ExitCode)"; Get-Content $env:ARS_SMOKE_OUT
-          if ($p1.ExitCode -ne 0 -or $p2.ExitCode -ne 0) { throw "packaged UI smoke failed (see JSON artefacts)" }
+          if ($p1.ExitCode -ne 0 -or $p2.ExitCode -ne 0) {
+            # Surface the smoke JSON as a check annotation too: logs and
+            # artefacts are the primary record, annotations are readable
+            # through the checks API when raw logs are unavailable.
+            foreach ($f in @("$outDir\smoke-login-page.json", "$outDir\smoke-signin-isolation.json")) {
+              if (Test-Path $f) { Write-Output "::error title=ARS smoke $f::$(Get-Content $f -Raw)" }
+            }
+            throw "packaged UI smoke failed (see JSON artefacts)"
+          }
 
       - name: Uninstall + stop backend
         if: always()

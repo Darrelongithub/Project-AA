@@ -311,12 +311,20 @@ async function smokeMain(scenario: string): Promise<number> {
         const landed = await waitFor(mainWindow!, `location.pathname === '/' && !document.querySelector('#login-username')`, 45_000);
         if (!landed) return false;
         if (!expect) return true;
-        return waitFor(mainWindow!, `document.body.innerText.includes(${JSON.stringify(expect)})`, 15_000);
+        return waitFor(mainWindow!, `document.body.textContent.includes(${JSON.stringify(expect)})`, 15_000);
+      };
+      const probeInfo = async (): Promise<string> => {
+        try {
+          const info = await mainWindow!.webContents.executeJavaScript(
+            `JSON.stringify({ url: location.href, title: document.title, text: document.body.textContent.replace(/\\s+/g, " ").slice(0, 300) })`,
+          ) as string;
+          return ` probe=${info}`;
+        } catch { return " probe=unavailable"; }
       };
       const user = process.env.ARS_SMOKE_USER ?? "";
       const pass = process.env.ARS_SMOKE_PASS ?? "";
       result.ok = await signIn(user, pass, process.env.ARS_SMOKE_EXPECT ?? "");
-      result.detail = result.ok ? "signed in; dashboard loaded" : "sign-in did not reach the dashboard";
+      result.detail = result.ok ? "signed in; dashboard loaded" : "sign-in did not reach the dashboard" + (await probeInfo());
       if (result.ok) await screenshot(shotPath);
       if (result.ok && scenario === "signin-isolation") {
         await mainWindow.webContents.executeJavaScript(`(() => {
@@ -333,7 +341,7 @@ async function smokeMain(scenario: string): Promise<number> {
           const second = await signIn(user2, pass2, process.env.ARS_SMOKE_EXPECT2 ?? "");
           if (!second) { result.ok = false; result.detail = "second sign-in did not reach the dashboard"; }
           else if (expectA) {
-            const bleed = await mainWindow.webContents.executeJavaScript(`document.body.innerText.includes(${JSON.stringify(expectA)})`) as boolean;
+            const bleed = await mainWindow.webContents.executeJavaScript(`document.body.textContent.includes(${JSON.stringify(expectA)})`) as boolean;
             if (bleed) { result.ok = false; result.detail = "first account marker still visible after second sign-in"; }
             else result.detail = "second account signed in; no first-account marker visible";
           }
