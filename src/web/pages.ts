@@ -1140,6 +1140,17 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
   // must stop staff from blindly resending until it is reconciled.
   const deliveryHold = repo.pendingDeliveryAttemptFor(a.id, a.organization_id ?? c.user.organization_id ?? 1);
   const canRecordOutcome = c.repo.hasPermission(c.user.id, "record_outcome");
+  // Resolve controls only for attempts a human may decide RIGHT NOW: a settled
+  // held_ambiguous outcome, or an intent row old enough to be a crash remnant.
+  // A fresh intent_recorded row can be a live send still awaiting the provider
+  // — offering "Mark as not sent" there would release the draft claim
+  // mid-flight and let a second dispatch race the first.
+  const deliveryHoldReconcilable = deliveryHold
+    ? repo.deliveryAttemptReconcilable(deliveryHold.id, deliveryHold.organization_id)
+    : false;
+  const deliveryHoldInProgress = deliveryHold && !deliveryHoldReconcilable
+    ? `<div class="small">The provider has not answered yet — this send is still in progress. The outcome will be recorded automatically; there is nothing to decide here.</div>`
+    : "";
   // "INTERNAL — DO NOT AUTO-SEND" boilerplate never reaches the UI; staff see
   // the suggested reply (if any) and whether the draft is held for approval.
   const draftView = outbox ? displayDraft(outbox.body) : null;
@@ -1476,7 +1487,8 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
         <b>The last send attempt has an unknown outcome — it may already have been sent.</b>
         <div class="small" style="margin:4px 0 8px">Attempt #${deliveryHold.id} · ${esc(deliveryHold.to_address || a.email_address)} · “${esc(deliveryHold.subject || outbox.subject)}” · ${esc(fmtDate(deliveryHold.updated_at))}${deliveryHold.error_code ? ` · ${esc(deliveryHold.error_code)}` : ""}.
         Check the mailbox’s sent folder, then record what actually happened. Nothing is resent until this is resolved${canRecordOutcome ? "" : " (an officer with the “Record outcome” permission must record it)"}.</div>
-        ${canRecordOutcome ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${deliveryHoldInProgress}
+        ${canRecordOutcome && deliveryHoldReconcilable ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
           <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="accepted"><button class="btn ghost">Mark as sent (delivered)</button></form>
           <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="rejected"><button class="btn ghost danger">Mark as not sent (safe to retry)</button></form>
         </div>` : ""}
@@ -1501,10 +1513,11 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
     ${!outbox && deliveryHold ? `<div class="ops-card draft-card" id="delivery-hold">
       <h2>Send outcome unknown <span class="heldnote">may already be sent</span></h2>
       <p class="small">Attempt #${deliveryHold.id} · ${esc(deliveryHold.to_address)} · “${esc(deliveryHold.subject)}” · ${esc(fmtDate(deliveryHold.updated_at))}${deliveryHold.error_code ? ` · ${esc(deliveryHold.error_code)}` : ""}. The provider did not confirm or refuse this send. Check the mailbox’s sent folder, then record what actually happened. Nothing is resent until this is resolved${canRecordOutcome ? "" : " (an officer with the “Record outcome” permission must record it)"}.</p>
-      ${canRecordOutcome ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
-        <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="accepted"><button class="btn ghost">Mark as sent (delivered)</button></form>
-        <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="rejected"><button class="btn ghost danger">Mark as not sent (safe to retry)</button></form>
-      </div>` : ""}
+      ${deliveryHoldInProgress}
+      ${canRecordOutcome && deliveryHoldReconcilable ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
+          <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="accepted"><button class="btn ghost">Mark as sent (delivered)</button></form>
+          <form method="post" action="/case/${a.id}/delivery-attempt/${deliveryHold.id}/resolve" style="margin:0">${csrf}<input type="hidden" name="resolution" value="rejected"><button class="btn ghost danger">Mark as not sent (safe to retry)</button></form>
+        </div>` : ""}
     </div>` : ""}
 
     <div class="ops-card">

@@ -62,6 +62,15 @@ export function classifyGmailError(e: unknown): GmailErrorClassification {
     // the message. Prefer review to sending a duplicate.
     return { outcome: "ambiguous", code: "provider_server_error", retryable: false, ambiguous: true, message };
   }
+  // Pre-wire connection failures: the DNS lookup or TCP connect failed, so
+  // the request never reached the API — provably nothing was dispatched.
+  // Definitive refusal (auto-releasable), never a hold: holding would park
+  // the case waiting for a mailbox answer that can never exist. Checked
+  // before the `status === 0` timeout fallback below, which would otherwise
+  // swallow every connection error into "ambiguous".
+  if (/econnrefused|enotfound|getaddrinfo/i.test(lower)) {
+    return { outcome: "rejected", code: "connection_failed", retryable: false, ambiguous: false, message };
+  }
   if (isTimeout) {
     return { outcome: "ambiguous", code: "ambiguous_outcome", retryable: false, ambiguous: true, message };
   }
@@ -477,7 +486,15 @@ export class GmailClient {
       // A stale/unknown thread id (conversation deleted, case created outside
       // Gmail) must not kill the send. Retry as a fresh message — the contact
       // still gets the reply, just as a new thread.
-      if (/thread|not ?found|invalid/i.test(reason)) {
+      //
+      // Only when the provider's refusal is DEFINITIVE (nothing could have
+      // been dispatched): an ambiguous outcome (5xx, timeout, …) means the
+      // first attempt may already be on the wire, and silently retrying would
+      // put a second message out with no record of the first. And only for
+      // thread-shaped failures — a definitive non-thread refusal (bad
+      // recipient, invalid payload) is permanent; re-sending it fresh is
+      // pointless and doubles the provider traffic.
+      if (!classifyGmailError(e).ambiguous && /thread|not ?found/i.test(reason)) {
         return await doSend(false);
       }
       throw e;

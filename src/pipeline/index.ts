@@ -1301,6 +1301,37 @@ async function processEmailInner(
           queueForHuman = true;
           autoSendUncertain = true;
           autoKind = null;
+        } else if (outcome.status === "blocked" && outcome.reason === "already_delivered") {
+          // This reply is already recorded as delivered — the ledger refused
+          // to resend it. Not a failure: NO queued draft (a "queued for
+          // manual send" draft would be a duplicate waiting to happen) and no
+          // "send failed" alarm. Heal the outbound history row if the first
+          // run crashed before writing it, and record the truth.
+          const deliveredAttempt = outcome.attempt?.id ?? "?";
+          const replyMessageId = `${email.id}:auto-reply`;
+          const hasEmailRow = repo.db
+            .prepare("SELECT 1 FROM emails WHERE applicant_id = ? AND message_id = ?")
+            .get(applicant.id, replyMessageId);
+          if (!hasEmailRow) {
+            repo.insertEmail({
+              applicant_id: applicant.id,
+              message_id: replyMessageId,
+              thread_id: email.threadId,
+              direction: "out",
+              from_addr: "",
+              to_addr: applicantNow.email_address,
+              subject: draft.subject,
+              body: draft.body,
+              category: null,
+              auto: 1,
+              at: new Date().toISOString(),
+              attachments: (extras.attachments ?? []).map((f) => f.filename),
+            });
+          }
+          repo.audit(applicant.id, "system", "email_sent_auto",
+            `${autoKind ?? templateKey}: "${draft.subject}" already delivered by attempt #${deliveredAttempt} — recorded, not resent`);
+          log(`pipeline: auto-send already delivered for ${applicantNow.ref_number} — not resent`);
+          autoSent = true;
         } else {
           const failedMessage = outcome.status === "rejected" ? outcome.message : "an earlier attempt with this key already has a recorded outcome";
           repo.audit(applicant.id, "system", "send_failed", `auto-send [${autoKind ?? templateKey}] failed: ${failedMessage}`);
