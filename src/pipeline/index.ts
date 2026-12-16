@@ -65,6 +65,8 @@ import { storeInboundAttachments, associateInboundAttachments } from "../intake/
 export interface PipelineOptions {
   autoMissingDocsEmails: boolean;
   autoStatusAnswers: boolean;
+  /** Testable UTC clock for processing admission and monthly reset semantics. */
+  now?: Date;
 }
 
 const DEFAULT_OPTS: PipelineOptions = { autoMissingDocsEmails: true, autoStatusAnswers: true };
@@ -243,7 +245,7 @@ async function processEmailInner(
   if (mode === "observe" && entitlement.decision !== "full_access") {
     billingRepo.recordAudit(tenantId, "system", "billing_pipeline_observed", `intake would be blocked (${entitlement.reason})`);
   }
-  admitProcessing(repo.db, tenantId, email.id, email.attachments?.length ?? 0);
+  admitProcessing(repo.db, tenantId, email.id, email.attachments?.length ?? 0, opts.now ?? new Date());
   // Which tenant this message belongs to: declared by the connector/portal
   // (bound at the connector boundary), else resolved from the recipient.
   const intakeOrganizationId = tenantId;

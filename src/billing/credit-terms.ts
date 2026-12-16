@@ -33,6 +33,47 @@ export interface CreditTerms {
 }
 
 export const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+/** Processing-only governance is deliberately separate from AI commercial
+ * approvals: this owner-approved allowance does not claim provider or legal
+ * approval. Its deployment runtime is still hash-pinned and the version is
+ * immutable once activated. */
+export interface ProcessingAllowanceTerms {
+  version: string;
+  approvedAt: string;
+  ownerApproval: string;
+  runtimeSha256: string;
+  monthlyMessages: number;
+  monthlyAttachments: number;
+  rolloverMonths: 0;
+  automaticOverage: false;
+}
+
+const processingAllowanceKeys = ["version", "approvedAt", "ownerApproval", "runtimeSha256",
+  "monthlyMessages", "monthlyAttachments", "rolloverMonths", "automaticOverage"] as const;
+const evidenceReference = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+
+export function parseProcessingAllowanceTerms(raw: string | undefined, runtimeJson: string | undefined): ProcessingAllowanceTerms | null {
+  if (!raw || !runtimeJson || Buffer.byteLength(raw) > 8_000 || Buffer.byteLength(runtimeJson) > 8_000) return null;
+  try {
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).some(key => !(processingAllowanceKeys as readonly string[]).includes(key)) ||
+        Object.keys(value).length !== processingAllowanceKeys.length ||
+        typeof value.version !== "string" || !evidenceReference.test(value.version) ||
+        typeof value.ownerApproval !== "string" || !evidenceReference.test(value.ownerApproval) ||
+        typeof value.approvedAt !== "string" ||
+        !(/^\d{4}-\d{2}-\d{2}$/.test(value.approvedAt) && !Number.isNaN(Date.parse(value.approvedAt)) && new Date(value.approvedAt).toISOString().slice(0, 10) === value.approvedAt) &&
+          !(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.approvedAt) && new Date(value.approvedAt).toISOString() === value.approvedAt) ||
+        Date.parse(value.approvedAt) > Date.now() ||
+        value.runtimeSha256 !== sha256(runtimeJson) ||
+        !Number.isSafeInteger(value.monthlyMessages) || value.monthlyMessages < 1 ||
+        !Number.isSafeInteger(value.monthlyAttachments) || value.monthlyAttachments < 1 ||
+        value.rolloverMonths !== 0 || value.automaticOverage !== false) return null;
+    return value as ProcessingAllowanceTerms;
+  } catch { return null; }
+}
+
 export function usageMonth(now: Date, offset = 0): string {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1)).toISOString();
 }

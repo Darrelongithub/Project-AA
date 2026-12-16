@@ -44,6 +44,8 @@ import type { PipelineOptions } from "../pipeline";
 import type { ProcessResult } from "../types";
 import { log, logField } from "../util/log";
 import { BACKFILL_WINDOWS, resolveLookbackDays } from "./sync";
+import { processingExhaustedSince, processingExhaustionOutcome, widenedResumeLookback } from "../billing/processing";
+import { usageMonth } from "../billing/credit-terms";
 
 /** How many mailboxes are polled at once. Deliberately small: a mailbox that
  *  hangs costs (concurrency × timeout), not the whole tick. */
@@ -309,6 +311,8 @@ export interface ConnectionSyncResult {
   ran: boolean;
   error: Error | null;
   processed: number;
+  /** Plain-language no-listing result for an exhausted processing allowance. */
+  outcome?: string;
 }
 
 export interface ConnectionSyncDeps {
@@ -319,6 +323,8 @@ export interface ConnectionSyncDeps {
   locks?: ConnectionLocks;
   /** Injectable for the sandbox client used by tests (apiUrl/accessToken). */
   clientFactory?: (credentials: ConnectionCredentials, connection: MailConnection) => GmailClient;
+  /** Injectable UTC clock for allowance reset/resume tests. */
+  clock?: () => Date;
 }
 
 /** The mailbox client for ONE connection — always the organization's own. */
@@ -340,6 +346,7 @@ export async function syncOrganizationMailbox(
   opts: {
     lookbackDays?: number;
     pipelineOptions?: PipelineOptions;
+    now?: Date;
   } = {}
 ): Promise<ConnectionSyncResult> {
   const { repo, ctx, envSecret } = deps;
@@ -360,18 +367,34 @@ export async function syncOrganizationMailbox(
         error: new Error(`Mailbox connection incomplete — missing: ${missingConnectionParts(connection, { clientSecret: envSecret }).join(", ")}`),
       };
     }
-    // A prior process may have exited after claiming but before completing an
-    // email. Reconcile abandoned leases before listing this mailbox again.
-    repo.reconcileStaleProcessedClaims(organizationId);
-    const client = deps.clientFactory ? deps.clientFactory(credentials, connection) : gmailForConnection(credentials);
-    const lookback = opts.lookbackDays ?? resolveLookbackDays(
+    const now = opts.now ?? deps.clock?.() ?? new Date();
+    const exhausted = processingExhaustionOutcome(repo.db, organizationId, now);
+    if (exhausted) {
+      return { organizationId, ran: true, error: null, processed: 0, outcome: exhausted };
+    }
+    const exhaustedSince = processingExhaustedSince(repo.db, organizationId);
+    const monthStart = usageMonth(now);
+    const resuming = Boolean(exhaustedSince && Date.parse(exhaustedSince) < Date.parse(monthStart));
+    const configuredLookback = opts.lookbackDays ?? resolveLookbackDays(
       { getOrganizationSetting: (orgId: number, key: string, fallback: string) => repo.getOrganizationSetting(orgId, key, fallback) },
       organizationId,
       undefined
     );
+    const lookback = resuming
+      ? widenedResumeLookback(configuredLookback, exhaustedSince, now)
+      : configuredLookback;
+    // A prior process may have exited after claiming but before completing an
+    // email. Reconcile abandoned leases before listing this mailbox again.
+    repo.reconcileStaleProcessedClaims(organizationId);
+    const client = deps.clientFactory ? deps.clientFactory(credentials, connection) : gmailForConnection(credentials);
     let results: ProcessResult[] = [];
+    const pipelineOptions: PipelineOptions = {
+      autoMissingDocsEmails: opts.pipelineOptions?.autoMissingDocsEmails ?? true,
+      autoStatusAnswers: opts.pipelineOptions?.autoStatusAnswers ?? true,
+      now,
+    };
     try {
-      results = await ingestNewEmails(client, ctx, lookback, opts.pipelineOptions, organizationId);
+      results = await ingestNewEmails(client, ctx, lookback, pipelineOptions, organizationId, resuming);
     } catch (error) {
       const err = error as Error;
       const classified = classifyGmailError(error);

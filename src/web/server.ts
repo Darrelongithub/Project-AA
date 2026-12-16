@@ -68,7 +68,7 @@ export interface WebDeps {
   repo: Repo;
   ctx: PipelineContext; // reuse the pipeline's sender/vision adapters
   /** Per-organization "Sync now": this administrator's own mailbox only. */
-  organizationSync?: (organizationId: number) => Promise<OnceResult<Error | null>>;
+  organizationSync?: (organizationId: number) => Promise<OnceResult<Error | null> & { outcome?: string }>;
   /** Per-organization deep backfill: this administrator's own mailbox only. */
   organizationBackfill?: (organizationId: number, days: number) => Promise<OnceResult<Error | null>>;
   /** Per-organization connectivity test: this administrator's own mailbox only. */
@@ -2364,7 +2364,7 @@ export function createApp(deps: WebDeps): Express {
       creditBalance: balance,
       commerce: workspaceCreditUsage(repo, orgId, req.staff!.id, runtime, utcNow),
       monthlyRequests: planUsage.used.monthlyAiCalls,
-      monthlyLimit: enforcePlanLimits() ? planUsage.limits.monthlyAiCalls : null,
+      monthlyLimit: enforcePlanLimits() && planUsage.limits.monthlyAiCalls > 0 ? planUsage.limits.monthlyAiCalls : null,
       dailyRequests,
       dailyLimit: providerReady ? runtime!.config.policy.maxProviderRequestsPerOrganizationPerDay : null,
       unknownOperations,
@@ -3429,6 +3429,7 @@ export function createApp(deps: WebDeps): Express {
     if (!pass.ran) {
       return res.redirect(settingsBack("A sync for this organization is already running — give it a few seconds, then try again."));
     }
+    if (pass.outcome) return res.redirect(settingsBack(pass.outcome));
     const err = pass.result;
     if (err) {
       repo.audit(null, req.staff!.username, "gmail_sync_failed", `organization ${orgId}: ${err.message.slice(0, 200)}`);

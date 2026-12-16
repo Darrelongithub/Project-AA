@@ -21,8 +21,7 @@ import * as crypto from "crypto";
 import { envInt } from "../util/envnum";
 import type { Attachment, DocType, VisionExtraction } from "../types";
 import { DOC_TYPES } from "../types";
-import { PlanLimitExceededError, SUBSCRIPTION_PLAN } from "../billing/plans";
-import { enforcePlanLimits } from "../billing/usage";
+import { PlanLimitExceededError } from "../billing/plans";
 
 export interface VisionAdapter {
   extractDocument(att: Attachment, context?: { organizationId?: number }): Promise<VisionExtraction | null>;
@@ -175,13 +174,9 @@ export class BudgetedVisionAdapter implements VisionAdapter {
     const cached = this.store.get(sha, organizationId);
     if (cached) return isNullMarker(cached) ? null : cached;
 
-    // 2 — plan allowance; exhausted AI goes to the existing human-review path.
-    if (enforcePlanLimits() && (this.store.callsThisMonth?.(organizationId) ?? 0) >= SUBSCRIPTION_PLAN.limits.monthlyAiCalls) {
-      throw new VisionUnavailableError(
-        "budget",
-        `Monthly AI allowance exhausted (${SUBSCRIPTION_PLAN.limits.monthlyAiCalls} requests) — document queued for manual review`
-      );
-    }
+    // 2 — AI calls are not capped by a plan-included request meter. Paid AI
+    // workflows are checked by the prepaid credit ledger; this legacy vision
+    // adapter retains its separate global daily safety budget.
 
     // 3 — global daily safety budget: refuse to overspend; the document goes to a human.
     if (!this.gatewayManagedUsage && this.store.callsToday() >= this.dailyBudget) {
@@ -214,7 +209,7 @@ export class BudgetedVisionAdapter implements VisionAdapter {
       return v;
     } catch (e) {
       const surfaced = e instanceof PlanLimitExceededError
-        ? new VisionUnavailableError("budget", "Monthly AI allowance exhausted — document queued for manual review")
+        ? new VisionUnavailableError("budget", "AI budget gate declined the request — document queued for manual review")
         : e;
       if (surfaced instanceof VisionUnavailableError && surfaced.kind !== "budget" && surfaced.kind !== "circuit") {
         this.consecutiveFailures++;

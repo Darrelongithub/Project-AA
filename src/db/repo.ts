@@ -4877,9 +4877,14 @@ export class Repo {
 
   isDeadLetter(messageId: string, organizationId: number): boolean {
     const owner = this.requireOrganizationId(organizationId, "isDeadLetter");
-    const row = this.db.prepare("SELECT dead FROM dead_letters WHERE organization_id=? AND message_id=?")
-      .get(owner, messageId) as { dead: number } | undefined;
-    return Boolean(row?.dead);
+    const row = this.db.prepare("SELECT dead,error FROM dead_letters WHERE organization_id=? AND message_id=?")
+      .get(owner, messageId) as { dead: number; error: string } | undefined;
+    if (!row?.dead) return false;
+    // Allowance denials from older builds were incorrectly parked alongside
+    // poison messages. Let only those recognizable quota rows re-enter the
+    // retry path; genuine malformed/oversized mail remains human-owned.
+    if (/(?:messages processed this month|attachments processed this month|new cases this month) allowance reached/i.test(row.error)) return false;
+    return true;
   }
 
   // ── Dashboard hero (v3) — real unsent-draft stats, no fake capacity ─────

@@ -18,7 +18,7 @@ import { storeInboundAttachments, associateInboundAttachments } from "../src/int
 import { buildOnboardingChecklist, chooseWebForm, markTemplatesReviewed, recordSampleQueue, templateReviewDigest } from "../src/onboarding/progress";
 import { createApp } from "../src/web/server";
 import { MockSender, type PipelineContext } from "../src/pipeline/adapters";
-import { MockVisionAdapter, BudgetedVisionAdapter, VisionUnavailableError, type VisionCacheStore, type VisionAdapter } from "../src/extraction/gemini";
+import { MockVisionAdapter, BudgetedVisionAdapter, type VisionCacheStore, type VisionAdapter } from "../src/extraction/gemini";
 import { makeHeuristicWatcher } from "../src/watcher";
 import { processEmail } from "../src/pipeline";
 import { hashPassword } from "../src/util/password";
@@ -106,16 +106,15 @@ describe("tenant usage meters and enforced limits", () => {
     repo.db.close();
   });
 
-  it("reserves the last AI and mailbox slots atomically when enforcement is enabled", () => {
+  it("keeps AI usage telemetry uncapped by included-plan requests while mailbox slots remain enforced", () => {
     process.env.BILLING_ENFORCEMENT = "off";
     const repo = freshRepo({ name: "Limit tenant" });
     const orgId = namedOrganization(repo, "Limit tenant");
-    for (let i = 0; i < SUBSCRIPTION_PLAN.limits.monthlyAiCalls - 1; i += 1) {
-      recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "test" });
-    }
+    recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "test" });
     process.env.BILLING_ENFORCEMENT = "enforce";
-    recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "final slot" });
-    expect(() => recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "over limit" })).toThrow(PlanLimitExceededError);
+    recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "prepaid request one" });
+    recordAiUsageCall(repo.db, { organizationId: orgId, purpose: "prepaid request two" });
+    expect(getPlanUsage(repo.db, orgId).used.monthlyAiCalls).toBe(3);
 
     repo.saveMailConnection(orgId, {
       address: "one@example.test", clientId: "client", clientSecret: "secret", refreshToken: "test-one",
@@ -194,7 +193,7 @@ describe("tenant usage meters and enforced limits", () => {
     repo.db.close();
   });
 
-  it("does not enforce provisional vision allowance while enforcement is off, but fails closed when on", async () => {
+  it("does not apply a zero-included monthly AI request cap to gateway-managed vision calls", async () => {
     const result = { document_type: "unknown" as const, text: "read", fields: {}, confidence: "medium" as const };
     let providerCalls = 0;
     let recordedCalls = 0;
@@ -215,10 +214,11 @@ describe("tenant usage meters and enforced limits", () => {
     expect(recordedCalls).toBe(1);
 
     process.env.BILLING_ENFORCEMENT = "enforce";
-    await expect(new BudgetedVisionAdapter(inner, store).extractDocument({ ...attachment, content: Buffer.from("different") }, { organizationId: 27 }))
-      .rejects.toBeInstanceOf(VisionUnavailableError);
-    expect(providerCalls).toBe(1);
-    expect(recordedCalls).toBe(1);
+    // Zero included requests does not impose a free-call quota on paid-credit
+    // work; the gateway's existing prepaid ledger is authoritative.
+    await new BudgetedVisionAdapter(inner, store).extractDocument({ ...attachment, content: Buffer.from("different") }, { organizationId: 27 });
+    expect(providerCalls).toBe(2);
+    expect(recordedCalls).toBe(2);
   });
 });
 

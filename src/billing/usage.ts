@@ -42,6 +42,7 @@ export function getPlanUsage(db: Database.Database, organizationId: number, now 
   ])) as PlanUsage;
   const warnings = (Object.keys(SUBSCRIPTION_PLAN.limits) as PlanLimitKey[]).filter((key) => {
     const limit = SUBSCRIPTION_PLAN.limits[key];
+    if (key === "monthlyAiCalls" && limit === 0) return false;
     return used[key] >= Math.max(1, Math.ceil(limit * 0.8));
   });
   return { organizationId, monthStart, limits: SUBSCRIPTION_PLAN.limits, used, remaining, warnings };
@@ -118,7 +119,8 @@ export function recordAiUsageCall(db: Database.Database, input: { organizationId
   const at = (input.at ?? new Date()).toISOString();
   const inputBytes = Number.isFinite(input.inputBytes) ? Math.max(0, Math.trunc(input.inputBytes!)) : 0;
   db.transaction(() => {
-    if (enforcePlanLimits()) assertPlanCapacity(db, input.organizationId, "monthlyAiCalls", 1, new Date(at));
+    // AI calls are prepaid-credit-only. Keep usage telemetry, but do not block
+    // a prepaid request against the plan's zero included-call allowance.
     db.prepare(`INSERT INTO ai_usage_events (organization_id, purpose, model, input_bytes, created_at)
       VALUES (?,?,?,?,?)`).run(
       input.organizationId,

@@ -11,9 +11,9 @@ export const SUBSCRIPTION_PLAN = {
   limits: {
     staff: 5,
     mailboxConnections: 1,
-    monthlyCases: 100,
-    storageBytes: 1_073_741_824,
-    monthlyAiCalls: 100,
+    monthlyCases: 3_000,
+    storageBytes: 10_737_418_240,
+    monthlyAiCalls: 0,
   },
   allowancesStatus: "provisional_pilot",
 } as const;
@@ -94,6 +94,9 @@ export function formatPlanLimit(key: PlanLimitKey, value = SUBSCRIPTION_PLAN.lim
 
 export function planUsageState(key: PlanLimitKey, used: number): "ok" | "approaching" | "exhausted" {
   const limit = SUBSCRIPTION_PLAN.limits[key];
+  // Zero included AI calls is a prepaid-only model, not a zero-cap request
+  // gate; credit reservations decide whether a paid request may proceed.
+  if (key === "monthlyAiCalls" && limit === 0) return "ok";
   if (used >= limit) return "exhausted";
   return used >= Math.max(1, Math.ceil(limit * 0.8)) ? "approaching" : "ok";
 }
