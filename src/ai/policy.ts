@@ -225,6 +225,7 @@ export function createAiRuntime(input: {
     pricingVersion: config.pricingVersion,
     usageHooks: input.usageHooks,
     deferredRetentionHours: deferredRetentionHours(),
+    isEnabled: () => config.enabled,
   });
   return { config, credits, gateway, providers, ...(input.usageHooks ? { usageHooks: input.usageHooks } : {}) };
 }

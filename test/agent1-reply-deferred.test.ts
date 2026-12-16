@@ -122,6 +122,7 @@ async function addTenant(label: string, options: { seedTemplates?: boolean; case
 async function enqueueDirect(tenant: Tenant, prefix: string): Promise<{ jobId: number; input: ReplyDraftInput }> {
   const input = buildReplyDraftInput(repo, tenant.caseId, tenant.orgId, "status_answer");
   const result = await draftAiReply(runtime, {
+    repo,
     context: authorizedAiStaffContext({ id: tenant.staffId, organization_id: tenant.orgId, role: "admin", active: 1, permissionChecked: true }),
     idempotencyKey: directKey(prefix),
     input,

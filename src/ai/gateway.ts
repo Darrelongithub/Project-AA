@@ -134,6 +134,12 @@ export interface AiTaskRequest<T> {
   idempotencyKey: string;
   input: unknown;
   validateOutput: AiOutputValidator<T>;
+  /**
+   * Optional durable output write. It runs in the same SQLite transaction as
+   * credit settlement, before settlement, so an artifact and its charge commit
+   * together or neither commits. Implementations must be idempotent by operationId.
+   */
+  persistOutput?: (output: T, operationId: string) => void;
   replay?: AiTaskReplay;
 }
 
@@ -185,6 +191,8 @@ export interface AiGatewayOptions {
   pricingVersion?: string;
   usageHooks?: AiUsageHooks;
   deferredRetentionHours?: number;
+  /** Runtime-level gate also includes the approved credit-policy configuration. */
+  isEnabled?: () => boolean;
 }
 
 export class AiAuthorizationError extends Error {
@@ -271,6 +279,12 @@ export class AiGateway {
     private readonly options: AiGatewayOptions = {},
   ) {}
 
+  /** The effective server-owned enablement gate used by requests and queue views. */
+  isEnabled(): boolean {
+    return (this.options.isEnabled?.() ?? true) && this.policy.enabled &&
+      this.policy.ownerApproved && this.policy.providerPricesVerified;
+  }
+
   private assertApprovedProvider(provider: string, model: string, task: AiTask): void {
     const policies = this.options.providerPolicies;
     if (!policies) return; // direct unit construction uses a synthetic registry
@@ -323,7 +337,7 @@ export class AiGateway {
     if (request.context.actor.kind === "provider") throw new AiAuthorizationError("Provider callbacks cannot initiate customer AI work.");
     if (request.context.actor.kind === "staff" && (!Number.isSafeInteger(request.context.actor.staffId) || (request.context.actor.staffId ?? 0) < 1)) throw new AiAuthorizationError("AI staff actions must be attributed to the initiating staff member.");
     if (request.task === "compile_workflow" && request.context.actor.kind === "staff" && request.context.staffRole !== "admin") throw new AiAuthorizationError("Only a workspace administrator may compile a workflow.");
-    if (!this.policy.enabled || !this.policy.ownerApproved || !this.policy.providerPricesVerified) throw new AiGatewayDisabledError();
+    if (!this.isEnabled()) throw new AiGatewayDisabledError();
     if (this.isWorkspacePaused(organizationId)) return { status: "held", operationId: "", reasonCode: "workspace_ai_paused" };
 
     const taskPolicy = this.policy.tasks[request.task];
@@ -512,7 +526,23 @@ export class AiGateway {
         this.finishNoResult(organizationId, operationId, taskPolicy, "provider_cost_cap_breach", attempts, now, knownCost, "unknown");
         return { status: "held", operationId, reasonCode: "provider_cost_cap_breach" };
       }
-      this.finishSuccess(organizationId, operationId, taskPolicy, knownCost, usageKnown, now);
+      let persistFailed = false;
+      try {
+        this.finishSuccess(organizationId, operationId, taskPolicy, knownCost, usageKnown, now, request.persistOutput
+          ? () => {
+            try { request.persistOutput!(output as T, operationId); }
+            catch (error) { persistFailed = true; throw error; }
+          }
+          : undefined);
+      } catch (error) {
+        if (!persistFailed) throw error;
+        const reasonCode = request.task === "draft_reply" && error instanceof Error && error.message === "draft_source_deleted"
+          ? "draft_source_deleted" : "draft_persist_failed";
+        // The output transaction rolled back before this compensating release.
+        // Existing ledger idempotency keys make the void/release exactly once.
+        this.finishNoResult(organizationId, operationId, taskPolicy, reasonCode, attempts, now, knownCost, usageKnown ? "known" : "unknown");
+        return { status: "no_result", operationId, reasonCode };
+      }
       return { status: "succeeded", operationId, output, usageState: usageKnown ? "known" : "unknown" };
     }
     this.finishNoResult(organizationId, operationId, taskPolicy, "no_valid_result", attempts, now, knownCost, usageKnown ? "known" : "unknown");
@@ -523,8 +553,13 @@ export class AiGateway {
   queuedTasks(organizationId: number, limit = 100): AiQueuedTask[] {
     if (!Number.isSafeInteger(organizationId) || organizationId < 1) throw new AiAuthorizationError("Invalid queue organization.");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new AiAuthorizationError("Invalid queue page size.");
-    return this.db.prepare(`SELECT * FROM ai_task_queue WHERE organization_id=? AND status IN ('queued','running','needs_review')
+    const rows = this.db.prepare(`SELECT * FROM ai_task_queue WHERE organization_id=? AND status IN ('queued','running','needs_review')
       ORDER BY id LIMIT ?`).all(organizationId, limit) as AiQueuedTask[];
+    const blockedReason = !this.isEnabled() ? "ai_disabled"
+      : this.isWorkspacePaused(organizationId) ? "workspace_ai_paused" : null;
+    return blockedReason
+      ? rows.map((row) => row.status === "queued" ? { ...row, reason_code: blockedReason } : row)
+      : rows;
   }
 
   /** Mark old in-flight tasks uncertain after a restart; never replay them blindly. */
@@ -883,15 +918,20 @@ export class AiGateway {
   }
 
   private finishSuccess(organizationId: number, operationId: string, taskPolicy: ApprovedTaskPolicy,
-    knownCost: number | null, usageKnown: boolean, now: Date): void {
+    knownCost: number | null, usageKnown: boolean, now: Date, persistOutput?: () => void): void {
     this.db.transaction(() => {
+      // Durable task artifacts (for example an approval-only reply draft) are
+      // written before settlement in this same immediate transaction. A crash
+      // before COMMIT leaves neither artifact nor net charge.
+      persistOutput?.();
       this.credits.settle({ organizationId, operationId, credits: taskPolicy.customerCredits, currency: taskPolicy.customerCreditCurrency });
       this.db.prepare(`UPDATE ai_operations SET status='succeeded',usage_state=?,actual_cost_minor=?,cost_currency=?,completed_at=?
         WHERE operation_id=? AND organization_id=?`).run(usageKnown ? "known" : "unknown", knownCost, knownCost === null ? null : taskPolicy.providerCurrency,
           now.toISOString(), operationId, organizationId);
       this.db.prepare(`UPDATE ai_provider_budget_reservations SET status=?,actual_cost_minor=?,request_units=0,reserved_output_tokens=0,settled_at=? WHERE operation_id=?`)
         .run(knownCost === null ? "unknown" : "settled", knownCost, now.toISOString(), operationId);
-      this.db.prepare(`UPDATE ai_task_queue SET status='completed',reason_code='succeeded',updated_at=? WHERE operation_id=?`)
+      this.db.prepare(`UPDATE ai_task_queue SET status='completed',reason_code='succeeded',lease_owner=NULL,lease_until=NULL,
+        last_error_code=NULL,updated_at=? WHERE operation_id=?`)
         .run(now.toISOString(), operationId);
       this.db.prepare(`DELETE FROM ai_deferred_inputs WHERE job_id IN
         (SELECT id FROM ai_task_queue WHERE operation_id=?)`).run(operationId);
