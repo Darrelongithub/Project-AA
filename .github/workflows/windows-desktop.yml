@@ -172,6 +172,24 @@ jobs:
       - name: Packaged smoke — sign-in page, sign-in, second-account isolation (screenshots)
         shell: pwsh
         run: |
+          # Processes started in an earlier step may not survive on the
+          # runner; restart the backend in THIS step against the same
+          # seeded database if it is no longer answering.
+          $healthy = $false
+          try { $healthy = [bool](Invoke-RestMethod http://127.0.0.1:18080/healthz -TimeoutSec 3).ok } catch { $healthy = $false }
+          if (-not $healthy) {
+            Write-Output "::warning::local backend not healthy at smoke time; restarting it in this step"
+            $env:DB_PATH = "$env:RUNNER_TEMP\ars-ui-proof.sqlite3"
+            $env:PORT = "18080"
+            $env:MODE = "mock"
+            $env:LOG_TO_FILE = "0"
+            $proc = Start-Process node -ArgumentList "node_modules/tsx/dist/cli.mjs", "src/cli/serve.ts" -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\ars-backend2.log" -RedirectStandardError "$env:RUNNER_TEMP\ars-backend2.err.log"
+            $proc.Id | Out-File "$env:RUNNER_TEMP\ars-backend.pid" -Force
+            foreach ($i in 1..60) {
+              try { if ((Invoke-RestMethod http://127.0.0.1:18080/healthz -TimeoutSec 2).ok) { $healthy = $true; break } } catch { Start-Sleep -Seconds 1 }
+            }
+          }
+          if (-not $healthy) { throw "local backend unhealthy at smoke time (see ars-backend logs in artefacts)" }
           Invoke-RestMethod http://127.0.0.1:18080/healthz | ConvertTo-Json
           $pkg = Get-AppxPackage | Where-Object { $_.Name -eq "LOCALPROOF.ARSAutomatedReplySystem" } | Select-Object -First 1
           $exe = Join-Path $pkg.InstallLocation "ars-desktop.exe"
