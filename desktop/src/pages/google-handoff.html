@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>ARS — continue in your browser</title>
+<style>
+  body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#100c18;color:#f3eef8;display:grid;place-items:center;min-height:100vh}
+  .card{background:#1b1428;border:1px solid #3b2a5e;border-radius:16px;max-width:520px;padding:32px;margin:24px}
+  h1{font-size:22px;margin:0 0 12px} p,li{line-height:1.55;color:#cfc4de}
+  .btn{background:#7147aa;color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;cursor:pointer;margin:6px 6px 0 0}
+  .btn.ghost{background:transparent;border:1px solid #7147aa;color:#d9c8f5}
+  .small{font-size:13px;color:#9d8fb5}
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>Google sign-in continues in your browser</h1>
+  <p>For your protection, Google only allows its sign-in pages in a full web browser, so ARS opened it there. This desktop window has not been signed in by that step.</p>
+  <p><b>To use ARS on this computer today:</b> go back below and sign in with your ARS username and password.</p>
+  <p><b>If you were connecting a Gmail mailbox</b> (Settings → Connections): finish in the browser — including signing in to ARS in the browser if asked — then return here and press Reload. The mailbox connection is stored on the ARS service, so it will appear in this window too.</p>
+  <p>
+    <button class="btn" id="back">Back to ARS sign-in</button>
+    <button class="btn ghost" id="retry">Reload</button>
+  </p>
+  <p class="small">ARS never asks you to type a Google password anywhere except Google's own page in your browser.</p>
+</main>
+<script>
+  document.getElementById('back').addEventListener('click', () => window.arsDesktop.backToSignIn());
+  document.getElementById('retry').addEventListener('click', () => window.arsDesktop.retry());
+</script>
+</body>
+</html>

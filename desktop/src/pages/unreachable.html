@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>ARS — service unreachable</title>
+<style>
+  body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#100c18;color:#f3eef8;display:grid;place-items:center;min-height:100vh}
+  .card{background:#1b1428;border:1px solid #3b2a5e;border-radius:16px;max-width:520px;padding:32px;margin:24px}
+  h1{font-size:22px;margin:0 0 12px} p{line-height:1.55;color:#cfc4de}
+  .btn{background:#7147aa;color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;cursor:pointer;margin:6px 6px 0 0}
+  .btn.ghost{background:transparent;border:1px solid #7147aa;color:#d9c8f5}
+  label{display:block;margin:20px 0 6px;color:#cfc4de} input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #3b2a5e;background:#100c18;color:#f3eef8}
+  .small{font-size:13px;color:#9d8fb5} .err{color:#ffb4ab}
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>The ARS service could not be reached</h1>
+  <p id="reason">The ARS service could not be reached. Check the backend address and your connection, then try again.</p>
+  <p class="small">Nothing is wrong with your work — your cases and mail stay on the ARS service. This window simply cannot connect to it right now.</p>
+  <p>
+    <button class="btn" id="retry">Try again</button>
+    <button class="btn ghost" id="browser">Open in my browser instead</button>
+  </p>
+  <label for="backend">Backend address (only change this if whoever runs ARS told you a new address)</label>
+  <input id="backend" type="text" autocomplete="off" spellcheck="false">
+  <p><button class="btn ghost" id="save">Save address and reconnect</button></p>
+  <p class="err" id="saveError"></p>
+  <p class="small" id="meta"></p>
+</main>
+<script>
+  const params = new URLSearchParams(location.search);
+  if (params.get('reason')) document.getElementById('reason').textContent = params.get('reason');
+  document.getElementById('backend').value = params.get('backend') || '';
+  document.getElementById('meta').textContent = 'Attempted address: ' + (params.get('backend') || 'not set') + (params.get('detail') ? ' · ' + params.get('detail') : '');
+  document.getElementById('retry').addEventListener('click', () => window.arsDesktop.retry());
+  document.getElementById('browser').addEventListener('click', () => window.arsDesktop.openInBrowser());
+  document.getElementById('save').addEventListener('click', async () => {
+    const res = await window.arsDesktop.saveBackend(document.getElementById('backend').value);
+    if (res && !res.ok) document.getElementById('saveError').textContent = res.reason || 'That address could not be saved.';
+  });
+</script>
+</body>
+</html>

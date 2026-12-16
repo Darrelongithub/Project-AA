@@ -1,0 +1,212 @@
+# ARS Windows desktop shell — build + MSIX + sideload smoke (additive).
+#
+# Cost gate: this repository is PUBLIC, and GitHub's billing docs state
+# that standard GitHub-hosted runners in public repositories are free and
+# do not consume the included compute allowance:
+#   https://docs.github.com/en/billing/concepts/product-billing/github-actions
+#   ("The following usage remains free independently ... Standard
+#     GitHub-hosted runners in public repositories.")
+# Only the standard 2-core windows-latest runner is used (no larger
+# runners, which WOULD be billed even for public repos). Triggers are
+# path-limited so unrelated changes never spend Windows minutes. If this
+# repo ever becomes private, re-check the allowance before merging
+# workflow changes — see docs/windows-desktop.md (§ CI cost gate).
+#
+# Artefacts produced here carry PLACEHOLDER identity and are labelled
+# NOT FOR STORE SUBMISSION (desktop/identity.config.json). Nothing in
+# this workflow submits anything to the Microsoft Store or Partner Center.
+name: Windows desktop (MSIX, local-proof)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/windows-desktop.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-msix:
+    name: build shell + unsigned MSIX (Store-shaped, placeholder identity)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      ARS_MSIX_NO_SIGN: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.13"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install (desktop)
+        run: npm ci --no-audit --no-fund
+
+      - name: Identity gate (placeholder vs verified)
+        run: node scripts/check-identity.mjs
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests (config / navigation policy / manifest)
+        run: npm test
+
+      - name: Build unsigned MSIX (winapp pack, no certificate)
+        run: node scripts/package-msix.mjs
+
+      - name: Verify MSIX manifest against identity config
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem release/msix/*.msix | Select-Object -First 1
+          if (-not $msix) { throw "no .msix produced" }
+          pwsh -File scripts/windows/verify-msix.ps1 -MsixPath $msix.FullName -Out release/msix/verify.json
+          Get-FileHash $msix.FullName -Algorithm SHA256
+          Get-Item $msix.FullName | Select-Object Name, Length
+
+      - name: Upload MSIX artefact (NOT FOR STORE SUBMISSION)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ars-msix-local-proof-${{ github.sha }}
+          path: |
+            desktop/release/msix/
+            desktop/build/Package.appxmanifest
+          retention-days: 14
+          if-no-files-found: error
+
+  sideload-smoke:
+    name: sideload install / launch / upgrade / uninstall (self-signed, local proof)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.13"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install (desktop)
+        run: npm ci --no-audit --no-fund
+
+      - name: Sideload proof (cert, install, launch, upgrade, uninstall)
+        shell: pwsh
+        run: pwsh -File scripts/windows/sideload-smoke.ps1 -WorkDir "$env:RUNNER_TEMP\ars-sideload-proof"
+
+      - name: Upload sideload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ars-sideload-smoke-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/ars-sideload-proof/
+          retention-days: 14
+          if-no-files-found: warn
+
+  ui-proof:
+    name: packaged launch / sign-in / dashboard screenshots vs LOCAL backend
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      ARS_PROOF_BASE: http://127.0.0.1:18080
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.13"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Install (web app + desktop)
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix desktop ci --no-audit --no-fund
+
+      - name: Start LOCAL backend (mock, throwaway DB) and seed synthetic accounts
+        shell: pwsh
+        run: |
+          $env:DB_PATH = "$env:RUNNER_TEMP\ars-ui-proof.sqlite3"
+          $env:PORT = "18080"
+          $env:MODE = "mock"
+          $env:LOG_TO_FILE = "0"
+          $proc = Start-Process node -ArgumentList "node_modules/tsx/dist/cli.mjs", "src/cli/serve.ts" -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\ars-backend.log" -RedirectStandardError "$env:RUNNER_TEMP\ars-backend.err.log"
+          $proc.Id | Out-File "$env:RUNNER_TEMP\ars-backend.pid"
+          $ok = $false
+          foreach ($i in 1..60) {
+            try { $r = Invoke-RestMethod http://127.0.0.1:18080/healthz -TimeoutSec 2; if ($r.ok) { $ok = $true; break } } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $ok) { Get-Content "$env:RUNNER_TEMP\ars-backend.log" -Tail 50; throw "local backend never became healthy" }
+          node desktop/scripts/seed-local-backend.mjs
+
+      - name: Build + install signed local-proof MSIX
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          node scripts/generate-manifest.mjs
+          npx.cmd winapp cert generate --manifest build/Package.appxmanifest --output "$env:RUNNER_TEMP\devcert.pfx" --password password --if-exists overwrite
+          npx.cmd winapp cert install "$env:RUNNER_TEMP\devcert.pfx"
+          $env:ARS_CERT_FILE = "$env:RUNNER_TEMP\devcert.pfx"
+          $env:ARS_CERT_PASSWORD = "password"
+          node scripts/package-msix.mjs
+          $msix = Get-ChildItem release/msix/*.msix | Select-Object -First 1
+          Add-AppxPackage -Path $msix.FullName
+          Get-AppxPackage | Where-Object { $_.Name -eq "LOCALPROOF.ARSAutomatedReplySystem" } | Select-Object Name, Version, PackageFullName
+
+      - name: Packaged smoke — sign-in page, sign-in, second-account isolation (screenshots)
+        shell: pwsh
+        run: |
+          $pkg = Get-AppxPackage | Where-Object { $_.Name -eq "LOCALPROOF.ARSAutomatedReplySystem" } | Select-Object -First 1
+          $exe = Join-Path $pkg.InstallLocation "ars-desktop.exe"
+          $outDir = "$env:RUNNER_TEMP\ars-ui-proof"
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          $env:ARS_BACKEND_URL = "http://127.0.0.1:18080"
+          $env:ARS_SMOKE_USER = "proof.admin"
+          $env:ARS_SMOKE_PASS = "Local" + "Proof-A1-pass"
+          $env:ARS_SMOKE_EXPECT = "Proof Admin"
+          $env:ARS_SMOKE_USER2 = "proof.second"
+          $env:ARS_SMOKE_PASS2 = "Local" + "Proof-B2-pass"
+          $env:ARS_SMOKE_EXPECT2 = "Second Person"
+          $env:ARS_SMOKE_OUT = "$outDir\smoke-login-page.json"
+          $env:ARS_SMOKE_SHOT = "$outDir\signin.png"
+          $p1 = Start-Process $exe -ArgumentList "--ars-smoke=login-page" -Wait -PassThru -WindowStyle Hidden
+          Write-Output "login-page exit=$($p1.ExitCode)"; Get-Content $env:ARS_SMOKE_OUT
+          $env:ARS_SMOKE_OUT = "$outDir\smoke-signin-isolation.json"
+          $env:ARS_SMOKE_SHOT = "$outDir\dashboard-account-a.png"
+          $p2 = Start-Process $exe -ArgumentList "--ars-smoke=signin-isolation" -Wait -PassThru -WindowStyle Hidden
+          Write-Output "signin-isolation exit=$($p2.ExitCode)"; Get-Content $env:ARS_SMOKE_OUT
+          if ($p1.ExitCode -ne 0 -or $p2.ExitCode -ne 0) { throw "packaged UI smoke failed (see JSON artefacts)" }
+
+      - name: Uninstall + stop backend
+        if: always()
+        shell: pwsh
+        run: |
+          Get-AppxPackage | Where-Object { $_.Name -eq "LOCALPROOF.ARSAutomatedReplySystem" } | Remove-AppxPackage
+          if (Test-Path "$env:RUNNER_TEMP\ars-backend.pid") { Stop-Process -Id (Get-Content "$env:RUNNER_TEMP\ars-backend.pid") -ErrorAction SilentlyContinue }
+
+      - name: Upload UI proof (screenshots + smoke JSON, LOCAL PROOF)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ars-ui-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/ars-ui-proof/
+            ${{ runner.temp }}/ars-backend.log
+          retention-days: 14
+          if-no-files-found: warn
