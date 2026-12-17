@@ -8,7 +8,7 @@ import { configureTestOrganization } from "./helpers";
 import { hashPassword } from "../src/util/password";
 import { authMiddleware } from "../src/web/auth";
 import { mountBillingRoutes } from "../src/web/billing-routes";
-import { PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN } from "../src/billing/plans";
+import { BILLING_TRIAL_TERMS_VERSION, KES20000_BILLING_TERMS_VERSIONS, LEGACY_BILLING_TERMS_VERSIONS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, USD155_TAX_DISCLOSURE_TEXT } from "../src/billing/plans";
 
 let server: Server | undefined;
 let db: ReturnType<typeof openDb> | undefined;
@@ -50,19 +50,57 @@ describe("billing recovery and access routes", () => {
     const recovery = await fetch(`${base}/billing`, { headers: { cookie } });
     expect(recovery.status).toBe(200);
     const html = await recovery.text();
-    // Current plan copy is explicit USD: "USD 155 / month", never a bare "$155".
+    // Current plan copy is explicit USD: "USD 155 / month". The D4 sentence
+    // uses the approved "US$155" form; no standalone dollar price is rendered.
     expect(html).toContain("USD 155 / month");
     expect(html).toContain(PLAN_PRICE_MONTHLY_LABEL);
+    expect(html).toContain(USD155_TAX_DISCLOSURE_TEXT);
     expect(html).toContain("authorize USD 155 monthly charges");
     expect(PLAN_PRICE_LABEL).toBe("USD 155");
     expect(SUBSCRIPTION_PLAN.monthlyPriceMinor).toBe(15_500);
     expect(SUBSCRIPTION_PLAN.currency).toBe("USD");
-    expect(html).not.toContain("$155");
+    expect(html).not.toMatch(/(?<!US)\$155/);
     expect(html).not.toContain("KES 7,500");
     expect(html).not.toContain("KES 20,000 / month");
     expect(html).toContain("card required");
     expect(html).toContain("class=\"workspace preferences\"");
     expect(html).toContain("href=\"/billing\"");
+  });
+
+  it("shows the D4 disclosure for USD terms and keeps grandfathered plan and next-charge copy in KES", async () => {
+    const { base, cookie, repo } = await boot("off");
+    const billing = new BillingRepository(repo.db);
+    billing.ensure(1);
+    const periodStart = new Date(Date.now() - 86_400_000).toISOString();
+    const periodEnd = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const setTerms = (version: string) => repo.db.prepare(`UPDATE billing_subscriptions
+      SET status='active', consent_version=?, current_period_verified=1,
+          current_period_start=?, current_period_end=?, card_auth_reusable=1,
+          card_brand='Visa', card_last4='4242'
+      WHERE organization_id=1`).run(version, periodStart, periodEnd);
+    const page = async () => (await fetch(`${base}/billing`, { headers: { cookie } })).text();
+
+    setTerms(BILLING_TRIAL_TERMS_VERSION);
+    const usdHtml = await page();
+    expect(usdHtml).toContain(USD155_TAX_DISCLOSURE_TEXT);
+    expect(usdHtml).toContain("<b>USD 155 / month</b>");
+    expect(usdHtml).toContain("Next USD 155 charge is due");
+
+    const legacyContexts = [
+      ...LEGACY_BILLING_TERMS_VERSIONS.map((version) => ({ version, price: "KES 7,500" })),
+      ...KES20000_BILLING_TERMS_VERSIONS.map((version) => ({ version, price: "KES 20,000" })),
+    ];
+    for (const { version, price } of legacyContexts) {
+      setTerms(version);
+      const legacyHtml = await page();
+      expect(legacyHtml).not.toContain(USD155_TAX_DISCLOSURE_TEXT);
+      expect(legacyHtml).toContain(`<b>${price} / month</b>`);
+      expect(legacyHtml).toContain(`Next ${price} charge is due`);
+      expect(legacyHtml).not.toContain("USD 155 / month");
+      expect(legacyHtml).not.toContain("Next USD 155 charge is due");
+    }
+    // The optional card-update checkbox describes a new USD checkout; the
+    // persisted legacy plan and its scheduled next charge remain KES-labelled.
   });
 
   it("keeps billing details and navigation private to administrators", async () => {

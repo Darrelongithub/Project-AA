@@ -3,7 +3,7 @@ import { mountTopupRoutes, topupHistory } from "./credit-usage";
 import { BillingRepository } from "../db/billing";
 import type { Repo } from "../db/repo";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
-import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, cardVerificationLabel, formatPlanLimit, minorAmountLabel, planUsageState, type PlanLimitKey } from "../billing/plans";
+import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN, USD155_TAX_DISCLOSURE_TEXT, cardVerificationLabel, formatPlanLimit, minorAmountLabel, monthlyChargeForTerms, planUsageState, type MonthlyTermsCharge, type PlanLimitKey } from "../billing/plans";
 import { getPlanUsage } from "../billing/usage";
 import { configuredProcessingAllowanceTerms, processingUsage } from "../billing/processing";
 import { usageMonth } from "../billing/credit-terms";
@@ -22,6 +22,23 @@ const escapeHtml = (value: unknown): string => String(value ?? "").replace(/[&<>
 function noStore(res: Response): void {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
   res.setHeader("Pragma", "no-cache");
+}
+
+function monthlyTermsForBillingRow(row: { consent_version: string | null; status: string }): MonthlyTermsCharge | null {
+  if (row.consent_version) {
+    try {
+      return monthlyChargeForTerms(row.consent_version);
+    } catch {
+      // Unknown terms fail closed: never render a current USD price for an
+      // unrecognized persisted consent version.
+      return null;
+    }
+  }
+  // A fresh card-required row has not consented yet; its first checkout uses
+  // the current plan. Other missing-version records have no safe price claim.
+  return row.status === "card_required"
+    ? { amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: SUBSCRIPTION_PLAN.currency }
+    : null;
 }
 
 export function mountBillingRoutes(app: Express, repo: Repo): void {
@@ -187,6 +204,14 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       return res.status(403).type("html").send(render(req, "Administrator access required", content));
     }
     const row = billing.get(organizationId(req)) ?? billing.ensure(organizationId(req));
+    const monthlyTerms = monthlyTermsForBillingRow(row);
+    const monthlyAmountLabel = monthlyTerms ? minorAmountLabel(monthlyTerms.currency, monthlyTerms.amountMinor) : null;
+    const monthlyPriceLabel = monthlyAmountLabel ? `${monthlyAmountLabel} / month` : "Billing terms unavailable";
+    const isUsd155Context = monthlyTerms?.currency === SUBSCRIPTION_PLAN.currency &&
+      monthlyTerms.amountMinor === SUBSCRIPTION_PLAN.monthlyPriceMinor;
+    const usd155DisclosureHtml = isUsd155Context
+      ? `<p class="small muted billing-tax-disclosure">${escapeHtml(USD155_TAX_DISCLOSURE_TEXT)}</p>`
+      : "";
     const isAdmin = req.staff?.role === "admin";
     const payments = isAdmin ? billing.listPayments(organizationId(req)) : [];
     const latestSetupPayment = payments.find((payment) => payment.kind === "card_setup");
@@ -327,11 +352,15 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       : row.cancel_at_period_end
         ? "No future renewal scheduled"
         : trialActive
-          ? `First charge: ${escapeHtml(PLAN_PRICE_LABEL)} on ${escapeHtml(trialEnd)} unless you cancel before then`
+          ? monthlyAmountLabel
+            ? `First charge: ${escapeHtml(monthlyAmountLabel)} on ${escapeHtml(trialEnd)} unless you cancel before then`
+            : "Billing terms unavailable · contact support"
           : paidActive && !row.card_auth_reusable
             ? `Paid through ${escapeHtml(paidThrough)} · add a reusable card before the next charge`
             : paidActive
-              ? `Next ${escapeHtml(PLAN_PRICE_LABEL)} charge is due ${escapeHtml(paidThrough)} unless you cancel before renewal`
+              ? monthlyAmountLabel
+                ? `Next ${escapeHtml(monthlyAmountLabel)} charge is due ${escapeHtml(paidThrough)} unless you cancel before renewal`
+                : "Billing terms unavailable · contact support"
               : row.status === "payment_failed"
                 ? "Payment failed · resolve billing to restore access"
                 : "No subscription payment is currently verified";
@@ -342,7 +371,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
         <div class="card-head"><h2>Subscription overview</h2><span class="badge ${access.decision === "full_access" ? "b-green" : "b-orange"}">${escapeHtml(accessText)}</span></div>
         <div class="billing-card-body">
           <div class="billing-summary-grid">
-            <div><span>Plan</span><b>${escapeHtml(PLAN_PRICE_MONTHLY_LABEL)}</b></div>
+            <div class="billing-plan-price"><span>Plan</span><b>${escapeHtml(monthlyPriceLabel)}</b>${usd155DisclosureHtml}</div>
             <div><span>Trial ends</span><b>${escapeHtml(trialEnd)}</b></div>
             <div><span>Paid through</span><b>${escapeHtml(paidThrough)}</b></div>
             <div><span>Next billing</span><b>${nextPayment}</b></div>
@@ -359,7 +388,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     </div>
     <style>
       .billing-page{max-width:1120px}.billing-heading{display:flex;align-items:center;justify-content:space-between;gap:20px;margin:0 0 22px}.billing-heading h1{margin:4px 0}.billing-heading .sub{margin:0;color:var(--muted)}.billing-heading .eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--muted)}
-      .billing-card-body{padding:20px 24px 24px}.billing-summary .billing-card-body{padding-top:12px}.billing-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px}.billing-summary-grid>div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 0;border-bottom:1px solid var(--line2)}.billing-summary-grid span{color:var(--muted);font-size:13px}.billing-summary-grid b{text-align:right;font-size:13px}.billing-retention{margin:18px 0 0}.billing-error{color:var(--red)}.plan-usage .billing-card-body{padding-top:12px}.plan-usage-row{display:grid;grid-template-columns:minmax(220px,1fr) minmax(120px,1.5fr);gap:16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line2)}.plan-usage-row>div{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.plan-usage-row b{font-size:13px}.plan-usage-row span:not(.badge){color:var(--muted);font-size:13px}.plan-usage-row progress{width:100%;height:8px;accent-color:var(--plum-mid)}
+      .billing-card-body{padding:20px 24px 24px}.billing-summary .billing-card-body{padding-top:12px}.billing-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 28px}.billing-summary-grid>div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 0;border-bottom:1px solid var(--line2)}.billing-summary-grid span{color:var(--muted);font-size:13px}.billing-summary-grid b{text-align:right;font-size:13px}.billing-summary-grid>.billing-plan-price{display:grid;grid-template-columns:1fr auto;gap:5px 12px;align-items:baseline}.billing-plan-price .billing-tax-disclosure{grid-column:1/-1;margin:0;text-align:left;line-height:1.55}.billing-retention{margin:18px 0 0}.billing-error{color:var(--red)}.plan-usage .billing-card-body{padding-top:12px}.plan-usage-row{display:grid;grid-template-columns:minmax(220px,1fr) minmax(120px,1.5fr);gap:16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line2)}.plan-usage-row>div{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.plan-usage-row b{font-size:13px}.plan-usage-row span:not(.badge){color:var(--muted);font-size:13px}.plan-usage-row progress{width:100%;height:8px;accent-color:var(--plum-mid)}
       .billing-callout{display:grid;gap:4px;padding:14px 16px;margin:16px 0;border:1px solid var(--orange-line);border-left:3px solid var(--orange);border-radius:10px;background:var(--orange-bg);font-size:13px;line-height:1.55}.billing-callout b{color:var(--ink)}.billing-callout span{color:var(--muted)}.billing-form{max-width:700px}.billing-form label:not(.billing-consent){max-width:480px}.billing-consent{display:flex;align-items:flex-start;gap:10px;margin:16px 0;color:var(--ink);font-weight:500;line-height:1.55}.billing-consent input{width:auto;margin:4px 0 0;flex:none}.billing-inline-form{margin-top:18px}.billing-history .billing-table-scroll{overflow-x:auto}.billing-reference{font-size:11px;max-width:190px;overflow-wrap:anywhere}.billing-refund-state{margin-top:5px}.billing-flash{margin:0 0 18px}.billing-flash-success{border-left-color:var(--green)!important}.billing-flash-warning{border-left-color:var(--orange)!important}
       @media(max-width:700px){.billing-heading{align-items:flex-start}.billing-summary-grid{grid-template-columns:1fr}.billing-summary-grid>div{align-items:flex-start}.billing-summary-grid b{max-width:58%}.billing-card-body{padding:18px}.billing-history .card-head{align-items:flex-start;flex-direction:column}.billing-history th,.billing-history td{white-space:nowrap}}
     </style>`;

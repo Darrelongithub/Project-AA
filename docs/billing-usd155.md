@@ -20,8 +20,10 @@ change flips an enablement flag, contacts Paystack, or accesses a Paystack accou
   versions continue to reconcile in KES at the consented amount. Unknown terms
   versions fail closed (no silent repricing).
 - Mailbox allowances, usage limits, and `SUBSCRIPTION_PLAN.limits` values are
-  unchanged by this note. Tax treatment is **not decided** by this change and no
-  tax wording is created here. The AI credit/top-up KES policy is unchanged.
+  unchanged by this note. This change adds only the owner-approved generic
+  consumer disclosure; it makes no assertion about whether tax applies, any tax
+  treatment, or any registration status. Kenyan tax confirmation remains a
+  required pre-live gate below. The AI credit/top-up KES policy is unchanged.
 - This note supersedes the price stated in `src/billing/plans.ts` comments dated
   2026-12-15. Historical documents (blueprints, hunt reports, receipts) are not
   rewritten; this file is the dated current-facing pointer.
@@ -71,6 +73,12 @@ enable anything. Before the first live USD checkout:
    card → verify → webhook) and one `charge_authorization` USD renewal against a
    stored test authorization, then confirm the USD payout entry appears in the
    dashboard. Only after this passes should live keys be considered.
+5. **Kenyan tax confirmation — REQUIRED before live payments** — the owner must
+   confirm whether any tax applies to this subscription and what amount and
+   handling must be disclosed, with an appropriate tax adviser or authority.
+   The owner-approved consumer wording is a disclosure commitment only; this PR
+   does not determine tax applicability, tax treatment, or registration status.
+   Do not enable live payments until this confirmation is complete.
 
 Remaining gate items belong to the owner; this PR performs none of them.
 
@@ -122,7 +130,8 @@ Remaining gate items belong to the owner; this PR performs none of them.
 - No live Paystack calls, no Paystack dashboard/account actions, no secrets.
 - No enablement flag flips; `BILLING_ENFORCEMENT` and AI top-up flags untouched.
 - No DB migration (terms versions are already-persisted strings).
-- No limit, allowance, mailbox, or tax changes; AI credits remain KES.
+- No limit, allowance, mailbox, or tax treatment changes; this PR adds only the
+  generic consumer disclosure wording, and AI credits remain KES.
 - **Rollback:** reverting the PR restores the KES plan lookup; already-issued
   `usd155-*` checkout intents would then **fail closed** against the KES plan
   (their USD intents can no longer be verified) and must be re-issued or
