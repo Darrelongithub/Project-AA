@@ -348,6 +348,8 @@ export interface DeadLetter {
   dead: number;
   created_at: string;
   updated_at: string;
+  resolved_at?: string | null;
+  hold?: number;
 }
 
 export interface DerivedFlag {

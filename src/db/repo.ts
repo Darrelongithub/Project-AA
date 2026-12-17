@@ -2712,12 +2712,12 @@ export class Repo {
   private synchronizeMailboxBillingMirror(organizationId: number): void {
     const row = this.db.prepare(`SELECT address, client_id, client_secret, refresh_token, lifecycle_state FROM organization_mail_connections WHERE organization_id=?`)
       .get(organizationId) as { address: string; client_id: string; client_secret: string; refresh_token: string; lifecycle_state: string } | undefined;
-    this.db.prepare("UPDATE organization_mailbox_connections SET active=0 WHERE organization_id=?").run(organizationId);
+    this.db.prepare("UPDATE organization_mailbox_connections SET active=0, disconnected_at=COALESCE(disconnected_at, datetime('now')) WHERE organization_id=? AND active=1").run(organizationId);
     if (!row || row.lifecycle_state !== "connected" || !row.address.trim() || !row.client_id.trim()
       || !(row.client_secret.trim() || process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim())
       || !row.refresh_token.trim()) return;
-    this.db.prepare(`INSERT INTO organization_mailbox_connections (organization_id,mailbox_address,active)
-      VALUES (?,?,1) ON CONFLICT(organization_id,mailbox_address) DO UPDATE SET active=1, connected_at=datetime('now')`)
+    this.db.prepare(`INSERT INTO organization_mailbox_connections (organization_id,mailbox_address,active,connected_at,disconnected_at)
+      VALUES (?,?,1,datetime('now'),NULL) ON CONFLICT(organization_id,mailbox_address) DO UPDATE SET active=1, connected_at=datetime('now'), disconnected_at=NULL`)
       .run(organizationId, row.address.trim().toLowerCase());
   }
 
@@ -4526,6 +4526,144 @@ export class Repo {
     tx();
   }
 
+  /**
+   * Purge audit_log rows strictly older than cutoffIso (D2 retention).
+   * Demo-realm rows are excluded unless realm is undefined (all realms).
+   * Billing audit events (billing_audit_events) are never touched.
+   */
+  purgeDueAuditLogs(cutoffIso: string, realm?: number, dryRun = false): number {
+    const rows = (realm === 0
+      ? this.db.prepare(`SELECT al.id, al.at FROM audit_log al
+          LEFT JOIN applicants a ON a.id = al.applicant_id
+          WHERE al.applicant_id IS NULL OR COALESCE(a.demo, 0) = 0`).all()
+      : this.db.prepare("SELECT id, at FROM audit_log").all()
+    ) as Array<{ id: number; at: string }>;
+
+    const dueIds: number[] = [];
+    for (const r of rows) {
+      if (retentionDue(r.at, cutoffIso)) {
+        dueIds.push(r.id);
+      }
+    }
+
+    if (dryRun || dueIds.length === 0) return dueIds.length;
+
+    return this.db.transaction(() => {
+      const stmt = this.db.prepare("DELETE FROM audit_log WHERE id = ?");
+      let deleted = 0;
+      for (const id of dueIds) {
+        deleted += stmt.run(id).changes;
+      }
+      return deleted;
+    }).immediate();
+  }
+
+  /**
+   * Purge completed processed_emails rows for organizations whose mailbox has been
+   * disconnected for strictly more than 90 days (D2 retention).
+   * In-flight claims (completed_at IS NULL) and active connections are never purged.
+   * intake_processing_usage and organization_mail_connection_claims are never touched.
+   */
+  purgeDueProcessedEmails(cutoffIso: string, dryRun = false): number {
+    const orgRows = this.db.prepare(`SELECT DISTINCT organization_id FROM processed_emails
+      UNION SELECT DISTINCT organization_id FROM organization_mailbox_connections`).all() as Array<{ organization_id: number }>;
+
+    let totalPurged = 0;
+    for (const { organization_id } of orgRows) {
+      const activeMailbox = this.db.prepare(
+        "SELECT 1 FROM organization_mailbox_connections WHERE organization_id = ? AND active = 1 LIMIT 1"
+      ).get(organization_id);
+      if (activeMailbox) continue;
+
+      const connectedMail = this.db.prepare(
+        "SELECT 1 FROM organization_mail_connections WHERE organization_id = ? AND lifecycle_state = 'connected' LIMIT 1"
+      ).get(organization_id);
+      if (connectedMail) continue;
+
+      const mailboxRows = this.db.prepare(
+        "SELECT active, disconnected_at FROM organization_mailbox_connections WHERE organization_id = ?"
+      ).all(organization_id) as Array<{ active: number; disconnected_at: string | null }>;
+
+      if (mailboxRows.length === 0) {
+        const mailConn = this.db.prepare(
+          "SELECT lifecycle_state, updated_at FROM organization_mail_connections WHERE organization_id = ?"
+        ).get(organization_id) as { lifecycle_state: string; updated_at: string } | undefined;
+        if (!mailConn || mailConn.lifecycle_state !== "disconnected") continue;
+        if (!retentionDue(mailConn.updated_at, cutoffIso)) continue;
+      } else {
+        if (mailboxRows.some((m) => m.active === 1)) continue;
+        let maxDisconnectedAt: string | null = null;
+        let hasInvalid = false;
+        for (const m of mailboxRows) {
+          if (!m.disconnected_at) {
+            hasInvalid = true;
+            break;
+          }
+          if (!maxDisconnectedAt || m.disconnected_at > maxDisconnectedAt) {
+            maxDisconnectedAt = m.disconnected_at;
+          }
+        }
+        if (hasInvalid || !maxDisconnectedAt) continue;
+        if (!retentionDue(maxDisconnectedAt, cutoffIso)) continue;
+      }
+
+      if (dryRun) {
+        const count = (this.db.prepare(
+          "SELECT COUNT(*) AS n FROM processed_emails WHERE organization_id = ? AND completed_at IS NOT NULL"
+        ).get(organization_id) as { n: number }).n;
+        totalPurged += count;
+      } else {
+        const result = this.db.transaction(() => {
+          return this.db.prepare(
+            "DELETE FROM processed_emails WHERE organization_id = ? AND completed_at IS NOT NULL"
+          ).run(organization_id).changes;
+        }).immediate();
+        totalPurged += result;
+      }
+    }
+    return totalPurged;
+  }
+
+  /**
+   * Purge dead_letters metadata (D2 retention):
+   * - 30 days after resolution (resolved_at is set and strictly older than resolvedCutoffIso)
+   * - 90 days from created_at for unresolved rows (resolved_at is null/empty and created_at strictly older than unresolvedCutoffIso)
+   * - ONLY if NOT on investigation hold (hold = 0).
+   * Demo-realm rows are excluded unless realm is undefined.
+   */
+  purgeDueDeadLetters(resolvedCutoffIso: string, unresolvedCutoffIso: string, realm?: number, dryRun = false): number {
+    const rows = (realm === 0
+      ? this.db.prepare("SELECT id, created_at, resolved_at, hold FROM dead_letters WHERE demo = 0").all()
+      : this.db.prepare("SELECT id, created_at, resolved_at, hold FROM dead_letters").all()
+    ) as Array<{ id: number; created_at: string; resolved_at: string | null; hold: number }>;
+
+    const dueIds: number[] = [];
+    for (const r of rows) {
+      if (r.hold === 1 || r.hold > 0) continue;
+
+      if (r.resolved_at) {
+        if (retentionDue(r.resolved_at, resolvedCutoffIso)) {
+          dueIds.push(r.id);
+        }
+      } else {
+        if (retentionDue(r.created_at, unresolvedCutoffIso)) {
+          dueIds.push(r.id);
+        }
+      }
+    }
+
+    if (dryRun || dueIds.length === 0) return dueIds.length;
+
+    return this.db.transaction(() => {
+      const stmt = this.db.prepare("DELETE FROM dead_letters WHERE id = ?");
+      let deleted = 0;
+      for (const id of dueIds) {
+        deleted += stmt.run(id).changes;
+      }
+      return deleted;
+    }).immediate();
+  }
+
   // ═══ Evidence rules engine (round 18) ══════════════════════════════════
 
   // ── OR-8: visibility scoping — the ONLY place scope is decided ─────────
@@ -4825,8 +4963,14 @@ export class Repo {
   /** Retry, drop, and lookup are constrained to the acting organization and realm. */
   resetDeadLetter(id: number, organizationId: number, demo = 0): void {
     const owner = this.requireOrganizationId(organizationId, "resetDeadLetter");
-    this.db.prepare(`UPDATE dead_letters SET dead=0, attempts=0, updated_at=datetime('now')
+    this.db.prepare(`UPDATE dead_letters SET dead=0, attempts=0, resolved_at=datetime('now'), updated_at=datetime('now')
       WHERE id=? AND organization_id=? AND demo=?`).run(id, owner, demo);
+  }
+
+  setDeadLetterHold(id: number, hold: boolean, organizationId: number, demo = 0): void {
+    const owner = this.requireOrganizationId(organizationId, "setDeadLetterHold");
+    this.db.prepare(`UPDATE dead_letters SET hold=?, updated_at=datetime('now')
+      WHERE id=? AND organization_id=? AND demo=?`).run(hold ? 1 : 0, id, owner, demo);
   }
 
   removeDeadLetter(id: number, organizationId: number, demo = 0): void {
