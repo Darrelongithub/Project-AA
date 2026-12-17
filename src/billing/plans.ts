@@ -31,6 +31,9 @@ export function minorAmountLabel(currency: string, amountMinor: number): string 
 export const PLAN_PRICE_LABEL = minorAmountLabel(SUBSCRIPTION_PLAN.currency, SUBSCRIPTION_PLAN.monthlyPriceMinor);
 export const PLAN_PRICE_MONTHLY_LABEL = `${PLAN_PRICE_LABEL} / month`;
 
+// Owner decision D4 (2026-12-16): exact approved consumer wording.
+export const USD155_TAX_DISCLOSURE_TEXT = "The subscription price is US$155 per month. Any applicable taxes will be clearly disclosed before payment. You will not be charged more than the total you approve at checkout.";
+
 /**
  * Billing terms versions are persisted consent: they are stored as
  * `consentVersion` on subscriptions/checkout attempts and echoed back as
