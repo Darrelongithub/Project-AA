@@ -87,25 +87,25 @@ export function recordMailboxConnection(db: Database.Database, organizationId: n
     const existing = db.prepare(`SELECT active FROM organization_mailbox_connections WHERE organization_id=? AND mailbox_address=?`)
       .get(organizationId, address) as { active: number } | undefined;
     if (existing?.active === 1) {
-      db.prepare(`UPDATE organization_mailbox_connections SET connected_at=datetime('now')
+      db.prepare(`UPDATE organization_mailbox_connections SET connected_at=datetime('now'), disconnected_at=NULL
         WHERE organization_id=? AND mailbox_address=?`).run(organizationId, address);
       return;
     }
     if (existing) {
-      db.prepare(`UPDATE organization_mailbox_connections SET active=1, connected_at=datetime('now')
+      db.prepare(`UPDATE organization_mailbox_connections SET active=1, connected_at=datetime('now'), disconnected_at=NULL
         WHERE organization_id=? AND mailbox_address=?`).run(organizationId, address);
     } else {
-      db.prepare(`INSERT INTO organization_mailbox_connections (organization_id, mailbox_address, active)
-        VALUES (?,?,1)`).run(organizationId, address);
+      db.prepare(`INSERT INTO organization_mailbox_connections (organization_id, mailbox_address, active, connected_at, disconnected_at)
+        VALUES (?,?,1,datetime('now'),NULL)`).run(organizationId, address);
     }
   }).immediate();
 }
 
 export function disconnectMailbox(db: Database.Database, organizationId: number, mailboxAddress?: string): void {
   assertOrganizationId(organizationId);
-  if (mailboxAddress?.trim()) db.prepare(`UPDATE organization_mailbox_connections SET active=0 WHERE organization_id=? AND mailbox_address=?`)
+  if (mailboxAddress?.trim()) db.prepare(`UPDATE organization_mailbox_connections SET active=0, disconnected_at=COALESCE(disconnected_at, datetime('now')) WHERE organization_id=? AND mailbox_address=?`)
     .run(organizationId, mailboxAddress.trim().toLowerCase());
-  else db.prepare(`UPDATE organization_mailbox_connections SET active=0 WHERE organization_id=?`).run(organizationId);
+  else db.prepare(`UPDATE organization_mailbox_connections SET active=0, disconnected_at=COALESCE(disconnected_at, datetime('now')) WHERE organization_id=?`).run(organizationId);
 }
 
 /**

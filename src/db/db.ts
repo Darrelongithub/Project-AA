@@ -136,6 +136,8 @@ CREATE TABLE IF NOT EXISTS dead_letters (
   dead            INTEGER NOT NULL DEFAULT 0,
   created_at      TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at     TEXT,
+  hold            INTEGER NOT NULL DEFAULT 0,
   UNIQUE (organization_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_dead_letters_workspace ON dead_letters(organization_id, demo, dead, updated_at DESC);
@@ -603,6 +605,7 @@ CREATE TABLE IF NOT EXISTS organization_mailbox_connections (
   mailbox_address TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 1,
   connected_at TEXT NOT NULL DEFAULT (datetime('now')),
+  disconnected_at TEXT,
   PRIMARY KEY (organization_id, mailbox_address)
 );
 
@@ -820,6 +823,9 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["notifications", "demo", "INTEGER NOT NULL DEFAULT 0"],
   ["dead_letters", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE SET NULL"],
   ["dead_letters", "demo", "INTEGER NOT NULL DEFAULT 0"],
+  ["dead_letters", "resolved_at", "TEXT"],
+  ["dead_letters", "hold", "INTEGER NOT NULL DEFAULT 0"],
+  ["organization_mailbox_connections", "disconnected_at", "TEXT"],
   // Customer-owned configuration is per organization; the shared `secrets`
   // table becomes installation-scoped (organization 1) so a platform-wide
   // secret can never be shadowed by a customer row and vice versa.
