@@ -3,30 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>ARS — continue in your browser</title>
+<title>ARS — complete Google in your browser</title>
 <style>
   body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#100c18;color:#f3eef8;display:grid;place-items:center;min-height:100vh}
-  .card{background:#1b1428;border:1px solid #3b2a5e;border-radius:16px;max-width:520px;padding:32px;margin:24px}
+  .card{background:#1b1428;border:1px solid #3b2a5e;border-radius:16px;max-width:560px;padding:32px;margin:24px}
   h1{font-size:22px;margin:0 0 12px} p,li{line-height:1.55;color:#cfc4de}
   .btn{background:#7147aa;color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:15px;cursor:pointer;margin:6px 6px 0 0}
   .btn.ghost{background:transparent;border:1px solid #7147aa;color:#d9c8f5}
-  .small{font-size:13px;color:#9d8fb5}
+  .small{font-size:13px;color:#9d8fb5}.error{color:#ffd3d3}
 </style>
 </head>
 <body>
 <main class="card">
-  <h1>Google sign-in continues in your browser</h1>
-  <p>For your protection, Google only allows its sign-in pages in a full web browser, so ARS opened it there. This desktop window has not been signed in by that step.</p>
-  <p><b>To use ARS on this computer today:</b> go back below and sign in with your ARS username and password.</p>
-  <p><b>If you were connecting a Gmail mailbox</b> (Settings → Connections): finish in the browser — including signing in to ARS in the browser if asked — then return here and press Reload. The mailbox connection is stored on the ARS service, so it will appear in this window too.</p>
+  <h1 id="title">Complete Google sign-in in your browser</h1>
+  <p id="intro">ARS opened the sign-in page in your full web browser. Complete Google’s steps there.</p>
+  <p id="details">The desktop will be signed in as the same staff member on the configured ARS service and land on Overview automatically — no password re-entry or manual Reload.</p>
+  <p id="return-copy">When the flow finishes, your browser will ask to open ARS Desktop. Allow it. The return code expires after five minutes and works only once.</p>
+  <p id="error" class="error" role="alert" hidden>That return could not be verified or has already been used. Your existing ARS session was not changed. Start the Google flow again, or go Back to ARS home to use your username and password.</p>
   <p>
-    <button class="btn" id="back">Back to ARS sign-in</button>
-    <button class="btn ghost" id="retry">Reload</button>
+    <button class="btn" id="continue">Open sign-in page again</button>
+    <button class="btn ghost" id="retry">Back to ARS home</button>
   </p>
   <p class="small">ARS never asks you to type a Google password anywhere except Google's own page in your browser.</p>
 </main>
 <script>
-  document.getElementById('back').addEventListener('click', () => window.arsDesktop.backToSignIn());
+  const params = new URLSearchParams(location.search);
+  const flow = params.get('flow') === 'mailbox' ? 'mailbox' : 'signin';
+  const mailbox = flow === 'mailbox';
+  const returnEnabled = params.get('returnEnabled') === '1';
+  document.getElementById('title').textContent = mailbox ? 'Connect your mailbox in your browser' : 'Complete Google sign-in in your browser';
+  document.getElementById('intro').textContent = mailbox
+    ? 'ARS opened mailbox setup in your full web browser. Finish Google’s mailbox approval there.'
+    : 'ARS opened the sign-in page in your full web browser. Complete Google’s steps there.';
+  document.getElementById('details').textContent = mailbox
+    ? 'The browser must be signed in to ARS as the same administrator. If ARS shows its sign-in page, sign in there, return to this window, and press Continue mailbox setup. After Google verifies the mailbox, this window will reload Settings → Connections automatically.'
+    : 'The desktop will be signed in as the same staff member on the configured ARS service and land on Overview automatically — no password re-entry or manual Reload.';
+  document.getElementById('return-copy').textContent = returnEnabled
+    ? 'When the flow finishes, your browser will ask to open ARS Desktop. Allow it. The return code expires after five minutes and works only once.'
+    : 'This Google page was not started through the desktop return flow. Close it, return here, and use the button below so the browser and desktop return stay connected.';
+  document.getElementById('continue').textContent = mailbox ? 'Continue mailbox setup' : 'Open sign-in page again';
+  if (params.get('error') === '1') document.getElementById('error').hidden = false;
+  document.getElementById('continue').addEventListener('click', () => window.arsDesktop.openGoogleFlow(flow));
   document.getElementById('retry').addEventListener('click', () => window.arsDesktop.retry());
 </script>
 </body>

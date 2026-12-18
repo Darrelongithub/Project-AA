@@ -16,6 +16,14 @@ test("backend-origin pages (including OAuth return URLs) stay in the window", ()
   }
 });
 
+test("only fixed backend OAuth entry points are marked for desktop handoff", () => {
+  assert.equal(decideNavigation("http://localhost:8080/auth/google", BACKEND).action, "google-handoff");
+  assert.equal(decideNavigation("http://localhost:8080/settings/gmail/connect", BACKEND).action, "google-handoff");
+  assert.equal(decideNavigation("http://localhost:8080/auth/google/callback?code=x&state=y", BACKEND).action, "allow");
+  assert.equal(decideNavigation("http://localhost:8080/settings/gmail/callback?code=x&state=y", BACKEND).action, "allow");
+  assert.equal(decideNavigation("http://localhost:8080/login", BACKEND).action, "allow");
+});
+
 test("Google auth hosts hand off to the system browser", () => {
   const auth = "https://accounts.google.com/o/oauth2/v2/auth?client_id=x&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fauth%2Fgoogle%2Fcallback";
   assert.equal(isGoogleAuthUrl(auth), true);

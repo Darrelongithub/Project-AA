@@ -6,7 +6,10 @@
  * web app signs users in or keeps sessions (DB-backed `sid` cookie,
  * src/web/auth.ts). The cookie lives in a persistent Electron session
  * partition, so sign-in survives restarts exactly like a browser profile.
- * The shell stores no tokens and handles no credentials of its own.
+ * The shell handles no passwords. A short-lived Google return code is
+ * exchanged only in this main process; the resulting session cookie is
+ * installed directly into Electron's HttpOnly cookie store, never exposed to
+ * a renderer, deep-link URL or log.
  *
  * Failure behaviour is part of the product: bad config, unreachable
  * backend and certificate failures all land on plain-words local pages —
@@ -17,9 +20,30 @@ import * as fs from "fs";
 import * as path from "path";
 import { resolveBackendUrl, validateBackendUrl, type BackendConfigResult } from "./config";
 import { decideNavigation, isSignInUrl } from "./policy";
+import {
+  DESKTOP_PROTOCOL,
+  DesktopTransactionStore,
+  desktopBrowserStartUrl,
+  desktopExchangeUrl,
+  desktopOAuthEntry,
+  desktopOAuthHandoff,
+  desktopReturnFromArgv,
+  parseDesktopBrowserStartResponse,
+  parseDesktopExchangeResponse,
+  parseDesktopReturn,
+  parseDesktopSessionCookie,
+  type DesktopReturnFlow,
+  type DesktopReturnLink,
+} from "./auth-return";
+import {
+  DesktopCookieTransport,
+  installDesktopSessionCookie,
+  readCurrentDesktopSession,
+} from "./desktop-cookies";
 
 const PARTITION = "persist:ars-desktop";
 const LOAD_TIMEOUT_MS = 25_000;
+const EXCHANGE_TIMEOUT_MS = 10_000;
 
 interface DesktopSettings { backendUrl?: string }
 
@@ -53,6 +77,7 @@ function currentConfig(): BackendConfigResult {
     envUrl: process.env.ARS_BACKEND_URL,
     savedUrl: readSavedBackendUrl(),
     buildDefaultUrl: readBuildDefaultUrl(),
+    allowInsecureDevelopment: process.env.ARS_ALLOW_INSECURE_DEVELOPMENT === "1",
   });
 }
 
@@ -75,6 +100,9 @@ function plainLoadError(errorCode: number): string {
 let mainWindow: BrowserWindow | null = null;
 let attemptedUrl = "";
 let loadTimer: NodeJS.Timeout | null = null;
+let pendingDesktopReturn: DesktopReturnLink | null = null;
+let desktopReturnChain: Promise<void> = Promise.resolve();
+const desktopTransactions = new DesktopTransactionStore();
 
 function showLocalPage(page: string, params: Record<string, string>): void {
   if (!mainWindow) return;
@@ -86,7 +114,7 @@ function showConfigError(config: Extract<BackendConfigResult, { ok: false }>): v
   showLocalPage("bad-config", { reason: config.reason, current: config.input, source: config.source });
 }
 
-function loadBackend(): void {
+function loadBackendPath(pathAndHash: "/" | "/settings#connections" = "/"): void {
   if (!mainWindow) return;
   const config = currentConfig();
   if (!config.ok) { showConfigError(config); return; }
@@ -99,9 +127,180 @@ function loadBackend(): void {
       showLocalPage("unreachable", { backend: config.url, reason: plainLoadError(-7), detail: "timed-out" });
     }
   }, LOAD_TIMEOUT_MS);
-  void win.loadURL(config.url + "/").catch(() => {
+  void win.loadURL(config.url + pathAndHash).catch(() => {
     showLocalPage("unreachable", { backend: config.url, reason: plainLoadError(-102), detail: "load-rejected" });
   });
+}
+
+function loadBackend(): void {
+  loadBackendPath("/");
+}
+
+function focusMainWindow(): void {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+}
+
+function showGoogleHandoff(flow: DesktopReturnFlow, returnEnabled: boolean, failed = false): void {
+  const config = currentConfig();
+  showLocalPage("google-handoff", {
+    backend: config.ok ? config.url : attemptedUrl,
+    flow,
+    returnEnabled: returnEnabled ? "1" : "0",
+    ...(failed ? { error: "1" } : {}),
+  });
+}
+
+interface DesktopPostResult {
+  status: number;
+  contentType: string;
+  setCookies: string[];
+  date: string | null;
+  text: string;
+}
+
+/** Main-only JSON POST. Renderer code never receives a verifier or session. */
+async function postDesktopJson(endpoint: string, body: Record<string, unknown>): Promise<DesktopPostResult> {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+      "cache-control": "no-store",
+    },
+    body: JSON.stringify(body),
+    credentials: "omit",
+    redirect: "error",
+    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
+  });
+  const text = await response.text();
+  if (text.length === 0 || text.length > 16_384) throw new Error("invalid response size");
+  return {
+    status: response.status,
+    contentType: response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "",
+    setCookies: response.headers.getSetCookie(),
+    date: response.headers.get("date"),
+    text,
+  };
+}
+
+/** Create a main-only transaction before any external browser navigation. */
+async function beginDesktopOAuth(
+  target: string,
+  config: Extract<BackendConfigResult, { ok: true }>,
+): Promise<ReturnType<typeof desktopOAuthHandoff>> {
+  const entry = desktopOAuthEntry(target, config.origin);
+  if (!entry) return null;
+  const transaction = desktopTransactions.create(entry.flow, config.origin);
+  if (!transaction) return null;
+  let transport: DesktopCookieTransport | null = null;
+  try {
+    let ticket: string | undefined;
+    if (entry.flow === "mailbox") {
+      const endpoint = desktopBrowserStartUrl(config.origin, config.allowInsecureDevelopment);
+      if (!endpoint) throw new Error("unsafe backend origin");
+      transport = await DesktopCookieTransport.open(config.origin, PARTITION);
+      const currentSession = await readCurrentDesktopSession(transport, "mailbox");
+      if (!currentSession) throw new Error("desktop administrator session unavailable");
+      const result = await postDesktopJson(endpoint, {
+        currentSession,
+        purpose: "mailbox",
+        state: transaction.state,
+        challenge: transaction.challenge,
+      });
+      if (result.status !== 200 || result.contentType !== "application/json" || result.setCookies.length !== 0) {
+        throw new Error("mailbox start refused");
+      }
+      const parsed = parseDesktopBrowserStartResponse(JSON.parse(result.text) as unknown);
+      if (!parsed) throw new Error("invalid mailbox start response");
+      ticket = parsed.ticket;
+    }
+    const handoff = desktopOAuthHandoff(
+      target,
+      config.origin,
+      transaction,
+      config.allowInsecureDevelopment,
+      ticket,
+    );
+    if (!handoff) throw new Error("invalid desktop handoff");
+    return handoff;
+  } catch {
+    // Consume the unused local transaction. No secret or driver detail is logged.
+    desktopTransactions.take(transaction.state, entry.flow, config.origin);
+    return null;
+  } finally {
+    transport?.close();
+  }
+}
+
+/** Main-process-only verifier exchange and verified Chromium cookie storage. */
+async function completeDesktopReturn(link: DesktopReturnLink): Promise<void> {
+  const config = currentConfig();
+  if (!config.ok) { showConfigError(config); return; }
+  if (!mainWindow) { pendingDesktopReturn = link; return; }
+
+  // Registry lookup and exact flow/origin binding precede focus and network.
+  const transaction = desktopTransactions.take(link.state, link.flow, config.origin);
+  focusMainWindow();
+  if (!transaction) { showGoogleHandoff(link.flow, true, true); return; }
+
+  let installed = false;
+  let transport: DesktopCookieTransport | null = null;
+  try {
+    const endpoint = desktopExchangeUrl(config.origin, config.allowInsecureDevelopment);
+    if (!endpoint) throw new Error("unsafe backend origin");
+    transport = await DesktopCookieTransport.open(config.origin, PARTITION);
+    const currentSession = await readCurrentDesktopSession(transport, link.flow);
+    const body: Record<string, unknown> = {
+      code: link.code,
+      purpose: link.flow,
+      state: transaction.state,
+      verifier: transaction.verifier,
+    };
+    if (link.flow === "mailbox") {
+      // The system browser and desktop must authorize the same staff/tenant.
+      if (!currentSession) throw new Error("desktop mailbox session unavailable");
+      body.currentSession = currentSession;
+    }
+    const result = await postDesktopJson(endpoint, body);
+    if (result.status !== 200 || result.contentType !== "application/json" || result.setCookies.length !== 1) {
+      throw new Error("exchange refused");
+    }
+    const desktopSession = parseDesktopExchangeResponse(JSON.parse(result.text) as unknown, link.flow);
+    if (!desktopSession) throw new Error("invalid session response");
+    const cookie = parseDesktopSessionCookie(result.setCookies[0], desktopSession, config.origin, {
+      responseDate: result.date,
+      allowInsecureDevelopment: config.allowInsecureDevelopment,
+    });
+    if (!cookie) throw new Error("invalid session cookie");
+    installed = await installDesktopSessionCookie(
+      transport,
+      session.fromPartition(PARTITION),
+      config.origin,
+      cookie,
+      link.flow,
+      desktopSession,
+    );
+  } catch {
+    // No URL, response body, code, state, verifier, token or error detail is
+    // logged. The local page offers a fresh flow; success is never assumed.
+    installed = false;
+  } finally {
+    transport?.close();
+  }
+  if (!installed) { showGoogleHandoff(link.flow, true, true); return; }
+  if (!mainWindow) return;
+  loadBackendPath(link.flow === "mailbox" ? "/settings#connections" : "/");
+  focusMainWindow();
+}
+
+function queueDesktopReturn(link: DesktopReturnLink): void {
+  if (!mainWindow) { pendingDesktopReturn = link; return; }
+  desktopReturnChain = desktopReturnChain
+    .then(() => completeDesktopReturn(link))
+    .catch(() => { showGoogleHandoff(link.flow, true, true); });
 }
 
 function handleNavigation(target: string): void {
@@ -110,8 +309,18 @@ function handleNavigation(target: string): void {
   const decision = decideNavigation(target, config.origin);
   if (decision.action === "allow") return;
   if (decision.action === "google-handoff") {
-    void shell.openExternal(target);
-    showLocalPage("google-handoff", { backend: config.url, returnTo: "/login" });
+    const entry = desktopOAuthEntry(target, config.origin);
+    if (!entry) {
+      // A renderer-supplied Google URL is not a desktop OAuth start. Offer the
+      // fixed local flow instead of opening an arbitrary authorization request.
+      showGoogleHandoff("signin", false);
+      return;
+    }
+    void beginDesktopOAuth(target, config).then((handoff) => {
+      if (!handoff) { showGoogleHandoff(entry.flow, false, true); return; }
+      void shell.openExternal(handoff.url).catch(() => showGoogleHandoff(entry.flow, true, true));
+      showGoogleHandoff(entry.flow, true);
+    }).catch(() => showGoogleHandoff(entry.flow, false, true));
     return;
   }
   if (decision.action === "external") {
@@ -121,13 +330,13 @@ function handleNavigation(target: string): void {
   // block: silently refuse non-web schemes and unparseable targets.
 }
 
-function createWindow(smoke: boolean): BrowserWindow {
+function createWindow(smoke: boolean, visible = true): BrowserWindow {
   const win = new BrowserWindow({
     width: 1366,
     height: 768,
     minWidth: 900,
     minHeight: 600,
-    show: !smoke,
+    show: visible && !smoke,
     autoHideMenuBar: true,
     backgroundColor: "#100c18",
     webPreferences: {
@@ -208,6 +417,24 @@ function registerIpc(): void {
     if (!isLocalPageSender(event)) return;
     const config = currentConfig();
     if (config.ok) void shell.openExternal(config.url + "/login");
+  });
+  ipcMain.handle("ars:open-google-flow", async (event, flow: unknown) => {
+    if (!isLocalPageSender(event) || (flow !== "signin" && flow !== "mailbox")) {
+      return { ok: false, reason: "Not allowed here." };
+    }
+    const config = currentConfig();
+    if (!config.ok) return { ok: false, reason: "Backend address is not configured." };
+    const entry = flow === "mailbox" ? "/settings/gmail/connect" : "/auth/google";
+    const handoff = await beginDesktopOAuth(config.url + entry, config);
+    if (!handoff) return { ok: false, reason: "Desktop sign-in could not be started. Check the backend HTTPS configuration, your desktop session, and try again." };
+    try {
+      await shell.openExternal(handoff.url);
+      showGoogleHandoff(flow, true);
+      return { ok: true };
+    } catch {
+      showGoogleHandoff(flow, true, true);
+      return { ok: false, reason: "The system browser could not be opened. Try again." };
+    }
   });
   ipcMain.handle("ars:save-backend", (event, url: string) => {
     if (!isLocalPageSender(event)) return { ok: false, reason: "Not allowed here." };
@@ -376,21 +603,42 @@ function registerIpcSmokeSafe(): void {
 const smokeArg = process.argv.find((arg) => arg.startsWith("--ars-smoke="));
 const validateOnly = process.argv.includes("--validate-config");
 
+const initialDesktopProtocol: { sawProtocol: boolean; link: DesktopReturnLink | null } =
+  !smokeArg && !validateOnly
+    ? desktopReturnFromArgv(process.argv)
+    : { sawProtocol: false, link: null };
+
+const hasSingleInstanceLock = smokeArg || validateOnly ? true : app.requestSingleInstanceLock();
 if (!smokeArg && !validateOnly) {
-  const gotLock = app.requestSingleInstanceLock();
-  if (!gotLock) {
+  if (!hasSingleInstanceLock) {
     app.quit();
   } else {
-    app.on("second-instance", () => {
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.focus();
+    if (process.defaultApp && process.argv.length > 1) {
+      app.setAsDefaultProtocolClient(DESKTOP_PROTOCOL, process.execPath, [path.resolve(process.argv[1])]);
+    } else {
+      app.setAsDefaultProtocolClient(DESKTOP_PROTOCOL);
+    }
+    pendingDesktopReturn = initialDesktopProtocol.link;
+    app.on("second-instance", (_event, argv) => {
+      const incoming = desktopReturnFromArgv(argv);
+      if (incoming.sawProtocol) {
+        // A malformed or ambiguous protocol invocation is ignored completely:
+        // no focus, navigation, exchange or logging of its contents.
+        if (incoming.link) queueDesktopReturn(incoming.link);
+        return;
       }
+      focusMainWindow(); // ordinary second launch
+    });
+    app.on("open-url", (event, url) => {
+      event.preventDefault();
+      const link = parseDesktopReturn(url);
+      if (link) queueDesktopReturn(link);
     });
   }
 }
 
 void app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
   Menu.setApplicationMenu(null);
   if (validateOnly) {
     const config = currentConfig();
@@ -405,13 +653,20 @@ void app.whenReady().then(async () => {
     return;
   }
   registerIpcSmokeSafe();
-  mainWindow = createWindow(false);
-  loadBackend();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createWindow(false);
+  const showInitialWindow = (): void => {
+    const hasPendingReturn = pendingDesktopReturn !== null;
+    mainWindow = createWindow(false, !hasPendingReturn);
+    if (pendingDesktopReturn) {
+      const link = pendingDesktopReturn;
+      pendingDesktopReturn = null;
+      queueDesktopReturn(link);
+    } else {
       loadBackend();
     }
+  };
+  showInitialWindow();
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) showInitialWindow();
   });
 });
 

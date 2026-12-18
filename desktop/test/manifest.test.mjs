@@ -14,6 +14,8 @@ test("manifest carries placeholder identity, x.y.z.0 version and full-trust entr
   assert.ok(xml.includes('EntryPoint="Windows.FullTrustApplication"'));
   assert.ok(xml.includes('Executable="ars-desktop.exe"'));
   assert.ok(xml.includes("runFullTrust"));
+  assert.equal((xml.match(/<uap:Protocol Name="ars-desktop">/g) ?? []).length, 1);
+  assert.ok(xml.includes('<uap:DisplayName>ARS Desktop Google return</uap:DisplayName>'));
   assert.ok(!/__[A-Z_]+__/.test(xml), "no placeholder survives");
 });
 

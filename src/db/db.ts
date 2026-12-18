@@ -295,10 +295,61 @@ CREATE TABLE IF NOT EXISTS oauth_transactions (
   -- same sign-in session — a state string alone is not a claim on a mailbox.
   organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
   session_hash TEXT,
+  -- Set only when the exact desktop shell handed the start URL to the system
+  -- browser. Ordinary web OAuth callbacks keep their existing destinations.
+  desktop_return INTEGER NOT NULL DEFAULT 0,
+  -- Public S256 challenge for a desktop-marked transaction. The verifier is
+  -- never stored or sent to the browser; legacy/web rows keep this NULL.
+  desktop_challenge TEXT,
+  -- Canonical backend origin bound at the marked start and checked again at
+  -- callback/exchange. Ordinary web OAuth rows keep this NULL.
+  desktop_origin TEXT,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expiry ON oauth_transactions(expires_at);
+
+-- Browser -> desktop Google returns. Only SHA-256(code) is persisted; the
+-- raw code exists solely in the short-lived deep link and exchange request.
+-- The session foreign key reuses the existing server-side session store and
+-- proves which browser session authenticated the staff member. The session id
+-- is never put in a deep link; neither it nor the raw code enters an audit log.
+CREATE TABLE IF NOT EXISTS desktop_handoff_codes (
+  code_hash     TEXT PRIMARY KEY,
+  staff_id      INTEGER NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
+  session_token TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+  purpose       TEXT NOT NULL CHECK (purpose IN ('signin','mailbox')),
+  -- Mailbox returns also retain the tenant authorized in the system browser.
+  organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+  -- Hash of the desktop-generated OAuth state and its public S256 challenge.
+  -- Both are required at exchange; upgraded legacy rows with NULL cannot pass.
+  state_hash    TEXT NOT NULL,
+  desktop_challenge TEXT NOT NULL,
+  origin        TEXT NOT NULL,
+  expires_at    TEXT NOT NULL,
+  consumed_at   TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_handoff_codes_expiry ON desktop_handoff_codes(expires_at);
+
+-- A mailbox start references the expected DESKTOP staff/tenant without
+-- authenticating the system browser. The raw ticket is single-use and hashed
+-- at rest. Browser login and this binding must match before Gmail authorization;
+-- no browser session is created by ticket issue or redemption.
+CREATE TABLE IF NOT EXISTS desktop_flow_tickets (
+  ticket_hash   TEXT PRIMARY KEY,
+  staff_id      INTEGER NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
+  session_token TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  purpose       TEXT NOT NULL CHECK (purpose IN ('mailbox')),
+  state_hash    TEXT NOT NULL,
+  desktop_challenge TEXT NOT NULL,
+  origin        TEXT NOT NULL,
+  expires_at    TEXT NOT NULL,
+  consumed_at   TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_flow_tickets_expiry ON desktop_flow_tickets(expires_at);
 
 -- One mailbox connection per organization. The lifecycle of a connection
 -- (credentials, OAuth grant, last sync, last error, pause) is the tenant's own;
@@ -840,7 +891,14 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   // secret can never be shadowed by a customer row and vice versa.
   ["organization_settings", "updated_at", "TEXT NOT NULL DEFAULT ''"],
   ["oauth_transactions", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE CASCADE"],
-  ["oauth_transactions", "session_hash", "TEXT"]];
+  ["oauth_transactions", "session_hash", "TEXT"],
+  ["oauth_transactions", "desktop_return", "INTEGER NOT NULL DEFAULT 0"],
+  ["oauth_transactions", "desktop_challenge", "TEXT"],
+  ["oauth_transactions", "desktop_origin", "TEXT"],
+  ["desktop_handoff_codes", "state_hash", "TEXT"],
+  ["desktop_handoff_codes", "desktop_challenge", "TEXT"],
+  ["desktop_handoff_codes", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE CASCADE"],
+  ["desktop_handoff_codes", "origin", "TEXT"]];
 
 /**
  * SCHEMA carries tables and indexes in one string, and an index may reference
@@ -1214,9 +1272,13 @@ function migrate(db: Database.Database): void {
       purpose TEXT NOT NULL CHECK (purpose IN ('google_login','google_link','gmail_connect','google_signup')),
       staff_id INTEGER REFERENCES staff_users(id) ON DELETE CASCADE,
       organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
-      session_hash TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      session_hash TEXT, desktop_return INTEGER NOT NULL DEFAULT 0,
+      desktop_challenge TEXT, desktop_origin TEXT,
+      expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
-    INSERT INTO oauth_transactions_v3 SELECT state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, expires_at, created_at FROM oauth_transactions;
+    INSERT INTO oauth_transactions_v3
+      (state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, desktop_return, desktop_challenge, desktop_origin, expires_at, created_at)
+      SELECT state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, desktop_return, desktop_challenge, desktop_origin, expires_at, created_at FROM oauth_transactions;
     DROP TABLE oauth_transactions;
     ALTER TABLE oauth_transactions_v3 RENAME TO oauth_transactions;`);
   }

@@ -41,6 +41,10 @@ module.exports = {
   executableName: "ars-desktop",
   directories: { output: "release", buildResources: "build" },
   files,
+  // Browser -> desktop Google return. The MSIX manifest declares the same
+  // scheme for packaged Windows activation; main.ts strictly requires the
+  // ars-desktop://auth/return authority and path. No identity value changes.
+  protocols: [{ name: "ARS Desktop Google return", schemes: ["ars-desktop"] }],
   win: {
     target: [{ target: "dir", arch: ["x64"] }],
   },
