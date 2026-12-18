@@ -11,9 +11,9 @@ function Assert-ArsProofRunner {
   if ($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
     throw "RUNNER_ENVIRONMENT was '$env:RUNNER_ENVIRONMENT' instead of github-hosted"
   }
-  # GitHub's Windows image variable uses win19/win22/win25, not windows-*.
-  if ($env:ImageOS -notmatch '^win[0-9]{2}$') {
-    throw "ImageOS was '$env:ImageOS' instead of a GitHub Windows image identifier"
+  # GitHub uses win19/win22/win25, including variants such as win25-vs2026.
+  if ($env:ImageOS -notmatch '^win(?:19|22|25)(?:-vs[0-9]{4})?$') {
+    throw "ImageOS was '$env:ImageOS' instead of an allowed GitHub Windows image identifier"
   }
   if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or
       [string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) {
