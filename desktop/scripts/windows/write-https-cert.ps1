@@ -5,6 +5,12 @@ param(
 # Ephemeral loopback-only CA + leaf for the pinned Electron/Edge proof.
 # Nothing here is used by the packaged application or written into the repo.
 $ErrorActionPreference = "Stop"
+trap {
+  $details = (($_ | Out-String) + $_.ScriptStackTrace).Trim()
+  if ($details.Length -gt 2000) { $details = $details.Substring(0, 2000) }
+  Write-Output "::error title=Certificate generator::$([Uri]::EscapeDataString($details))"
+  exit 1
+}
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 function Write-Pem([string]$Label, [byte[]]$Bytes, [string]$File) {

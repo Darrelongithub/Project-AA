@@ -100,7 +100,10 @@ jobs:
             $proof = Join-Path $env:RUNNER_TEMP "ars-auth-proof"
             "PROOF_DIR=$proof" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             & "$env:GITHUB_WORKSPACE\desktop\scripts\windows\write-https-cert.ps1" -OutDir $proof
-            if ($LASTEXITCODE -ne 0) { throw "certificate generation failed" }
+            if (-not $?) { throw "certificate generation failed" }
+            foreach ($name in @("cert.der", "ca.pem", "cert.pem", "key.pem", "thumbprint.txt")) {
+              if (-not (Test-Path (Join-Path $proof $name))) { throw "certificate generator missing $name" }
+            }
             certutil -user -addstore Root "$proof\cert.der"
             if ($LASTEXITCODE -ne 0) { throw "ephemeral CA trust failed" }
 
