@@ -221,21 +221,24 @@ The `auth-runtime-proof` job is designed to produce `auth-write.json` and
   codes, verifiers, tickets, private keys or deep-link URLs.
 
 **Current status: the pinned runtime, HTTPS backend health, LocalMachine trust
-setup and cleanup steps passed at `22a5f68`, but authentication is not yet
-proven.** In [run 50347573410](https://github.com/Darrelongithub/Project-AA/actions/runs/50347573410),
+setup and cleanup steps passed at `30e7149`, but authentication is not yet
+proven.** In [run 50348327533](https://github.com/Darrelongithub/Project-AA/actions/runs/50348327533),
 Electron `45.7.0` and Edge `159.0.4402.55` launched and the real throwaway ARS
 backend became healthy. One canonical `signin` invocation reached Electron, the
 provider authorization and ARS identity callback counters each incremented once,
-and the local return transaction was found. `DesktopCookieTransport.open` then
-failed before the exchange POST; the exact construction/attach/CDP operation is
-not yet isolated. Trust setup, cleanup and artifact upload steps succeeded. The
-current revision adds fixed-method CDP and derived error-category diagnostics;
-it has not yet been rerun. The PR Checks page and artifact for the current SHA
-are authoritative.
+and the local return transaction was found. Hidden-window construction and
+debugger attach succeeded, but `Network.enable` timed out before the exchange
+POST. Trust setup, cleanup and artifact upload steps succeeded. The current
+revision primes `about:blank` before attach and adds ordering/cleanup regression
+tests; desktop tests pass **28/28** locally, but the fix has not run on Windows.
+This follows Electron's [documented pre-navigation behavior](https://www.electronjs.org/docs/latest/api/debugger)
+and [its own blank-first debugger regression sequence](https://github.com/electron/electron/pull/55227).
+The PR Checks page and artifact for the current SHA are authoritative.
 
 | Runtime assertion | Current evidence |
 | --- | --- |
-| LocalMachine CA import | **Setup step passed at `22a5f68`**; revalidate on the current SHA |
+| LocalMachine CA import | **Setup step passed at `30e7149`**; revalidate on the current SHA |
+| Hidden cookie transport CDP initialization | **Failed at `30e7149`** (`Network.enable` timeout); blank-first fix is unrun on Windows |
 | Exact owned-certificate removal and temporary-key cleanup | Cleanup step passed; downloaded evidence and the exact ownership match remain unresolved |
 | Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the write flow did not complete |
 | Edge activates the canonical custom protocol | **Partial only**; one canonical `signin` invocation was observed, but the return exchange failed |

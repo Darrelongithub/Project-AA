@@ -122,6 +122,13 @@ export class DesktopCookieTransport {
   static async open(backendOrigin: string, partition: string): Promise<DesktopCookieTransport> {
     const transport = new DesktopCookieTransport(backendOrigin, partition);
     try {
+      // A fresh Chromium window has no renderer until its first document
+      // commits. CDP commands sent before then can remain pending until a
+      // navigation occurs. Prime a local blank document before attaching;
+      // this touches neither the backend nor its cookie state.
+      await timeout(transport.win.loadURL("about:blank"), NAVIGATION_TIMEOUT_MS, () => {
+        if (!transport.win.webContents.isDestroyed()) transport.win.webContents.stop();
+      });
       transport.win.webContents.debugger.attach("1.3");
       await transport.send("Network.enable");
       await transport.send("Page.enable");

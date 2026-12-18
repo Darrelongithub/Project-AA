@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json && node scripts/copy-pages.mjs",
-    "test": "npm run build && node --test test/config.test.mjs test/policy.test.mjs test/auth-return.test.mjs test/manifest.test.mjs",
+    "test": "npm run build && node --test test/config.test.mjs test/policy.test.mjs test/auth-return.test.mjs test/desktop-cookies.test.mjs test/manifest.test.mjs",
     "start": "npm run build && electron .",
     "validate-config": "npm run build && electron . --validate-config",
     "pack:dir": "npm run build && electron-builder --win dir --x64 --config electron-builder.config.cjs",
