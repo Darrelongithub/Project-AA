@@ -4,13 +4,16 @@ $ErrorActionPreference = "Stop"
 # approved only for disposable GitHub-hosted windows-latest jobs, never for a
 # self-hosted runner, developer workstation or customer machine.
 function Assert-ArsProofRunner {
-  if ($env:GITHUB_ACTIONS -ne "true" -or
-      $env:GITHUB_SERVER_URL -ne "https://github.com" -or
-      $env:GITHUB_REPOSITORY -ne "Darrelongithub/Project-AA" -or
-      $env:RUNNER_OS -ne "Windows" -or
-      $env:RUNNER_ENVIRONMENT -ne "github-hosted" -or
-      $env:ImageOS -notlike "windows*") {
-    throw "The ephemeral root proof requires this repository's GitHub-hosted windows-latest runner on github.com"
+  if ($env:GITHUB_ACTIONS -ne "true") { throw "GITHUB_ACTIONS is not true" }
+  if ($env:GITHUB_SERVER_URL -ne "https://github.com") { throw "GITHUB_SERVER_URL is not github.com" }
+  if ($env:GITHUB_REPOSITORY -ne "Darrelongithub/Project-AA") { throw "GITHUB_REPOSITORY is not Darrelongithub/Project-AA" }
+  if ($env:RUNNER_OS -ne "Windows") { throw "RUNNER_OS is not Windows" }
+  if ($env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+    throw "RUNNER_ENVIRONMENT was '$env:RUNNER_ENVIRONMENT' instead of github-hosted"
+  }
+  # GitHub's Windows image variable uses win19/win22/win25, not windows-*.
+  if ($env:ImageOS -notmatch '^win[0-9]{2}$') {
+    throw "ImageOS was '$env:ImageOS' instead of a GitHub Windows image identifier"
   }
   if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or
       [string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) {

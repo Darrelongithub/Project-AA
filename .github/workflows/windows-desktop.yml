@@ -57,20 +57,6 @@ jobs:
           $ErrorActionPreference = "Stop"
           try {
             . "$env:GITHUB_WORKSPACE\desktop\scripts\windows\proof-runner-policy.ps1"
-            $runner = Assert-ArsProofRunner
-            $probe = Join-Path $env:RUNNER_TEMP "path-probe.json"
-            if (-not (Test-ArsProofTemporaryPath $probe)) { throw "A normal RUNNER_TEMP path was refused" }
-            $unsafePaths = @(
-              $env:RUNNER_TEMP,
-              $env:GITHUB_WORKSPACE,
-              (Join-Path $env:GITHUB_WORKSPACE "path-probe.json"),
-              (Join-Path $env:RUNNER_TEMP "..\path-probe.json"),
-              (Join-Path $env:RUNNER_TEMP "bad*probe.json"),
-              (Join-Path $env:SystemRoot "ars-path-probe.json")
-            )
-            foreach ($unsafe in $unsafePaths) {
-              if (Test-ArsProofTemporaryPath $unsafe) { throw "The proof path guard accepted an unsafe path" }
-            }
             $scriptNames = @(
               "proof-runner-policy.ps1",
               "write-https-cert.ps1",
@@ -86,11 +72,37 @@ jobs:
                 throw "PowerShell parse failure in ${scriptName} at line $($parseErrors[0].Extent.StartLineNumber): $($parseErrors[0].Message)"
               }
             }
+            $runner = Assert-ArsProofRunner
+            $probe = Join-Path $env:RUNNER_TEMP "path-probe.json"
+            if (-not (Test-ArsProofTemporaryPath $probe)) { throw "A normal RUNNER_TEMP path was refused" }
+            $unsafePaths = @(
+              $env:RUNNER_TEMP,
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:GITHUB_WORKSPACE "path-probe.json"),
+              (Join-Path $env:RUNNER_TEMP "..\path-probe.json"),
+              (Join-Path $env:RUNNER_TEMP "bad*probe.json"),
+              (Join-Path $env:SystemRoot "ars-path-probe.json")
+            )
+            foreach ($unsafe in $unsafePaths) {
+              if (Test-ArsProofTemporaryPath $unsafe) { throw "The proof path guard accepted an unsafe path" }
+            }
             $evidence = [ordered]@{ ok = $true; pathGuard = $true; powerShellSyntax = $scriptNames.Count }
             foreach ($key in $runner.Keys) { $evidence[$key] = $runner[$key] }
             Write-ArsProofEvidence -Path (Join-Path $env:RUNNER_TEMP "trust-preflight.json") -Evidence $evidence
           } catch {
             $safe = "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
+            if ($safe.Length -gt 1500) { $safe = $safe.Substring(0, 1500) }
+            $failureEvidence = [ordered]@{
+              ok = $false
+              error = $safe
+              gitHubRepository = $env:GITHUB_REPOSITORY
+              runnerOs = $env:RUNNER_OS
+              runnerEnvironment = $env:RUNNER_ENVIRONMENT
+              imageOs = $env:ImageOS
+            }
+            try {
+              $failureEvidence | ConvertTo-Json -Depth 4 | Out-File -LiteralPath (Join-Path $env:RUNNER_TEMP "trust-preflight.json") -Encoding utf8
+            } catch { }
             Write-Output "::error title=Proof runner preflight::$([Uri]::EscapeDataString($safe))"
             exit 1
           }
@@ -255,8 +267,22 @@ jobs:
           if ($env:PROOF_DIR) { $cleanupArgs.ProofDir = $env:PROOF_DIR }
           if ($env:ARS_PROOF_USER_DATA) { $cleanupArgs.ProfilePath = $env:ARS_PROOF_USER_DATA }
           if ($env:ARS_PROOF_DB) { $cleanupArgs.DatabasePath = $env:ARS_PROOF_DB }
-          & "$env:GITHUB_WORKSPACE\desktop\scripts\windows\Clear-EphemeralProof.ps1" @cleanupArgs
-          if (-not $?) { exit 1 }
+          try {
+            & "$env:GITHUB_WORKSPACE\desktop\scripts\windows\Clear-EphemeralProof.ps1" @cleanupArgs
+            if (-not $?) { throw "Cleanup script returned failure" }
+          } catch {
+            $safe = "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
+            if ($safe.Length -gt 1500) { $safe = $safe.Substring(0, 1500) }
+            $cleanupEvidence = Join-Path $env:RUNNER_TEMP "cleanup.json"
+            if (-not (Test-Path -LiteralPath $cleanupEvidence)) {
+              $failureEvidence = [ordered]@{ ok = $false; error = $safe }
+              try {
+                $failureEvidence | ConvertTo-Json -Depth 4 | Out-File -LiteralPath $cleanupEvidence -Encoding utf8
+              } catch { }
+            }
+            Write-Output "::error title=Proof cleanup wrapper::$([Uri]::EscapeDataString($safe))"
+            exit 1
+          }
 
       - name: Publish Windows diagnostics and non-secret runtime proof
         if: always() && (steps.preflight.outcome != 'skipped' || steps.test-web.outcome != 'skipped' || steps.auth.outputs.attempted == 'true')
