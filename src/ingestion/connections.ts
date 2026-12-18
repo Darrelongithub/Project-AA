@@ -383,6 +383,12 @@ export async function syncOrganizationMailbox(
     const lookback = resuming
       ? widenedResumeLookback(configuredLookback, exhaustedSince, now)
       : configuredLookback;
+    // D2 RECONNECT FLOOR. `opts.lookbackDays` is the OPERATOR-EXPLICIT backfill
+    // (backfillOrganizationMailbox and the CLI/wizard paths), which is allowed
+    // to pull pre-disconnect history on purpose and so ignores the floor.
+    // Everything else — the ordinary poll, the allowance-resume widening above
+    // — is a normal sync and never processes mail received before the floor.
+    const reconnectFloorAt = opts.lookbackDays !== undefined ? null : repo.getReconnectFloorAt(organizationId);
     // A prior process may have exited after claiming but before completing an
     // email. Reconcile abandoned leases before listing this mailbox again.
     repo.reconcileStaleProcessedClaims(organizationId);
@@ -394,7 +400,7 @@ export async function syncOrganizationMailbox(
       now,
     };
     try {
-      results = await ingestNewEmails(client, ctx, lookback, pipelineOptions, organizationId, resuming);
+      results = await ingestNewEmails(client, ctx, lookback, pipelineOptions, organizationId, resuming, reconnectFloorAt);
     } catch (error) {
       const err = error as Error;
       const classified = classifyGmailError(error);

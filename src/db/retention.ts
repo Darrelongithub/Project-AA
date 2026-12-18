@@ -15,6 +15,14 @@ function toComparable(iso: string): string | null {
   return d.toISOString();
 }
 
+/** Normalise a stored timestamp or ISO instant to one comparable ISO string,
+ *  or null when it cannot be parsed. Exported for the D2 reconnection floor,
+ *  which must compare a message's receivedAt against a disconnect instant
+ *  stored in either format. */
+export function instantIso(value: string): string | null {
+  return toComparable(value);
+}
+
 /** true when `updatedAt` is STRICTLY before `cutoffIso` (both instants). */
 export function retentionDue(updatedAt: string, cutoffIso: string): boolean {
   const u = toComparable(updatedAt);

@@ -439,6 +439,11 @@ CREATE TABLE IF NOT EXISTS organizations (
   -- blocked. Data is retained; only access and mail are stopped.
   suspended_at TEXT,
   suspended_reason TEXT,
+  -- D2 reconnection floor: the instant of the disconnect whose processed-mail
+  -- ledger purge actually deleted rows. Normal sync never processes mail
+  -- received before it; an operator-explicit backfill ignores it. Org-scoped
+  -- on purpose: it survives reconnect and is never lowered.
+  reconnect_floor_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS case_types (
@@ -826,6 +831,10 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["dead_letters", "resolved_at", "TEXT"],
   ["dead_letters", "hold", "INTEGER NOT NULL DEFAULT 0"],
   ["organization_mailbox_connections", "disconnected_at", "TEXT"],
+  // D2 reconnection floor (per organization). NULL means "no purge has ever
+  // deleted this organization's processed-mail ledger", which is exactly the
+  // behaviour before the column existed.
+  ["organizations", "reconnect_floor_at", "TEXT"],
   // Customer-owned configuration is per organization; the shared `secrets`
   // table becomes installation-scoped (organization 1) so a platform-wide
   // secret can never be shadowed by a customer row and vice versa.

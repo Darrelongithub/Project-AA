@@ -44,7 +44,7 @@ import type { VisionCacheStore } from "../extraction/gemini";
 import { recordAiUsageCall } from "../billing/usage";
 import { isValidCachedVision } from "../extraction/gemini";
 import type { VisionExtraction } from "../types";
-import { retentionDue } from "./retention";
+import { instantIso, retentionDue } from "./retention";
 import { seedStarterTemplates } from "./seed";
 import { normalizeUsername } from "../util/username";
 import { decryptSecret, encryptSecret, isEncryptedSecret, secretsEncryptionAvailable } from "../util/secretbox";
@@ -4559,10 +4559,50 @@ export class Repo {
   }
 
   /**
+   * The per-organization RECONNECT FLOOR (D2 / F2): the instant before which a
+   * NORMAL sync must not process mail for this organization.
+   *
+   * It is stored on the organization (not on the connection row, which a
+   * disconnect/reconnect rewrites), so it survives reconnection, and it only
+   * ever moves forward. null means "this organization's processed-mail ledger
+   * has never been purged" — the behaviour before the floor existed.
+   *
+   * Only the operator-explicit backfill (`lookbackDays` supplied to
+   * syncOrganizationMailbox) ignores it.
+   */
+  getReconnectFloorAt(organizationId: number): string | null {
+    const owner = this.requireOrganizationId(organizationId, "getReconnectFloorAt");
+    const row = this.db.prepare("SELECT reconnect_floor_at FROM organizations WHERE id = ?")
+      .get(owner) as { reconnect_floor_at: string | null } | undefined;
+    return row?.reconnect_floor_at || null;
+  }
+
+  /**
+   * Raise (never lower) one organization's reconnect floor. Called ONLY by the
+   * processed-mail ledger purge, and only when that purge actually deleted
+   * rows. An unparseable instant is ignored rather than invented: an unusable
+   * floor must never silently suppress mail.
+   */
+  private raiseReconnectFloorAt(organizationId: number, disconnectInstant: string): void {
+    const owner = this.requireOrganizationId(organizationId, "raiseReconnectFloorAt");
+    const next = instantIso(disconnectInstant);
+    if (!next) return;
+    const current = this.getReconnectFloorAt(owner);
+    const currentInstant = current ? instantIso(current) : null;
+    if (currentInstant && currentInstant >= next) return; // never move backward
+    this.db.prepare("UPDATE organizations SET reconnect_floor_at = ? WHERE id = ?").run(next, owner);
+  }
+
+  /**
    * Purge completed processed_emails rows for organizations whose mailbox has been
    * disconnected for strictly more than 90 days (D2 retention).
    * In-flight claims (completed_at IS NULL) and active connections are never purged.
    * intake_processing_usage and organization_mail_connection_claims are never touched.
+   *
+   * When this actually deletes rows for an organization, that organization's
+   * reconnect floor is raised to the disconnect instant this sweep used — so a
+   * later reconnect cannot re-ingest mail whose "already processed" record was
+   * just discarded. A dry run deletes nothing and therefore sets no floor.
    */
   purgeDueProcessedEmails(cutoffIso: string, dryRun = false): number {
     const orgRows = this.db.prepare(`SELECT DISTINCT organization_id FROM processed_emails
@@ -4584,12 +4624,16 @@ export class Repo {
         "SELECT active, disconnected_at FROM organization_mailbox_connections WHERE organization_id = ?"
       ).all(organization_id) as Array<{ active: number; disconnected_at: string | null }>;
 
+      // The disconnect instant this sweep judged due — the one the reconnect
+      // floor must be set to if rows are actually deleted below.
+      let disconnectInstant: string;
       if (mailboxRows.length === 0) {
         const mailConn = this.db.prepare(
           "SELECT lifecycle_state, updated_at FROM organization_mail_connections WHERE organization_id = ?"
         ).get(organization_id) as { lifecycle_state: string; updated_at: string } | undefined;
         if (!mailConn || mailConn.lifecycle_state !== "disconnected") continue;
         if (!retentionDue(mailConn.updated_at, cutoffIso)) continue;
+        disconnectInstant = mailConn.updated_at;
       } else {
         if (mailboxRows.some((m) => m.active === 1)) continue;
         let maxDisconnectedAt: string | null = null;
@@ -4605,6 +4649,7 @@ export class Repo {
         }
         if (hasInvalid || !maxDisconnectedAt) continue;
         if (!retentionDue(maxDisconnectedAt, cutoffIso)) continue;
+        disconnectInstant = maxDisconnectedAt;
       }
 
       if (dryRun) {
@@ -4614,9 +4659,14 @@ export class Repo {
         totalPurged += count;
       } else {
         const result = this.db.transaction(() => {
-          return this.db.prepare(
+          const deleted = this.db.prepare(
             "DELETE FROM processed_emails WHERE organization_id = ? AND completed_at IS NOT NULL"
           ).run(organization_id).changes;
+          // IF AND ONLY IF rows were really deleted: this organization's
+          // already-processed record is gone, so normal sync must not treat
+          // pre-disconnect mail as new.
+          if (deleted > 0) this.raiseReconnectFloorAt(organization_id, disconnectInstant);
+          return deleted;
         }).immediate();
         totalPurged += result;
       }
@@ -4630,18 +4680,25 @@ export class Repo {
    * - 90 days from created_at for unresolved rows (resolved_at is null/empty and created_at strictly older than unresolvedCutoffIso)
    * - ONLY if NOT on investigation hold (hold = 0).
    * Demo-realm rows are excluded unless realm is undefined.
+   *
+   * A PARKED row (dead = 1) is governed SOLELY by the unresolved created_at
+   * path, whatever an earlier resolution left behind: parking a message means a
+   * human still owns it, so the 30-day-after-resolution clock must never delete
+   * it. Investigation hold blocks both paths.
    */
   purgeDueDeadLetters(resolvedCutoffIso: string, unresolvedCutoffIso: string, realm?: number, dryRun = false): number {
     const rows = (realm === 0
-      ? this.db.prepare("SELECT id, created_at, resolved_at, hold FROM dead_letters WHERE demo = 0").all()
-      : this.db.prepare("SELECT id, created_at, resolved_at, hold FROM dead_letters").all()
-    ) as Array<{ id: number; created_at: string; resolved_at: string | null; hold: number }>;
+      ? this.db.prepare("SELECT id, created_at, resolved_at, dead, hold FROM dead_letters WHERE demo = 0").all()
+      : this.db.prepare("SELECT id, created_at, resolved_at, dead, hold FROM dead_letters").all()
+    ) as Array<{ id: number; created_at: string; resolved_at: string | null; dead: number; hold: number }>;
 
     const dueIds: number[] = [];
     for (const r of rows) {
       if (r.hold === 1 || r.hold > 0) continue;
 
-      if (r.resolved_at) {
+      // Resolution aging applies only to rows that are NOT parked. A dead row
+      // falls through to the unresolved created_at path below.
+      if (r.dead === 0 && r.resolved_at) {
         if (retentionDue(r.resolved_at, resolvedCutoffIso)) {
           dueIds.push(r.id);
         }
@@ -4915,7 +4972,10 @@ export class Repo {
     if (existing) {
       const attempts = existing.attempts + 1;
       const dead = attempts >= this.deadLetterMaxAttempts() ? 1 : existing.dead;
-      this.db.prepare(`UPDATE dead_letters SET attempts=?, error=?, dead=?, updated_at=datetime('now') WHERE id=? AND organization_id=?`)
+      // A new failure after a resolution means the row is UNRESOLVED again:
+      // clearing resolved_at is what stops a re-failing message from being
+      // purged on the old 30-day-after-resolution clock (D2 / F1).
+      this.db.prepare(`UPDATE dead_letters SET attempts=?, error=?, dead=?, resolved_at=NULL, updated_at=datetime('now') WHERE id=? AND organization_id=?`)
         .run(attempts, input.error, dead, existing.id, owner);
       return { attempts, dead: dead === 1, id: existing.id };
     }
@@ -4954,7 +5014,9 @@ export class Repo {
       (organization_id,demo,message_id,subject,from_addr,error,attempts,dead) VALUES (?,?,?,?,?,?,?,1)
       ON CONFLICT(organization_id,message_id) DO UPDATE SET
         subject=excluded.subject, from_addr=excluded.from_addr, error=excluded.error,
-        attempts=MAX(dead_letters.attempts,excluded.attempts), dead=1, updated_at=datetime('now')`)
+        -- Re-parking a previously resolved row makes it unresolved again
+        -- (D2 / F1): the resolution clock no longer applies to it.
+        attempts=MAX(dead_letters.attempts,excluded.attempts), dead=1, resolved_at=NULL, updated_at=datetime('now')`)
       .run(owner, demo, input.message_id, input.subject, input.from_addr, input.error, max);
     return this.db.prepare("SELECT * FROM dead_letters WHERE organization_id=? AND message_id=?")
       .get(owner, input.message_id) as DeadLetter;
