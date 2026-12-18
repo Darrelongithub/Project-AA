@@ -31,11 +31,21 @@ shared auth file cannot affect the web app.
 
 The Windows workflow remains additive and contains all four jobs:
 
-1. `auth-runtime-proof` — web/desktop checks plus the pinned Electron/Edge
-   authentication and restart proof;
+1. `auth-runtime-proof` — focused auth-route/desktop checks plus the pinned
+   Electron/Edge authentication and restart proof;
 2. `build-msix`;
 3. `sideload-smoke`;
 4. `ui-proof`.
+
+The Windows auth job runs five focused web files (desktop auth, auth utils,
+Google auth, signup migration and auth cookies). The repository-wide suite
+remains a required gate in the main CI workflow; the focused Windows step is
+not represented as a full Windows web-suite run. An exploratory full-suite
+Windows attempt ([run 50320135272](https://github.com/Darrelongithub/Project-AA/actions/runs/50320135272))
+stopped before Electron with 20 failures in existing AI-worker signal,
+archive/backup encryption, outside-repository boot, retention-mode and
+environment-adoption tests. This branch does not claim those portability
+issues are fixed or that the full Windows web suite passes.
 
 Historical packaging results from another commit are not evidence for this
 branch. Every job must be evaluated on the current SHA.
@@ -102,9 +112,10 @@ session:
 3. The ticket is consumed before Google authorization. A wrong browser account
    cannot reach the provider or mutate the mailbox grant.
 4. After Google verifies the profile and required scopes, one immediate SQLite
-   transaction rechecks both desktop and browser sessions, saves the mailbox
-   lifecycle transition and issues the return reference. Revoking either
-   session during the provider call therefore cannot leave a saved grant after
+   transaction rechecks both desktop and browser sessions plus the consumed
+   ticket's mailbox purpose and expiry, saves the mailbox lifecycle transition
+   and issues the return reference. Revoking either session or expiring the
+   ticket during the provider call therefore cannot leave a saved grant after
    a failed return.
 5. Final exchange requires the original desktop session and the same staff and
    tenant. Main installs the new session cookie only after the real admin-only
@@ -159,8 +170,8 @@ and never report success without authenticated read-back.
 | Check | Result |
 |---|---|
 | Root TypeScript | `npm run typecheck -- --pretty false` — exit 0 |
-| Full web suite | **153 files; 1,355 passed; 2 skipped** — the same two environment-dependent Playwright browser skips as the baseline |
-| Targeted desktop/web auth and migration suites | **29/29 passed** (included in the full run) |
+| Full web suite | **153 files; 1,357 passed; 2 skipped** — the same two environment-dependent Playwright browser skips as the baseline |
+| Focused desktop/web auth, cookie and migration suites | **31/31 passed** (included in the full run) |
 | Desktop TypeScript | `npm --prefix desktop run typecheck -- --pretty false` — exit 0 |
 | Desktop tests | **26/26 passed**, including canonical deep links, S256, strict identity/cookie parsing, replay/origin bindings, private-suffix/default-port CHIPS keys and manifest protocol declaration |
 | CI-only proof backend | Standalone strict TypeScript check — exit 0 |

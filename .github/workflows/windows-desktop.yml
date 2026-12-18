@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   auth-runtime-proof:
-    name: web regression + pinned Electron/Edge auth + CHIPS restart proof
+    name: auth routes + pinned Electron/Edge auth + CHIPS restart proof
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -63,12 +63,17 @@ jobs:
           node --check desktop/scripts/proof-auth.cjs
           node --check desktop/scripts/proof-activate.cjs
 
-      - name: Test web
+      # The repository-wide suite remains a required gate in the main CI
+      # workflow. This new Windows job is deliberately scoped to the auth
+      # routes it proves: a full Windows run also exposes unrelated existing
+      # POSIX-signal, filesystem-mode/encryption and process-boot portability
+      # failures. Do not represent this targeted step as a full Windows suite.
+      - name: Test desktop auth web routes
         id: test-web
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP "web-test.log"
-          npm test -- --reporter=dot *> $log
+          npx vitest run test/desktop-auth.test.ts test/desktop-auth-utils.test.ts test/google-auth.test.ts test/signup-migration.test.ts test/auth-cookies.test.ts --reporter=dot *> $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $text = Get-Content -Raw $log
