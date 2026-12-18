@@ -159,5 +159,6 @@ function Write-ArsProofResultAnnotations {
   Write-ArsProofResultAnnotation -Title "Proof cookie outcomes" -Evidence $parsed.diagnostics.cookies
   Write-ArsProofResultAnnotation -Title "Proof parser outcomes" -Evidence $parsed.diagnostics.parsers
   Write-ArsProofResultAnnotation -Title "Proof transaction outcomes" -Evidence $parsed.diagnostics.transactions
+  Write-ArsProofResultAnnotation -Title "Proof CDP outcomes" -Evidence $parsed.diagnostics.cdp
   Write-ArsProofResultAnnotation -Title "Proof window state" -Evidence $window
 }

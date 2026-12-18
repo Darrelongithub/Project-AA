@@ -120,6 +120,7 @@ jobs:
                 cookies = [ordered]@{}
                 parsers = [ordered]@{}
                 transactions = [ordered]@{}
+                cdp = [ordered]@{}
               }
               mainStatus = [ordered]@{ scheme = "file"; localPage = "google-handoff.html" }
               externalPageLocations = @([ordered]@{ scheme = "about" })
@@ -128,7 +129,7 @@ jobs:
             Write-ArsProofEvidence -Path $annotationPath -Evidence $annotationProbe
             $annotationOutput = @(Write-ArsProofResultAnnotations -Path $annotationPath)
             $joinedAnnotations = $annotationOutput -join "`n"
-            if ($annotationOutput.Count -ne 6 -or $joinedAnnotations.Contains($secret64) -or
+            if ($annotationOutput.Count -ne 7 -or $joinedAnnotations.Contains($secret64) -or
                 -not ($annotationOutput[0].Contains("Proof activation and backend"))) {
               throw "Proof annotation self-test failed"
             }

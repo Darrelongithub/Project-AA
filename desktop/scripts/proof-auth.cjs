@@ -45,11 +45,22 @@ const result = {
   },
 };
 
-const diagnostics = { fetch: {}, cookies: {}, parsers: {}, transactions: {} };
+const diagnostics = { fetch: {}, cookies: {}, parsers: {}, transactions: {}, cdp: {} };
 let diagnosticsInstalled = false;
 function diagnosticBucket(group, key) {
   if (!diagnostics[group][key]) diagnostics[group][key] = { calls: 0, resolved: 0, failed: 0 };
   return diagnostics[group][key];
+}
+
+function recordDiagnosticError(bucket, error) {
+  const name = error instanceof Error && ["Error", "TypeError", "AbortError", "TimeoutError"].includes(error.name)
+    ? error.name : "Other";
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  const flags = ["timeout", "attach", "debugger", "navigat", "closed", "permission", "certificate"]
+    .filter((flag) => message.includes(flag));
+  const key = `${name}:${flags.join(",") || "unspecified"}`;
+  bucket.errorClasses ??= {};
+  bucket.errorClasses[key] = (bucket.errorClasses[key] ?? 0) + 1;
 }
 
 function installProofDiagnostics() {
@@ -107,6 +118,7 @@ function installProofDiagnostics() {
       return response;
     } catch (error) {
       bucket.failed += 1;
+      recordDiagnosticError(bucket, error);
       const name = error instanceof Error && ["TypeError", "AbortError", "TimeoutError"].includes(error.name)
         ? error.name : "Other";
       bucket.errorNames ??= {};
@@ -180,10 +192,51 @@ function installProofDiagnostics() {
   proofAssert(authReturn.DesktopTransactionStore.prototype.take === wrappedTake,
     "proof transaction wrapper could not be installed");
 
+  const originalSend = DesktopCookieTransport.prototype.send;
+  proofAssert(typeof originalSend === "function", "proof CDP instrumentation is unavailable");
+  const safeCdpMethods = new Set([
+    "Network.enable", "Page.enable", "Network.getAllCookies", "Network.getCookies",
+    "Network.setCookie", "Network.deleteCookies",
+  ]);
+  const wrappedSend = async function (method, params) {
+    const key = safeCdpMethods.has(method) ? method : "other";
+    const bucket = diagnosticBucket("cdp", key);
+    bucket.calls += 1;
+    try {
+      const value = await originalSend.call(this, method, params);
+      bucket.resolved += 1;
+      return value;
+    } catch (error) {
+      bucket.failed += 1;
+      recordDiagnosticError(bucket, error);
+      throw error;
+    }
+  };
+  DesktopCookieTransport.prototype.send = wrappedSend;
+  proofAssert(DesktopCookieTransport.prototype.send === wrappedSend, "proof CDP wrapper could not be installed");
+
+  const originalClose = DesktopCookieTransport.prototype.close;
+  proofAssert(typeof originalClose === "function", "proof close instrumentation is unavailable");
+  const wrappedClose = function (...args) {
+    const bucket = diagnosticBucket("cdp", "close");
+    bucket.calls += 1;
+    try {
+      const value = originalClose.apply(this, args);
+      bucket.resolved += 1;
+      return value;
+    } catch (error) {
+      bucket.failed += 1;
+      recordDiagnosticError(bucket, error);
+      throw error;
+    }
+  };
+  DesktopCookieTransport.prototype.close = wrappedClose;
+  proofAssert(DesktopCookieTransport.prototype.close === wrappedClose, "proof close wrapper could not be installed");
+
   const originalOpen = DesktopCookieTransport.open;
   proofAssert(typeof originalOpen === "function", "proof transport instrumentation is unavailable");
   const wrappedOpen = async function (...args) {
-    const bucket = diagnosticBucket("cookies", "DesktopCookieTransport.open");
+    const bucket = diagnosticBucket("cdp", "DesktopCookieTransport.open");
     bucket.calls += 1;
     try {
       const value = await originalOpen.apply(DesktopCookieTransport, args);
@@ -191,6 +244,7 @@ function installProofDiagnostics() {
       return value;
     } catch (error) {
       bucket.failed += 1;
+      recordDiagnosticError(bucket, error);
       throw error;
     }
   };
