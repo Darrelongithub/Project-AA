@@ -220,18 +220,22 @@ The `auth-runtime-proof` job is designed to produce `auth-write.json` and
   identity/validity, cleanup results and cookie attributes only—no session IDs,
   codes, verifiers, tickets, private keys or deep-link URLs.
 
-**Current status: the LocalMachine implementation has not yet executed.** The
-previous attempt at `846957c` ([run 50324116919](https://github.com/Darrelongithub/Project-AA/actions/runs/50324116919))
-failed while adding the CA to CurrentUser Root; its 30-second wait expired and
-the real Edge/Electron step was skipped. That attempt does not prove the new
-route. The PR Checks page and artifact for the current SHA are authoritative.
+**Current status: LocalMachine trust setup and cleanup passed at `5cc1bb9`, but
+the runtime proof is still blocked.** In
+[run 50343066084](https://github.com/Darrelongithub/Project-AA/actions/runs/50343066084),
+preflight, certificate generation, LocalMachine import, exact-thumbprint removal,
+temporary-data cleanup and artifact upload all succeeded. The throwaway backend
+then failed before listening because its mailbox fixture had no encryption key;
+the real Edge/Electron step did not run. The current revision generates a fresh
+process-local proof key and has not yet been rerun. The PR Checks page and
+artifact for the current SHA are authoritative.
 
 | Runtime assertion | Current evidence |
 | --- | --- |
-| Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the real step has not passed |
+| LocalMachine CA import and exact removal with temporary-key cleanup | **Passed at `5cc1bb9`**; revalidate on the current SHA |
+| Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the backend did not become healthy |
 | Edge activates the canonical custom protocol | **Not proven**; no successful runtime assertion |
 | Partitioned HttpOnly session survives a fresh Electron process | **Not proven**; no successful restart assertion |
-| Exact LocalMachine CA removal and temporary-key cleanup | **Not proven** for this implementation |
 
 Update this section with the current run link and observed result only after
 that run completes. A physical Windows machine, live Google account/client and

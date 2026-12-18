@@ -5,6 +5,7 @@
  */
 import fs from "node:fs";
 import https from "node:https";
+import { randomBytes } from "node:crypto";
 import { openDb } from "../../src/db/db.ts";
 import { Repo } from "../../src/db/repo.ts";
 import { seedDefaults } from "../../src/db/seed.ts";
@@ -31,6 +32,9 @@ if (!Number.isInteger(appPort) || appPort < 1 || appPort > 65535 || appPort === 
 
 process.env.GOOGLE_CLIENT_ID = "ars-proof-client";
 process.env.GOOGLE_CLIENT_SECRET = "ars-proof-client-secret";
+// Process-local and proof-only: never reuse an inherited deployment key, print
+// this value, or write it to GITHUB_ENV/artifacts. One backend serves both phases.
+process.env.SECRETS_ENCRYPTION_KEY = randomBytes(32).toString("hex");
 process.env.COOKIE_SECURE = "1";
 process.env.COOKIE_PARTITIONED = "1";
 delete process.env.ARS_ALLOW_INSECURE_DEVELOPMENT;

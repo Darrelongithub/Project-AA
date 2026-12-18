@@ -224,7 +224,19 @@ jobs:
                   if ($health.ok) { $healthy = $true; break }
                 } catch { Start-Sleep -Seconds 1 }
               }
-              if (-not $healthy) { throw "real ARS proof backend never became healthy" }
+              if (-not $healthy) {
+                if (Test-Path $backendErr) {
+                  $startup = (Get-Content -Raw $backendErr).Trim()
+                  $startup = $startup -replace '(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', '[redacted private key]'
+                  $startup = $startup -replace '(?i)(SECRETS_ENCRYPTION_KEY\s*[=:]\s*)[^\s]+', '${1}[redacted]'
+                  $startup = $startup -replace '(?i)([?&](?:code|state|desktop_state|desktop_ticket|desktop_challenge)=)[^&\s]+', '${1}[redacted]'
+                  $startup = $startup -replace '(?i)(sid=)[^;\s]+', '${1}[redacted]'
+                  $startup = $startup -replace '(?i)ars-desktop://[^\s"]+', '[redacted deep link]'
+                  if ($startup.Length -gt 2000) { $startup = $startup.Substring(0, 2000) }
+                  if ($startup) { Write-Output "::error title=Proof backend startup::$([Uri]::EscapeDataString($startup))" }
+                }
+                throw "real ARS proof backend never became healthy"
+              }
 
               & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --write
               if ($LASTEXITCODE -ne 0) {
