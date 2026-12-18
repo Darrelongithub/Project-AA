@@ -2906,11 +2906,11 @@ export class Repo {
       .run(outcome.at, outcome.at, outcome.at, owner, generation).changes > 0;
   }
 
-  /** Remember the deepest one-off backfill this connection has completed. */
-  recordMailBackfill(organizationId: number, days: number): void {
+  /** Remember the deepest one-off backfill completed by this connection generation. */
+  recordMailBackfill(organizationId: number, days: number, generation: number): boolean {
     const owner = this.requireOrganizationId(organizationId, "recordMailBackfill");
-    this.db.prepare("UPDATE organization_mail_connections SET backfill_through_days = MAX(backfill_through_days, ?), updated_at = datetime('now') WHERE organization_id = ?")
-      .run(Math.max(1, Math.floor(days)), owner);
+    return this.db.prepare("UPDATE organization_mail_connections SET backfill_through_days = MAX(backfill_through_days, ?), updated_at = datetime('now') WHERE organization_id = ? AND generation = ?")
+      .run(Math.max(1, Math.floor(days)), owner, generation).changes > 0;
   }
 
   // ── Settings ─────────────────────────────────────────────────────────────

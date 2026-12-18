@@ -20,6 +20,12 @@ export const MAX_LOOKBACK_DAYS = 365;
 /** The one-off backfill offers these windows (deeper history, paid for in API calls). */
 export const BACKFILL_WINDOWS = [30, 90, 365];
 
+/** Clamp an explicitly supplied numeric window, matching organization settings. */
+export function clampLookbackDays(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_LOOKBACK_DAYS;
+  return Math.min(MAX_LOOKBACK_DAYS, Math.max(1, Math.round(value)));
+}
+
 export type SettingsReader = {
   /** Installation-wide settings (deployment knobs). */
   getSetting?(key: string, dflt: string): string;
@@ -31,8 +37,7 @@ export type SettingsReader = {
 export function resolveLookbackDays(repo: SettingsReader, organizationId: number, envDays?: number): number {
   const raw = repo.getOrganizationSetting(organizationId, "gmail_lookback_days", "").trim();
   const v = raw !== "" ? Number(raw) : (envDays ?? DEFAULT_LOOKBACK_DAYS);
-  if (!Number.isFinite(v)) return DEFAULT_LOOKBACK_DAYS;
-  return Math.min(MAX_LOOKBACK_DAYS, Math.max(1, Math.round(v)));
+  return clampLookbackDays(v);
 }
 
 /**
