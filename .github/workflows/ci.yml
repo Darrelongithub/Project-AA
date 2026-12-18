@@ -67,7 +67,7 @@ jobs:
       # are pinned to the playwright-core version in the lockfile. This adds about
       # 2–4 minutes on a cache miss; system libraries are checked/installed each run.
       - name: Install Chromium headless shell and system libraries
-        run: ./node_modules/.bin/playwright install --with-deps chromium-headless-shell
+        run: ./node_modules/.bin/playwright-core install --with-deps chromium-headless-shell
 
       - name: Typecheck
         run: npm run typecheck
