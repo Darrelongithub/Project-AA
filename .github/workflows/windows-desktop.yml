@@ -112,6 +112,17 @@ jobs:
           npm ci --no-audit --no-fund
           npm --prefix desktop ci --no-audit --no-fund
 
+      # Current Electron packages download lazily; this proof invokes the
+      # executable directly, so eagerly install and verify the pinned binary.
+      - name: Install and verify pinned Electron runtime
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          node node_modules/electron/install.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e 'const fs=require("node:fs"); const path=require("node:path"); const pkg=require("./node_modules/electron/package.json"); const root=path.join(process.cwd(),"node_modules","electron"); const exe=path.join(root,"dist","electron.exe"); if(!fs.existsSync(exe)) throw new Error("Pinned Electron executable is missing"); const actual=fs.readFileSync(path.join(root,"dist","version"),"utf8").trim().replace(/^v/,""); if(actual!==pkg.version) throw new Error(`Electron version mismatch: ${actual} != ${pkg.version}`); console.log(`Pinned Electron ${actual} runtime is ready`);'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Typecheck web, desktop and proof backend
         run: |
           npm run typecheck
