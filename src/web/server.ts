@@ -3393,6 +3393,7 @@ export function createApp(deps: WebDeps): Express {
     const orgId = ownOrganizationId(req);
     const prior = repo.getMailConnection(orgId);
     const refreshToken = prior?.refresh_token.trim() ?? "";
+    let remoteRevocationFailed = false;
     if (refreshToken) {
       try {
         const revoked = await fetch("https://oauth2.googleapis.com/revoke", {
@@ -3403,13 +3404,17 @@ export function createApp(deps: WebDeps): Express {
         });
         if (!revoked.ok) throw new Error("remote_revoke_rejected");
       } catch {
+        remoteRevocationFailed = true;
         // Remote revocation is best-effort; the local tenant disconnect always
         // completes, and the audit intentionally contains no token/provider body.
         repo.audit(null, req.staff!.username, "gmail_remote_revoke_failed", `organization ${orgId}: provider revoke failed; local disconnect completed`);
       }
     }
     transitionMailboxConnection(repo, orgId, "disconnect", { actor: req.staff!.username });
-    res.redirect(settingsBack("Gmail disconnected for this organization — local credentials were removed and its mailbox slot was released."));
+    const message = remoteRevocationFailed
+      ? "Gmail disconnected for this organization — local credentials were removed and its mailbox slot was released. Google did not confirm revocation; if concerned, revoke ARS app access in your Google Account settings."
+      : "Gmail disconnected for this organization — local credentials were removed and its mailbox slot was released.";
+    res.redirect(settingsBack(message));
   });
 
   // Manual "Sync now": poll THIS ORGANIZATION's mailbox immediately instead of

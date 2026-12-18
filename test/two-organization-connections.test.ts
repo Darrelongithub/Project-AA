@@ -362,6 +362,22 @@ describe("two institutions, two mailboxes", () => {
     expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_connect_rejected_scope'").get() as { n: number }).n)).toBe(0);
   });
 
+  it("F10 — complete manual credentials render verification-required, not connected/live", async () => {
+    await post(b, "/settings/gmail/credentials", {
+      gmail_address: "manual@beta.example", gmail_client_id: "beta-client",
+      gmail_client_secret: "beta-secret", gmail_refresh_token_manual: "manual-refresh-token",
+    });
+    expect(repo.getMailConnection(orgB)?.lifecycle_state).toBe("needs_verification");
+    expect(getPlanUsage(repo.db, orgB).used.mailboxConnections).toBe(0);
+    const page = await fetch(`${base}/settings`, { headers: { cookie: b.cookie } });
+    const html = await page.text();
+    expect(html).toContain("saved — awaiting Google verification");
+    expect(html).toContain("Verify with Google");
+    expect(html).not.toContain("connected — live sorting on");
+    expect(html).not.toContain("Sync now");
+    expect(html).not.toContain("Signed in as <b>manual@beta.example</b>");
+  });
+
   it("disconnecting B leaves A connected and able to send", async () => {
     connectA();
     connectMailbox(orgB, "intake@beta.example", "beta-token");
@@ -381,6 +397,29 @@ describe("two institutions, two mailboxes", () => {
 
     expect(JSON.stringify(repo.getGmailConnection(orgA))).toBe(before);
     expect(connectionCredentials(repo.getMailConnection(orgA))?.refreshToken).toBe("alpha-token");
+  });
+
+  it("F11 — a remote revoke failure is explicit while local disconnect and audits stay unchanged", async () => {
+    connectA();
+    connectMailbox(orgB, "intake@beta.example", "beta-token");
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes("oauth2.googleapis.com/revoke")
+        ? new Response(null, { status: 500 })
+        : nativeFetch(input, init)));
+
+    const out = await post(b, "/settings/gmail/disconnect", {});
+    const message = decodeURIComponent(new URL(out.headers.get("location")!, base).searchParams.get("msg") ?? "");
+    expect(out.status).toBe(302);
+    expect(message).toMatch(/local credentials were removed and its mailbox slot was released/i);
+    expect(message).toMatch(/Google did not confirm revocation/i);
+    expect(message).toMatch(/revoke ARS app access in your Google Account settings/i);
+    expect(repo.getMailConnection(orgB)?.lifecycle_state).toBe("disconnected");
+    expect(repo.getMailConnection(orgB)?.refresh_token).toBe("");
+    expect(getPlanUsage(repo.db, orgB).used.mailboxConnections).toBe(0);
+    expect(JSON.stringify(repo.getGmailConnection(orgA))).toContain("alpha-token");
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_remote_revoke_failed'").get() as { n: number }).n)).toBe(1);
+    expect(Number((repo.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event='gmail_disconnected'").get() as { n: number }).n)).toBe(1);
   });
 
   it("sync and backfill are asked for one institution, and only that one", async () => {

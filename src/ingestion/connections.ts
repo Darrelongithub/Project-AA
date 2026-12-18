@@ -36,14 +36,14 @@
  * fall-through to organization 1.
  */
 import type { MailConnection, Repo } from "../db/repo";
-import { SUBSCRIPTION_PLAN } from "../billing/plans";
+import { PlanLimitExceededError, SUBSCRIPTION_PLAN } from "../billing/plans";
 import { GmailClient, classifyGmailError } from "./gmailClient";
 import { ingestNewEmails } from ".";
 import type { PipelineContext } from "../pipeline/adapters";
 import type { PipelineOptions } from "../pipeline";
 import type { ProcessResult } from "../types";
 import { log, logField } from "../util/log";
-import { BACKFILL_WINDOWS, resolveLookbackDays } from "./sync";
+import { BACKFILL_WINDOWS, clampLookbackDays, resolveLookbackDays } from "./sync";
 import { processingExhaustedSince, processingExhaustionOutcome, widenedResumeLookback } from "../billing/processing";
 import { usageMonth } from "../billing/credit-terms";
 
@@ -123,9 +123,21 @@ export function transitionMailboxConnection(repo: Repo, organizationId: number, 
         throw new Error("A mailbox address, OAuth client ID and refresh token are required");
       }
       const replacing = Boolean(existing && currentAddress && currentAddress !== address.toLowerCase());
-      if (process.env.BILLING_ENFORCEMENT === "enforce" && !mailboxConnectionIsCounted(existing)
-        && SUBSCRIPTION_PLAN.limits.mailboxConnections < 1) {
-        throw new Error("Mailbox allowance reached. Disconnect another mailbox before connecting.");
+      if (process.env.BILLING_ENFORCEMENT === "enforce") {
+        // Mirror the route-level allowance using the same lifecycle predicate.
+        // A counted row is this organization's existing slot, so reconnect or
+        // address replacement reuses it; needs_verification/disconnected rows
+        // do not occupy it. Keep this check inside the lifecycle authority so a
+        // future direct caller cannot bypass the route preflight.
+        const countedRows = repo.db.prepare(`SELECT lifecycle_state,address,client_id,client_secret,refresh_token
+          FROM organization_mail_connections WHERE organization_id=?`).all(owner) as Array<
+            Pick<MailConnection, "lifecycle_state" | "address" | "client_id" | "client_secret" | "refresh_token">
+          >;
+        const used = countedRows.filter(mailboxConnectionIsCounted).length;
+        const projected = used + (mailboxConnectionIsCounted(existing) ? 0 : 1);
+        if (projected > SUBSCRIPTION_PLAN.limits.mailboxConnections) {
+          throw new PlanLimitExceededError("mailboxConnections", used, SUBSCRIPTION_PLAN.limits.mailboxConnections);
+        }
       }
       result = repo.saveMailConnection(owner, {
         address,
@@ -375,11 +387,13 @@ export async function syncOrganizationMailbox(
     const exhaustedSince = processingExhaustedSince(repo.db, organizationId);
     const monthStart = usageMonth(now);
     const resuming = Boolean(exhaustedSince && Date.parse(exhaustedSince) < Date.parse(monthStart));
-    const configuredLookback = opts.lookbackDays ?? resolveLookbackDays(
-      { getOrganizationSetting: (orgId: number, key: string, fallback: string) => repo.getOrganizationSetting(orgId, key, fallback) },
-      organizationId,
-      undefined
-    );
+    const configuredLookback = opts.lookbackDays === undefined
+      ? resolveLookbackDays(
+        { getOrganizationSetting: (orgId: number, key: string, fallback: string) => repo.getOrganizationSetting(orgId, key, fallback) },
+        organizationId,
+        undefined
+      )
+      : clampLookbackDays(opts.lookbackDays);
     const lookback = resuming
       ? widenedResumeLookback(configuredLookback, exhaustedSince, now)
       : configuredLookback;
@@ -468,8 +482,11 @@ export async function backfillOrganizationMailbox(
   if (!BACKFILL_WINDOWS.includes(days)) {
     return { organizationId, ran: false, error: new Error("Backfill windows are 30, 90 or 365 days."), processed: 0 };
   }
+  const generation = deps.repo.getMailConnection(organizationId)?.generation;
   const result = await syncOrganizationMailbox(deps, organizationId, { lookbackDays: days, pipelineOptions: opts.pipelineOptions });
-  if (result.ran && !result.error) deps.repo.recordMailBackfill(organizationId, days);
+  if (result.ran && !result.error && generation !== undefined) {
+    deps.repo.recordMailBackfill(organizationId, days, generation);
+  }
   return result;
 }
 
