@@ -121,6 +121,7 @@ jobs:
           @(
             "ARS_PROOF_EDGE=$edge",
             "ARS_PROOF_ORIGIN=https://localhost:8443",
+            "ARS_BACKEND_URL=https://localhost:8443",
             "ARS_PROOF_USER_DATA=$profile",
             "ARS_PROOF_DB=$database",
             "ARS_PROOF_CONTROL_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

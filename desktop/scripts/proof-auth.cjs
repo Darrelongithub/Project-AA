@@ -346,6 +346,8 @@ async function run() {
   const parsed = new URL(origin);
   proofAssert(parsed.hostname === "localhost" && parsed.pathname === "/" && !parsed.search && !parsed.hash,
     "invalid proof origin");
+  proofAssert(process.env.ARS_BACKEND_URL === origin,
+    "ARS_BACKEND_URL must exactly match the proof origin");
   app.setPath("userData", userData);
   app.disableHardwareAcceleration();
   app.on("second-instance", (_event, argv) => {
