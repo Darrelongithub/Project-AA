@@ -59,11 +59,12 @@ $serverRequest.CertificateExtensions.Add(
 $serial = [byte[]]::new(16)
 [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
 $serverPublic = $serverRequest.Create($caCert, $notBefore, $notAfter, $serial)
-$serverCert = $serverPublic.CopyWithPrivateKey($serverRsa)
 
 # cert.der/ca.pem are the ephemeral root; cert.pem/key.pem are the HTTPS leaf.
+# Node receives the public leaf and PKCS#8 key separately, so no Windows-specific
+# CopyWithPrivateKey extension-method conversion is needed.
 $caDer = $caCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
-$serverDer = $serverCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+$serverDer = $serverPublic.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
 [IO.File]::WriteAllBytes((Join-Path $OutDir "cert.der"), $caDer)
 Write-Pem "CERTIFICATE" $caDer (Join-Path $OutDir "ca.pem")
 Write-Pem "CERTIFICATE" $serverDer (Join-Path $OutDir "cert.pem")
