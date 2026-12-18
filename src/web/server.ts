@@ -10,7 +10,7 @@ import * as crypto from "crypto";
 import { FAVICON_BASE64, LOGO_BASE64, LOGO_WHITE_BASE64 } from "./logo";
 import { FONT_GEIST_MONO_WOFF2, FONT_GEIST_WOFF2, FONT_MANROPE_WOFF2 } from "./fonts";
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
-import { MailConnectionOwnershipError, Repo } from "../db/repo";
+import { MailConnectionOwnershipError, Repo, type DesktopHandoffPurpose } from "../db/repo";
 import { GmailClient, classifyGmailError } from "../ingestion/gmailClient";
 import { transitionMailboxConnection, type MailboxVerifyResult } from "../ingestion/connections";
 import { BillingRepository } from "../db/billing";
@@ -63,6 +63,16 @@ import { envInt } from "../util/envnum";
 import { emailBanner, organizationName, organizationSender, organizationTheme, organizationSignature, formatSignatureHtml, formatSignatureText, bodyAlreadySigned, setOrgSetting } from "../branding";
 import type { PackFile } from "../pack";
 import { deliverWithLedger, MailDeliveryUnavailableError, blockedDeliveryMessage, type DeliveryOutcome } from "../delivery/ledger";
+import {
+  desktopMailboxStartPath,
+  hasDesktopStartMarker,
+  isDesktopChallenge,
+  isDesktopState,
+  isDesktopVerifier,
+  isSafeDesktopOrigin,
+  parseDesktopMailboxStartPath,
+  parseDesktopStartQuery,
+} from "../util/desktop-auth";
 
 export interface WebDeps {
   repo: Repo;
@@ -181,10 +191,16 @@ export function createApp(deps: WebDeps): Express {
     const p = req.path.toLowerCase();
     return p === "/billing/paystack/webhook" || p === "/billing/paystack/webhook/";
   };
-  const skipIngestBody = (handler: RequestHandler): RequestHandler =>
-    ((req, res, next) => (ownsOwnBody(req) || ownsPaymentWebhook(req) ? (next as () => void)() : handler(req, res, next))) as RequestHandler;
-  app.use(skipIngestBody(express.urlencoded({ extended: true, limit: "2mb" })));
-  app.use(skipIngestBody(express.json({ limit: "1mb" })));
+  // Desktop POSTs have their own tiny JSON parser and failure throttle;
+  // the console's much larger parsers must not run before that guard.
+  const ownsDesktopPost = (req: Request): boolean => {
+    const path = req.path.toLowerCase();
+    return path === "/auth/desktop/exchange" || path === "/auth/desktop/browser-start";
+  };
+  const skipSpecializedBody = (handler: RequestHandler): RequestHandler =>
+    ((req, res, next) => (ownsOwnBody(req) || ownsPaymentWebhook(req) || ownsDesktopPost(req) ? (next as () => void)() : handler(req, res, next))) as RequestHandler;
+  app.use(skipSpecializedBody(express.urlencoded({ extended: true, limit: "2mb" })));
+  app.use(skipSpecializedBody(express.json({ limit: "1mb" })));
   app.use(authMiddleware(repo));
 
   // SECURITY HEADERS: cheap, safe defaults. No CSP yet — the console uses
@@ -210,6 +226,7 @@ export function createApp(deps: WebDeps): Express {
     const path = req.path.toLowerCase();
     const exempt = path === "/logout" || path === "/login" || path === "/reset-password"
       || path === "/healthz" || path === "/theme" || path === "/billing"
+      || path === "/auth/desktop/exchange"
       || path === "/billing/paystack/callback" || path.startsWith("/assets/");
     if (exempt) return next();
     let suspension: { suspendedAt: string | null; reason: string | null };
@@ -422,7 +439,7 @@ export function createApp(deps: WebDeps): Express {
   };
 
   app.use((req, res, next) => {
-    const publicSignup = ["/signup", "/auth/google/signup", "/auth/google/callback"].includes(req.path);
+    const publicSignup = ["/signup", "/auth/google/signup", "/auth/google/callback", "/auth/desktop/exchange"].includes(req.path);
     if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
       res.redirect("/setup");
       return;
@@ -497,18 +514,19 @@ export function createApp(deps: WebDeps): Express {
   // Login-CSRF tokens are one-time, server-side values in the form, not a
   // double-submit cookie. This avoids browsers/proxies dropping the CSRF cookie
   // in an embedded preview, while cross-site forms still cannot read the token.
-  const loginCsrfTokens = new Map<string, number>();
-  const newLoginCsrf = (): string => {
+  const loginCsrfTokens = new Map<string, { expiresAt: number; returnPath?: string }>();
+  const newLoginCsrf = (returnPath?: string): string => {
     const token = crypto.randomBytes(24).toString("hex");
-    loginCsrfTokens.set(token, Date.now() + 10 * 60_000);
-    for (const [key, expires] of loginCsrfTokens) if (expires < Date.now()) loginCsrfTokens.delete(key);
+    loginCsrfTokens.set(token, { expiresAt: Date.now() + 10 * 60_000, returnPath });
+    for (const [key, entry] of loginCsrfTokens) if (entry.expiresAt < Date.now()) loginCsrfTokens.delete(key);
     return token;
   };
-  const consumeLoginCsrf = (token: string): boolean => {
-    const expires = loginCsrfTokens.get(token);
+  const takeLoginCsrf = (token: string): { expiresAt: number; returnPath?: string } | null => {
+    const entry = loginCsrfTokens.get(token);
     loginCsrfTokens.delete(token);
-    return expires !== undefined && expires >= Date.now();
+    return entry && entry.expiresAt >= Date.now() ? entry : null;
   };
+  const consumeLoginCsrf = (token: string): boolean => takeLoginCsrf(token) !== null;
 
   // Staff Google sign-in is an INSTALLATION-wide feature (it authenticates
   // staff into the service), so it reads the platform-owner tenant's client —
@@ -518,6 +536,11 @@ export function createApp(deps: WebDeps): Express {
   const googleClientSecret = () => process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim() || platformConnection()?.client_secret.trim() || "";
   const googleConfigured = () => Boolean(googleClientId() && googleClientSecret());
   const googleRedirectUri = (req: Request) => `${publicOrigin(repo, req.protocol, req.get("host") ?? "localhost")}/auth/google/callback`;
+  /** Desktop-only origin check; ordinary web OAuth keeps its existing rules. */
+  const desktopOriginForRequest = (req: Request): string | null => {
+    const origin = publicOrigin(repo, req.protocol, req.get("host") ?? "localhost");
+    return isSafeDesktopOrigin(origin, process.env.ARS_ALLOW_INSECURE_DEVELOPMENT === "1") ? origin : null;
+  };
   const OAUTH_BROWSER_COOKIE = "oauth_browser";
   const oauthBrowserToken = (req: Request, res: Response): string => {
     const existing = parseCookies(req.headers.cookie)[OAUTH_BROWSER_COOKIE] ?? "";
@@ -529,6 +552,25 @@ export function createApp(deps: WebDeps): Express {
     res.append("Set-Cookie", `${OAUTH_BROWSER_COOKIE}=${token}; Path=/; HttpOnly; ${site} Max-Age=${30 * 86400}`);
     return token;
   };
+  const desktopReturnLocation = (
+    purpose: DesktopHandoffPurpose,
+    staffId: number,
+    browserSessionToken: string,
+    state: string,
+    challenge: string,
+    origin: string,
+    organizationId: number | null,
+  ): string => {
+    const code = repo.issueDesktopHandoff({ staffId, sessionToken: browserSessionToken, purpose, state, challenge, origin, organizationId });
+    // State and the single-use code cross the deep link. The browser session
+    // id and PKCE verifier never do; the verifier stays in desktop main.
+    return `ars-desktop://auth/return?flow=${purpose}&state=${state}&code=${code}`;
+  };
+  const refuseDesktopStart = (res: Response, destination: string): void => {
+    repo.audit(null, "system", "desktop_oauth_start_refused", "reason=invalid_binding");
+    setNoStore(res);
+    res.redirect(destination);
+  };
   const startGoogleIdentityFlow = (
     req: Request,
     res: Response,
@@ -538,7 +580,14 @@ export function createApp(deps: WebDeps): Express {
       res.redirect("/login?msg=" + encodeURIComponent("Google sign-in is not configured — ask your admin to set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET."));
       return;
     }
-    const state = crypto.randomBytes(32).toString("hex");
+    const markedDesktop = hasDesktopStartMarker(req.query);
+    const desktopBinding = markedDesktop ? parseDesktopStartQuery(req.query, "signin") : null;
+    const desktopOrigin = desktopBinding ? desktopOriginForRequest(req) : null;
+    if (markedDesktop && (!desktopBinding || !desktopOrigin || purpose !== "google_login")) {
+      refuseDesktopStart(res, "/login?msg=" + encodeURIComponent("This desktop sign-in link is invalid. Start again from the desktop app."));
+      return;
+    }
+    const state = desktopBinding?.state ?? crypto.randomBytes(32).toString("hex");
     const browserToken = oauthBrowserToken(req, res);
     const staffId = purpose === "google_link" ? req.staff?.id ?? null : null;
     if (purpose === "google_link" && staffId === null) {
@@ -553,6 +602,9 @@ export function createApp(deps: WebDeps): Express {
       // Sign-in and staff-linking authenticate a PERSON, not a mailbox: there
       // is no customer connection to bind them to, so they carry no tenant.
       organizationId: null,
+      desktopReturn: desktopBinding !== null,
+      desktopChallenge: desktopBinding?.challenge,
+      desktopOrigin: desktopOrigin ?? undefined,
       expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
     });
     const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
@@ -571,7 +623,8 @@ export function createApp(deps: WebDeps): Express {
       return;
     }
     setNoStore(res);
-    res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(), req.query.msg ? String(req.query.msg) : undefined, googleConfigured()));
+    const returnPath = parseDesktopMailboxStartPath(req.query.next) ?? undefined;
+    res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(returnPath), req.query.msg ? String(req.query.msg) : undefined, googleConfigured()));
   });
 
   /** Theme toggle — public visitors may set their own preference, but an
@@ -618,16 +671,18 @@ export function createApp(deps: WebDeps): Express {
     // The one-time form token is checked server-side. Multiple open login tabs
     // remain valid independently; missing/expired/forged tokens fail closed.
     const provided = String(req.body._lcsrf ?? "");
-    if (!consumeLoginCsrf(provided)) {
+    const loginCsrf = takeLoginCsrf(provided);
+    if (!loginCsrf) {
       setNoStore(res);
       res.status(403).send(loginPage("That sign-in page expired — please try again.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
       return;
     }
+    const returnPath = loginCsrf.returnPath;
     const staff = loginAttempt(repo, String(req.body.username ?? ""), String(req.body.password ?? ""));
     if (!staff) {
       loginRecordFail(ip);
       setNoStore(res);
-      res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
+      res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf(returnPath), undefined, googleConfigured()));
       return;
     }
     const signedIn = repo.getStaff(staff.id);
@@ -636,13 +691,13 @@ export function createApp(deps: WebDeps): Express {
       setNoStore(res);
       res.status(403).send(loginPage(
         "This workspace is suspended. Contact your platform operator to restore access.",
-        req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
+        req.theme, authName(), newLoginCsrf(returnPath), undefined, googleConfigured()));
       return;
     }
     const session = repo.createSession(staff.id);
     repo.audit(null, staff.username, "staff_login", "");
     res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
-    res.redirect("/");
+    res.redirect(returnPath ?? "/");
   });
 
   // Google identity login is deliberately separate from Gmail authorization.
@@ -665,6 +720,13 @@ export function createApp(deps: WebDeps): Express {
     });
     if (!transaction || (transaction.purpose !== "google_login" && transaction.purpose !== "google_link" && transaction.purpose !== "google_signup")) {
       return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be verified. Please start again."));
+    }
+    const desktopChallenge = transaction.desktopChallenge ?? "";
+    const desktopOrigin = transaction.desktopOrigin ?? "";
+    if (transaction.desktopReturn && (!isDesktopState(state) || !isDesktopChallenge(desktopChallenge)
+      || !desktopOrigin || desktopOriginForRequest(req) !== desktopOrigin)) {
+      repo.audit(null, "system", "desktop_oauth_callback_refused", "reason=invalid_binding");
+      return res.redirect("/login?msg=" + encodeURIComponent("This desktop sign-in return is invalid. Start again from the desktop app."));
     }
     if (transaction.purpose === "google_link" && (!req.staff || transaction.staffId !== req.staff.id)) {
       return res.redirect("/login?msg=" + encodeURIComponent("Your sign-in session changed. Please start Google linking again."));
@@ -740,13 +802,150 @@ export function createApp(deps: WebDeps): Express {
         return res.redirect("/login?msg=" + encodeURIComponent("This workspace is suspended. Contact your platform operator to restore access."));
       }
       const session = repo.createSession(staff.id);
+      const destination = transaction.desktopReturn
+        ? desktopReturnLocation("signin", staff.id, session.token, state, desktopChallenge, desktopOrigin, null)
+        : "/";
       repo.audit(null, staff.username, "google_login", "verified Google identity");
       res.setHeader("Set-Cookie", sessionCookie(session.token, 8 * 3600, secureCookies, partitionedCookies));
-      return res.redirect("/");
+      if (transaction.desktopReturn) setNoStore(res);
+      return res.redirect(destination);
     } catch (error) {
       log(`google_identity_callback_failed error=${error instanceof Error ? error.name : "unknown"}`, "error");
       return res.redirect("/login?msg=" + encodeURIComponent("Google sign-in could not be completed. Please try again."));
     }
+  });
+
+  // Dedicated desktop-code exchange. The raw code is accepted only in this
+  // small POST body, never in this route's URL. Every non-throttled refusal
+  // has the same status and body; successes create a distinct desktop session.
+  const desktopExchangeFails = new LoginThrottle({ windowMs: 10 * 60_000, maxFails: 5 });
+  const DESKTOP_EXCHANGE_GENERIC = "This desktop return could not be verified. Start the Google flow again.";
+  const refuseDesktopExchange = (req: Request, res: Response, status = 401, recordFailure = true, reason = "rejected"): Response => {
+    if (recordFailure) desktopExchangeFails.recordFail(req.ip ?? "?");
+    try {
+      // One audit event per refused attempt, with fixed reason labels only.
+      // Codes, state, verifiers, session ids, bodies and driver errors stay out.
+      repo.audit(null, "system", "desktop_handoff_refused", `reason=${reason}`);
+    } catch (error) {
+      log(`desktop_handoff_audit_failed error=${error instanceof Error ? error.name : "unknown"}`, "warn");
+    }
+    setNoStore(res);
+    return res.status(status).json({ ok: false, error: DESKTOP_EXCHANGE_GENERIC });
+  };
+  const desktopExchangeRate: RequestHandler = (req, res, next) => {
+    setNoStore(res);
+    if (!desktopExchangeFails.allowed(req.ip ?? "?")) {
+      res.setHeader("Retry-After", "60");
+      refuseDesktopExchange(req, res, 429, false, "throttled");
+      return;
+    }
+    next();
+  };
+  const desktopExchangeJson = express.json({ limit: "4kb" });
+  app.post("/auth/desktop/exchange", desktopExchangeRate, (req, res, next) => {
+    desktopExchangeJson(req, res, (error?: unknown) => {
+      if (error) { refuseDesktopExchange(req, res, 401, true, "invalid_json"); return; }
+      next();
+    });
+  }, (req, res) => {
+    const body = typeof req.body === "object" && req.body !== null && !Array.isArray(req.body)
+      ? req.body as Record<string, unknown>
+      : null;
+    const keys = body ? Object.keys(body).sort() : [];
+    const code = body?.code;
+    const state = body?.state;
+    const verifier = body?.verifier;
+    const currentSession = body?.currentSession;
+    const purpose = body?.purpose === "signin" || body?.purpose === "mailbox"
+      ? body.purpose as DesktopHandoffPurpose
+      : null;
+    const serializedKeys = keys.join(",");
+    const validKeys = serializedKeys === "code,purpose,state,verifier"
+      || (purpose === "mailbox" && serializedKeys === "code,currentSession,purpose,state,verifier");
+    const desktopOrigin = desktopOriginForRequest(req);
+    if (!body || !validKeys || !purpose || !desktopOrigin
+      || !isDesktopState(code) || !isDesktopState(state) || !isDesktopVerifier(verifier)
+      || (purpose === "mailbox" ? !isDesktopState(currentSession) : currentSession !== undefined)) {
+      return refuseDesktopExchange(req, res, 401, true, "invalid_request");
+    }
+    try {
+      const exchanged = repo.exchangeDesktopHandoff({
+        code, purpose, state, verifier, origin: desktopOrigin,
+        currentSession: purpose === "mailbox" ? currentSession as string : null,
+      });
+      if (!exchanged) return refuseDesktopExchange(req, res, 401, true, "exchange_rejected");
+      setNoStore(res);
+      // Chromium owns storage only when this exact response is received by the
+      // trusted main-process transport. JSON lets main match the cookie to the
+      // newly created session before any cookie write occurs.
+      res.setHeader("Set-Cookie", sessionCookie(exchanged.session.token, 8 * 3600, secureCookies, partitionedCookies));
+      return res.json({
+        ok: true,
+        purpose: exchanged.purpose,
+        staffId: exchanged.staff.id,
+        organizationId: exchanged.organizationId,
+        session: { token: exchanged.session.token, expiresAt: exchanged.session.expiresAt },
+      });
+    } catch (error) {
+      // Name only: request bodies, codes, state, verifiers, session ids and
+      // driver details are excluded from logs and from the generic response.
+      log(`desktop_handoff_exchange_failed error=${error instanceof Error ? error.name : "unknown"}`, "warn");
+      return refuseDesktopExchange(req, res, 401, true, "exchange_error");
+    }
+  });
+
+  // Mailbox browser starts use a non-authenticating, single-use reference to
+  // the expected DESKTOP staff/tenant. The browser must still log in as that
+  // administrator; this endpoint never sets a cookie or returns a session id.
+  app.post("/auth/desktop/browser-start", desktopExchangeRate, (req, res, next) => {
+    desktopExchangeJson(req, res, (error?: unknown) => {
+      if (error) { refuseDesktopExchange(req, res, 401, true, "invalid_start_json"); return; }
+      next();
+    });
+  }, (req, res) => {
+    const body = typeof req.body === "object" && req.body !== null && !Array.isArray(req.body)
+      ? req.body as Record<string, unknown> : null;
+    const keys = body ? Object.keys(body).sort().join(",") : "";
+    const origin = desktopOriginForRequest(req);
+    if (!body || keys !== "challenge,currentSession,purpose,state" || body.purpose !== "mailbox"
+      || !isDesktopState(body.currentSession) || !isDesktopState(body.state)
+      || !isDesktopChallenge(body.challenge) || !origin) {
+      return refuseDesktopExchange(req, res, 401, true, "invalid_start");
+    }
+    try {
+      const ticket = repo.issueDesktopFlowTicket({
+        currentSession: body.currentSession,
+        purpose: "mailbox",
+        state: body.state,
+        challenge: body.challenge,
+        origin,
+      });
+      setNoStore(res);
+      return res.json({ ok: true, purpose: "mailbox", ticket });
+    } catch (error) {
+      log(`desktop_flow_ticket_failed error=${error instanceof Error ? error.name : "unknown"}`, "warn");
+      return refuseDesktopExchange(req, res, 401, true, "start_rejected");
+    }
+  });
+
+  // A real top-level Chromium request proves that the installed cookie was
+  // accepted for the expected identity. It returns no session/CSRF material.
+  app.get("/auth/desktop/session", requireLogin, (req, res) => {
+    const purpose = req.query.purpose;
+    const origin = desktopOriginForRequest(req);
+    if (Object.keys(req.query).join(",") !== "purpose"
+      || (purpose !== "signin" && purpose !== "mailbox") || !origin
+      || (purpose === "mailbox" && req.staff!.role !== "admin")) {
+      setNoStore(res);
+      return res.status(403).json({ ok: false });
+    }
+    const organizationId = req.staff!.organization_id ?? null;
+    if (organizationId === null || repo.organizationSuspension(organizationId).suspendedAt) {
+      setNoStore(res);
+      return res.status(403).json({ ok: false });
+    }
+    setNoStore(res);
+    return res.json({ ok: true, purpose, staffId: req.staff!.id, organizationId });
   });
 
   app.post("/auth/google/link", requireLogin, csrfCheck, (req, res) => {
@@ -3142,8 +3341,43 @@ export function createApp(deps: WebDeps): Express {
     res.redirect(settingsBack("Credentials saved for this organization, but are not counted or used until Google verifies the mailbox and required access. Press “Connect with Google”."));
   });
 
-  app.get("/settings/gmail/connect", requireLogin, requireRole("admin"), (req, res) => {
+  app.get("/settings/gmail/connect", (req, res, next) => {
+    if (!hasDesktopStartMarker(req.query)) { next(); return; }
+    const binding = parseDesktopStartQuery(req.query, "mailbox");
+    const origin = binding ? desktopOriginForRequest(req) : null;
+    const returnPath = binding ? desktopMailboxStartPath(binding) : null;
+    if (!binding || !origin || !returnPath || !binding.ticket) {
+      refuseDesktopStart(res, settingsBack("This desktop mailbox link is invalid. Start again from the desktop app."));
+      return;
+    }
+    if (!req.staff) {
+      setNoStore(res);
+      res.redirect(`/login?next=${encodeURIComponent(returnPath)}`);
+      return;
+    }
+    const consumed = repo.consumeDesktopFlowTicket({
+      ticket: binding.ticket,
+      purpose: "mailbox",
+      state: binding.state,
+      challenge: binding.challenge,
+      origin,
+      staffId: req.staff.id,
+      organizationId: ownOrganizationId(req),
+    });
+    if (!consumed) {
+      refuseDesktopStart(res, settingsBack("This browser is not signed in as the administrator who started the desktop mailbox flow. Return to the desktop app and start again."));
+      return;
+    }
+    next();
+  }, requireLogin, requireRole("admin"), (req, res) => {
     const orgId = ownOrganizationId(req);
+    const markedDesktop = hasDesktopStartMarker(req.query);
+    const desktopBinding = markedDesktop ? parseDesktopStartQuery(req.query, "mailbox") : null;
+    const desktopOrigin = desktopBinding ? desktopOriginForRequest(req) : null;
+    if (markedDesktop && (!desktopBinding || !desktopOrigin)) {
+      refuseDesktopStart(res, settingsBack("This desktop mailbox link is invalid. Start again from the desktop app."));
+      return;
+    }
     const connection = repo.getMailConnection(orgId);
     const mailboxAddress = connection?.address.trim() ?? "";
     if (mailboxAddress) {
@@ -3162,7 +3396,7 @@ export function createApp(deps: WebDeps): Express {
     // used to authorize this mailbox.
     const clientId = connection?.client_id.trim() || envCid;
     if (!clientId) return res.redirect(settingsBack("Save this organization's OAuth client ID first, or set GOOGLE_CLIENT_ID in the environment for one-click connect."));
-    const state = crypto.randomBytes(32).toString("hex");
+    const state = desktopBinding?.state ?? crypto.randomBytes(32).toString("hex");
     const browserToken = oauthBrowserToken(req, res);
     // The state is bound to this session, this administrator, this ORGANIZATION
     // and this purpose, and it expires in ten minutes. A state string that
@@ -3174,6 +3408,9 @@ export function createApp(deps: WebDeps): Express {
       staffId: req.staff!.id,
       organizationId: orgId,
       sessionToken: req.sessionId ?? null,
+      desktopReturn: desktopBinding !== null,
+      desktopChallenge: desktopBinding?.challenge,
+      desktopOrigin: desktopOrigin ?? undefined,
       expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
     });
     const redirectUri = gmailRedirectUri(repo, req.protocol, req.get("host") ?? "localhost");
@@ -3204,6 +3441,13 @@ export function createApp(deps: WebDeps): Express {
       repo.audit(null, req.staff!.username, "gmail_connect_state_refused",
         `organization ${orgId}: OAuth state did not match this browser, session and organization`);
       return res.redirect(settingsBack("OAuth state could not be verified for this browser, administrator session and organization. Start connecting again."));
+    }
+    const desktopChallenge = transaction.desktopChallenge ?? "";
+    const desktopOrigin = transaction.desktopOrigin ?? "";
+    if (transaction.desktopReturn && (!isDesktopState(state) || !isDesktopChallenge(desktopChallenge)
+      || !desktopOrigin || desktopOriginForRequest(req) !== desktopOrigin)) {
+      repo.audit(null, req.staff!.username, "desktop_oauth_callback_refused", `organization ${orgId}: reason=invalid_binding`);
+      return res.redirect(settingsBack("This desktop mailbox return is invalid. Start again from the desktop app."));
     }
     if (req.query.error) {
       const err = String(req.query.error);
@@ -3275,7 +3519,7 @@ export function createApp(deps: WebDeps): Express {
       }
       const event = !current ? "connect" : current.address.trim().toLowerCase() === verifiedAddress ? "reconnect" : "replace_address";
       assertMailboxConnectionCapacity(repo.db, orgId, verifiedAddress);
-      const saved = transitionMailboxConnection(repo, orgId, event, {
+      const saveVerifiedConnection = () => transitionMailboxConnection(repo, orgId, event, {
         actor: req.staff!.username,
         address: verifiedAddress,
         clientId,
@@ -3285,6 +3529,31 @@ export function createApp(deps: WebDeps): Express {
         grantedScopes: grantedScopes.join(" "),
         verifiedAt: new Date().toISOString(),
       });
+      if (transaction.desktopReturn) {
+        if (!req.sessionId) throw new Error("Desktop mailbox return requires its browser session");
+        // Provider calls happen before this lock. Recheck both the original
+        // desktop session and this browser session, then save + issue atomically.
+        const outcome = repo.db.transaction(() => {
+          if (!repo.desktopMailboxFlowActive({
+            state,
+            origin: desktopOrigin,
+            staffId: req.staff!.id,
+            organizationId: orgId,
+            browserSession: req.sessionId!,
+          })) return null;
+          const saved = saveVerifiedConnection();
+          if (!saved) throw new Error("Verified mailbox connection was not saved");
+          repo.audit(null, req.staff!.username, "gmail_profile_verified", `organization ${orgId}: Gmail profile and required scopes verified`);
+          return desktopReturnLocation("mailbox", req.staff!.id, req.sessionId!, state, desktopChallenge, desktopOrigin, orgId);
+        }).immediate() as string | null;
+        if (!outcome) {
+          repo.audit(null, req.staff!.username, "desktop_oauth_callback_refused", `organization ${orgId}: reason=session_binding`);
+          return res.redirect(settingsBack("The desktop or browser session changed during mailbox authorization. Nothing was saved; return to the desktop app and start again."));
+        }
+        setNoStore(res);
+        return res.redirect(outcome);
+      }
+      const saved = saveVerifiedConnection();
       repo.audit(null, req.staff!.username, "gmail_profile_verified", `organization ${orgId}: Gmail profile and required scopes verified`);
       return res.redirect(settingsBack(`Gmail verified for ${saved?.address ?? verifiedAddress}. Required read and send access is confirmed.`));
     } catch (error) {

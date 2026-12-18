@@ -22,6 +22,10 @@ on:
   pull_request:
     paths:
       - "desktop/**"
+      - "src/**"
+      - "test/**"
+      - "package.json"
+      - "package-lock.json"
       - ".github/workflows/windows-desktop.yml"
 
 permissions:
@@ -32,6 +36,146 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  auth-runtime-proof:
+    name: web regression + pinned Electron/Edge auth + CHIPS restart proof
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.13"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Install web app and desktop
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix desktop ci --no-audit --no-fund
+
+      - name: Typecheck web, desktop and proof backend
+        run: |
+          npm run typecheck
+          npm --prefix desktop run typecheck
+          npx tsc --noEmit --target ES2022 --module commonjs --moduleResolution node --allowImportingTsExtensions --resolveJsonModule --strict --skipLibCheck --esModuleInterop --types node desktop/scripts/proof-backend.ts --pretty false
+          node --check desktop/scripts/proof-auth.cjs
+          node --check desktop/scripts/proof-activate.cjs
+
+      - name: Test web
+        run: npm test -- --reporter=dot
+
+      - name: Test desktop and protocol helpers
+        run: npm --prefix desktop test
+
+      - name: Create ephemeral HTTPS trust and Edge protocol policy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $proof = Join-Path $env:RUNNER_TEMP "ars-auth-proof"
+          "PROOF_DIR=$proof" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & "$env:GITHUB_WORKSPACE\desktop\scripts\windows\write-https-cert.ps1" -OutDir $proof
+          if ($LASTEXITCODE -ne 0) { throw "certificate generation failed" }
+          certutil -user -addstore Root "$proof\cert.der"
+          if ($LASTEXITCODE -ne 0) { throw "ephemeral CA trust failed" }
+
+          $edge = @(
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $edge) { throw "Microsoft Edge is required for the system-browser proof" }
+          $policyPath = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
+          New-Item -Path $policyPath -Force | Out-Null
+          $protocolPolicy = '[{"allowed_origins":["https://localhost:8443"],"protocol":"ars-desktop"}]'
+          Set-ItemProperty -Path $policyPath -Name AutoLaunchProtocolsFromOrigins -Type String -Value $protocolPolicy
+          Set-ItemProperty -Path $policyPath -Name DoNotSilentlyBlockProtocolsFromOrigins -Type String -Value $protocolPolicy
+          Set-ItemProperty -Path $policyPath -Name AutoLaunchProtocolsComponentEnabled -Type DWord -Value 1
+
+          $profile = Join-Path $env:RUNNER_TEMP "ars-auth-profile"
+          $database = Join-Path $env:RUNNER_TEMP "ars-auth-proof.sqlite3"
+          New-Item -ItemType Directory -Force $profile | Out-Null
+          @(
+            "ARS_PROOF_EDGE=$edge",
+            "ARS_PROOF_ORIGIN=https://localhost:8443",
+            "ARS_PROOF_USER_DATA=$profile",
+            "ARS_PROOF_DB=$database",
+            "ARS_PROOF_CONTROL_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "NODE_EXTRA_CA_CERTS=$proof\ca.pem"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run real Edge and pinned Electron authentication/restart proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = $env:GITHUB_WORKSPACE
+          $env:ARS_PROOF_HTTPS_KEY = Join-Path $env:PROOF_DIR "key.pem"
+          $env:ARS_PROOF_HTTPS_CERT = Join-Path $env:PROOF_DIR "cert.pem"
+          $writeResult = Join-Path $env:RUNNER_TEMP "auth-write.json"
+          $readResult = Join-Path $env:RUNNER_TEMP "auth-read.json"
+          $env:ARS_PROOF_OUT = $writeResult
+          Remove-Item Env:ARS_PROOF_WRITE_RESULT -ErrorAction SilentlyContinue
+          $backendOut = Join-Path $env:RUNNER_TEMP "auth-backend.log"
+          $backendErr = Join-Path $env:RUNNER_TEMP "auth-backend.err.log"
+          $backend = Start-Process node -ArgumentList @("node_modules/tsx/dist/cli.mjs", "desktop/scripts/proof-backend.ts") -WorkingDirectory $root -PassThru -RedirectStandardOutput $backendOut -RedirectStandardError $backendErr
+          try {
+            $healthy = $false
+            foreach ($i in 1..60) {
+              if ($backend.HasExited) { break }
+              try {
+                $health = Invoke-RestMethod "https://localhost:8443/healthz" -TimeoutSec 2
+                if ($health.ok) { $healthy = $true; break }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $healthy) { throw "real ARS proof backend never became healthy" }
+
+            & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --write
+            if ($LASTEXITCODE -ne 0) {
+              if (Test-Path $writeResult) { Get-Content $writeResult }
+              throw "pinned Electron/Edge write-phase proof failed"
+            }
+            $env:ARS_PROOF_WRITE_RESULT = $writeResult
+            $env:ARS_PROOF_OUT = $readResult
+            & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --read
+            if ($LASTEXITCODE -ne 0) {
+              if (Test-Path $readResult) { Get-Content $readResult }
+              throw "pinned Electron restart proof failed"
+            }
+            if (-not (Test-Path $writeResult) -or -not (Test-Path $readResult)) { throw "proof evidence was not written" }
+            Get-Content $readResult
+          } finally {
+            if (-not $backend.HasExited) { Stop-Process -Id $backend.Id -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $backendErr) { Get-Content $backendErr -Tail 30 }
+          }
+
+      - name: Publish non-secret runtime proof results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-auth-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/auth-write.json
+            ${{ runner.temp }}/auth-read.json
+            ${{ runner.temp }}/auth-backend.log
+            ${{ runner.temp }}/auth-backend.err.log
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Remove ephemeral trust, policy and proof data
+        if: always()
+        shell: pwsh
+        run: |
+          $policyPath = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
+          Remove-ItemProperty -Path $policyPath -Name AutoLaunchProtocolsFromOrigins,DoNotSilentlyBlockProtocolsFromOrigins,AutoLaunchProtocolsComponentEnabled -ErrorAction SilentlyContinue
+          Remove-Item "HKCU:\Software\Classes\ars-desktop" -Recurse -Force -ErrorAction SilentlyContinue
+          if ($env:PROOF_DIR -and (Test-Path "$env:PROOF_DIR\thumbprint.txt")) {
+            $thumbprint = Get-Content "$env:PROOF_DIR\thumbprint.txt" -Raw
+            certutil -user -delstore Root $thumbprint.Trim()
+          }
+          if ($env:ARS_PROOF_USER_DATA) { Remove-Item -Recurse -Force $env:ARS_PROOF_USER_DATA -ErrorAction SilentlyContinue }
+          if ($env:ARS_PROOF_DB) { Remove-Item -Force "$env:ARS_PROOF_DB*" -ErrorAction SilentlyContinue }
+          if ($env:PROOF_DIR) { Remove-Item -Recurse -Force $env:PROOF_DIR -ErrorAction SilentlyContinue }
+
   build-msix:
     name: build shell + unsigned MSIX (Store-shaped, placeholder identity)
     runs-on: windows-latest

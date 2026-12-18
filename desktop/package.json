@@ -2,21 +2,23 @@
   "name": "ars-desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "ARS Automated Reply System \u2014 Windows desktop shell. Loads the existing ARS web app (src/web) unchanged from a configured backend URL. Local-proof builds are NOT FOR STORE SUBMISSION (see identity.config.json).",
+  "description": "ARS Automated Reply System \u2014 Windows desktop shell. Loads the existing ARS web app (src/web) with the versioned desktop return protocol. Local-proof builds are NOT FOR STORE SUBMISSION (see identity.config.json).",
   "author": "LOCAL PROOF ONLY \u2014 NOT FOR STORE SUBMISSION",
   "license": "UNLICENSED",
   "main": "dist/main.js",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json && node scripts/copy-pages.mjs",
-    "test": "npm run build && node --test test/config.test.mjs test/policy.test.mjs test/manifest.test.mjs",
+    "test": "npm run build && node --test test/config.test.mjs test/policy.test.mjs test/auth-return.test.mjs test/manifest.test.mjs",
     "start": "npm run build && electron .",
     "validate-config": "npm run build && electron . --validate-config",
     "pack:dir": "npm run build && electron-builder --win dir --x64 --config electron-builder.config.cjs",
     "manifest": "node scripts/generate-manifest.mjs",
     "package:msix": "node scripts/package-msix.mjs"
   },
-  "dependencies": {},
+  "dependencies": {
+    "tldts": "7.6.9"
+  },
   "devDependencies": {
     "@types/node": "22.20.8",
     "electron": "45.7.0",

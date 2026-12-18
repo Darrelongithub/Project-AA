@@ -33,6 +33,14 @@ test("precedence: env beats saved beats build-default beats local-proof default"
   assert.equal(fallback.source, "local-proof-default");
 });
 
+test("loopback development opt-in is explicit config, not a URL validation bypass", () => {
+  const off = resolveBackendUrl({ envUrl: "http://localhost:8080" });
+  const on = resolveBackendUrl({ envUrl: "http://localhost:8080", allowInsecureDevelopment: true });
+  assert.equal(off.ok && off.allowInsecureDevelopment, false);
+  assert.equal(on.ok && on.allowInsecureDevelopment, true);
+  assert.equal(resolveBackendUrl({ envUrl: "http://192.168.1.20:8080", allowInsecureDevelopment: true }).ok, true);
+});
+
 test("an invalid high-precedence value fails instead of silently falling through", () => {
   const r = resolveBackendUrl({ envUrl: "ht!tp://bad", savedUrl: "http://localhost:8080" });
   assert.equal(r.ok, false);

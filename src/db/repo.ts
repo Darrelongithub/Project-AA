@@ -48,6 +48,7 @@ import { instantIso, retentionDue } from "./retention";
 import { seedStarterTemplates } from "./seed";
 import { normalizeUsername } from "../util/username";
 import { decryptSecret, encryptSecret, isEncryptedSecret, secretsEncryptionAvailable } from "../util/secretbox";
+import { canonicalDesktopOrigin, desktopVerifierChallenge, isDesktopChallenge, isDesktopState, isDesktopVerifier } from "../util/desktop-auth";
 
 const nowIso = () => new Date().toISOString();
 
@@ -113,6 +114,20 @@ export interface OAuthTransaction {
   staffId: number | null;
   /** The tenant the flow was started for (null for pre-tenant rows). */
   organizationId: number | null;
+  /** Present only for an explicit desktop-shell browser handoff. */
+  desktopReturn?: true;
+  /** Public S256 challenge bound to the desktop-generated state. */
+  desktopChallenge?: string;
+  /** Exact canonical backend origin bound at the marked start. */
+  desktopOrigin?: string;
+}
+
+export type DesktopHandoffPurpose = "signin" | "mailbox";
+export interface DesktopHandoffExchange {
+  purpose: DesktopHandoffPurpose;
+  staff: StaffUser;
+  organizationId: number | null;
+  session: { token: string; csrf: string; expiresAt: string };
 }
 
 /** A tenant's Gmail connection, credentials decrypted, or null when absent. */
@@ -5154,6 +5169,254 @@ export class Repo {
    * putting raw state values in the database or sharing one global nonce.
    */
   /**
+   * Bind a mailbox browser start to the existing DESKTOP administrator and
+   * tenant. The returned ticket is only a reference: redeeming it never creates
+   * a browser session and never returns the desktop session id.
+   */
+  issueDesktopFlowTicket(input: {
+    currentSession: string;
+    purpose: DesktopHandoffPurpose;
+    state: string;
+    challenge: string;
+    origin: string;
+    now?: number;
+    ttlMs?: number;
+  }): string {
+    const now = input.now ?? Date.now();
+    const ttlMs = input.ttlMs ?? 5 * 60_000;
+    const origin = canonicalDesktopOrigin(input.origin);
+    if (!Number.isFinite(now) || !Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 5 * 60_000
+      || !isDesktopState(input.currentSession) || !isDesktopState(input.state)
+      || !isDesktopChallenge(input.challenge) || !origin || origin !== input.origin
+      || input.purpose !== "mailbox") throw new Error("Invalid desktop flow ticket request");
+    const desktopSession = this.getSession(input.currentSession);
+    const organizationId = desktopSession?.staff.organization_id;
+    const staff = desktopSession ? this.getStaff(desktopSession.staff.id) : undefined;
+    if (!desktopSession || !staff || staff.active !== 1 || staff.role !== "admin"
+      || !Number.isInteger(organizationId) || Number(organizationId) <= 0
+      || this.organizationSuspension(organizationId!).suspendedAt) {
+      throw new Error("Desktop flow ticket session is not an active administrator");
+    }
+    const ticket = crypto.randomBytes(32).toString("hex");
+    const ticketHash = crypto.createHash("sha256").update(ticket).digest("hex");
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    const nowIso = new Date(now).toISOString();
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM desktop_flow_tickets WHERE expires_at <= ?").run(nowIso);
+      this.db.prepare(`INSERT INTO desktop_flow_tickets
+        (ticket_hash, staff_id, session_token, organization_id, purpose, state_hash, desktop_challenge, origin, expires_at)
+        VALUES (?,?,?,?, 'mailbox', ?,?,?,?)`)
+        .run(ticketHash, staff.id, input.currentSession, organizationId, stateHash, input.challenge, origin,
+          new Date(now + ttlMs).toISOString());
+    }).immediate();
+    return ticket;
+  }
+
+  /** Consume a mailbox start only for the same browser staff/tenant/origin. */
+  consumeDesktopFlowTicket(input: {
+    ticket: string;
+    purpose: DesktopHandoffPurpose;
+    state: string;
+    challenge: string;
+    origin: string;
+    staffId: number;
+    organizationId: number;
+    now?: number;
+  }): { staffId: number; organizationId: number } | null {
+    const origin = canonicalDesktopOrigin(input.origin);
+    const nowMs = input.now ?? Date.now();
+    if (!isDesktopState(input.ticket) || !isDesktopState(input.state)
+      || !isDesktopChallenge(input.challenge) || !origin || origin !== input.origin
+      || input.purpose !== "mailbox" || !Number.isFinite(nowMs)
+      || !Number.isInteger(input.staffId) || input.staffId <= 0
+      || !Number.isInteger(input.organizationId) || input.organizationId <= 0) return null;
+    const now = new Date(nowMs).toISOString();
+    const ticketHash = crypto.createHash("sha256").update(input.ticket).digest("hex");
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    return this.db.transaction(() => {
+      const claimed = this.db.prepare(`UPDATE desktop_flow_tickets SET consumed_at = ?
+        WHERE ticket_hash = ? AND purpose = 'mailbox' AND state_hash = ?
+          AND desktop_challenge = ? AND origin = ? AND consumed_at IS NULL AND expires_at > ?`)
+        .run(now, ticketHash, stateHash, input.challenge, origin, now).changes;
+      if (claimed !== 1) return null;
+      const binding = this.db.prepare(`SELECT t.staff_id AS staff_id, t.session_token AS session_token,
+          t.organization_id AS organization_id
+        FROM desktop_flow_tickets t
+        JOIN sessions s ON s.token = t.session_token AND s.staff_id = t.staff_id AND s.expires_at > ?
+        JOIN staff_users u ON u.id = t.staff_id AND u.active = 1 AND u.role = 'admin'
+        WHERE t.ticket_hash = ?`)
+        .get(now, ticketHash) as { staff_id: number; session_token: string; organization_id: number } | undefined;
+      if (!binding || binding.staff_id !== input.staffId || binding.organization_id !== input.organizationId
+        || this.organizationSuspension(binding.organization_id).suspendedAt) return null;
+      const desktopSession = this.getSession(binding.session_token);
+      if (!desktopSession || desktopSession.staff.id !== input.staffId || desktopSession.staff.role !== "admin"
+        || desktopSession.staff.organization_id !== input.organizationId) return null;
+      return { staffId: binding.staff_id, organizationId: binding.organization_id };
+    }).immediate();
+  }
+
+  /** Recheck both sides of a mailbox flow while its final write lock is held. */
+  desktopMailboxFlowActive(input: {
+    state: string;
+    origin: string;
+    staffId: number;
+    organizationId: number;
+    browserSession: string;
+    now?: number;
+  }): boolean {
+    const origin = canonicalDesktopOrigin(input.origin);
+    if (!isDesktopState(input.state) || !origin || origin !== input.origin
+      || !isDesktopState(input.browserSession) || !Number.isFinite(input.now ?? Date.now())) return false;
+    const now = new Date(input.now ?? Date.now()).toISOString();
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    const flow = this.db.prepare(`SELECT t.session_token AS session_token
+      FROM desktop_flow_tickets t
+      JOIN sessions s ON s.token = t.session_token AND s.staff_id = t.staff_id AND s.expires_at > ?
+      WHERE t.state_hash = ? AND t.origin = ? AND t.staff_id = ? AND t.organization_id = ?
+        AND t.consumed_at IS NOT NULL`)
+      .get(now, stateHash, origin, input.staffId, input.organizationId) as { session_token: string } | undefined;
+    if (!flow) return false;
+    const desktopSession = this.getSession(flow.session_token);
+    const browserSession = this.getSession(input.browserSession);
+    return Boolean(desktopSession && browserSession
+      && desktopSession.staff.id === input.staffId && browserSession.staff.id === input.staffId
+      && desktopSession.staff.role === "admin" && browserSession.staff.role === "admin"
+      && desktopSession.staff.organization_id === input.organizationId
+      && browserSession.staff.organization_id === input.organizationId
+      && !this.organizationSuspension(input.organizationId).suspendedAt);
+  }
+
+  /**
+   * Issue a browser -> desktop return code after an authenticated callback.
+   * The raw code is returned once to the route; only its SHA-256 hash is
+   * stored. The existing browser session is a foreign key, so exchange can
+   * prove both its continued validity and its staff-account binding.
+   */
+  issueDesktopHandoff(input: {
+    staffId: number;
+    sessionToken: string;
+    purpose: DesktopHandoffPurpose;
+    state: string;
+    challenge: string;
+    origin: string;
+    organizationId: number | null;
+    now?: number;
+    ttlMs?: number;
+  }): string {
+    const now = input.now ?? Date.now();
+    const ttlMs = input.ttlMs ?? 5 * 60_000;
+    const origin = canonicalDesktopOrigin(input.origin);
+    if (!Number.isFinite(now) || !Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 5 * 60_000
+      || !isDesktopState(input.sessionToken) || !isDesktopState(input.state)
+      || !isDesktopChallenge(input.challenge) || !origin || origin !== input.origin
+      || (input.purpose !== "signin" && input.purpose !== "mailbox")
+      || (input.purpose === "mailbox"
+        ? !Number.isInteger(input.organizationId) || Number(input.organizationId) <= 0
+        : input.organizationId !== null)) {
+      throw new Error("Invalid desktop handoff request");
+    }
+    const browserSession = this.getSession(input.sessionToken);
+    const staff = this.getStaff(input.staffId);
+    if (!browserSession || browserSession.staff.id !== input.staffId
+      || !staff || staff.active !== 1 || (input.purpose === "mailbox" && staff.role !== "admin")
+      || (input.purpose === "mailbox" && browserSession.staff.organization_id !== input.organizationId)
+      || this.organizationSuspension(input.purpose === "mailbox" ? input.organizationId! : staff.organization_id ?? 1).suspendedAt) {
+      throw new Error("Desktop handoff session does not match an active staff account");
+    }
+    const code = crypto.randomBytes(32).toString("hex"); // 256 random bits
+    const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    const nowIso = new Date(now).toISOString();
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM desktop_handoff_codes WHERE expires_at <= ?").run(nowIso);
+      this.db.prepare(`INSERT INTO desktop_handoff_codes
+        (code_hash, staff_id, session_token, purpose, organization_id, state_hash, desktop_challenge, origin, expires_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`)
+        .run(codeHash, input.staffId, input.sessionToken, input.purpose, input.organizationId, stateHash, input.challenge, origin, new Date(now + ttlMs).toISOString());
+    }).immediate();
+    return code;
+  }
+
+  /**
+   * Atomically spend a return code and create a DISTINCT desktop session.
+   * The presented state must hash to the state bound at the authenticated
+   * callback, and S256(verifier) must equal the challenge bound to both the
+   * OAuth transaction and this handoff. Unknown, expired, replayed,
+   * wrong-purpose/state/verifier/account, revoked-session, inactive-account
+   * and suspended-workspace cases all return null. The verifier and raw state
+   * are never persisted; the original browser session is never returned.
+   */
+  exchangeDesktopHandoff(input: {
+    code: string;
+    purpose: DesktopHandoffPurpose;
+    state: string;
+    verifier: string;
+    origin: string;
+    /** Existing desktop session; required and account/tenant-matched for mailbox. */
+    currentSession: string | null;
+    now?: number;
+  }): DesktopHandoffExchange | null {
+    const challenge = typeof input.verifier === "string" ? desktopVerifierChallenge(input.verifier) : null;
+    const origin = canonicalDesktopOrigin(input.origin);
+    if (!isDesktopState(input.code) || !isDesktopState(input.state) || !challenge || !isDesktopVerifier(input.verifier)
+      || !origin || origin !== input.origin
+      || (input.purpose !== "signin" && input.purpose !== "mailbox")
+      || (input.purpose === "mailbox" ? !isDesktopState(input.currentSession) : input.currentSession !== null)) return null;
+    const nowMs = input.now ?? Date.now();
+    if (!Number.isFinite(nowMs)) return null;
+    const now = new Date(nowMs).toISOString();
+    const codeHash = crypto.createHash("sha256").update(input.code).digest("hex");
+    const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
+    return this.db.transaction(() => {
+      // The conditional UPDATE is the single-use claim and checks every public
+      // binding before any session is created. IMMEDIATE takes the write lock
+      // before claiming, so two processes cannot both exchange the code.
+      const claimed = this.db.prepare(`UPDATE desktop_handoff_codes SET consumed_at = ?
+        WHERE code_hash = ? AND purpose = ? AND state_hash = ? AND desktop_challenge = ? AND origin = ?
+          AND consumed_at IS NULL AND expires_at > ?`)
+        .run(now, codeHash, input.purpose, stateHash, challenge, origin, now).changes;
+      if (claimed !== 1) return null;
+      const binding = this.db.prepare(`SELECT h.staff_id AS staff_id, h.session_token AS session_token,
+          h.organization_id AS handoff_organization_id, s.expires_at AS session_expires_at,
+          u.active AS active, u.organization_id AS organization_id, u.role AS role
+        FROM desktop_handoff_codes h
+        JOIN sessions s ON s.token = h.session_token AND s.staff_id = h.staff_id
+        JOIN staff_users u ON u.id = h.staff_id
+        WHERE h.code_hash = ? AND s.expires_at > ? AND u.active = 1`)
+        .get(codeHash, now) as { staff_id: number; session_token: string; handoff_organization_id: number | null; session_expires_at: string; active: number; organization_id: number | null; role: string } | undefined;
+      if (!binding || (input.purpose === "mailbox" && binding.role !== "admin")) return null;
+      const staff = this.getStaff(binding.staff_id);
+      if (!staff || staff.active !== 1 || (input.purpose === "mailbox" && staff.role !== "admin")) return null;
+      const browserSession = this.getSession(binding.session_token);
+      if (!browserSession || browserSession.staff.id !== binding.staff_id) return null;
+      const suspensionOrganization = input.purpose === "mailbox"
+        ? binding.handoff_organization_id
+        : browserSession.staff.organization_id;
+      if (suspensionOrganization === null || suspensionOrganization === undefined
+        || this.organizationSuspension(suspensionOrganization).suspendedAt) return null;
+      if (input.purpose === "mailbox") {
+        // Mailbox authorization must return to the SAME staff account and
+        // tenant that already existed in the desktop, not switch accounts or
+        // workspaces merely because the system browser had a different login.
+        if (binding.handoff_organization_id === null
+          || browserSession.staff.organization_id !== binding.handoff_organization_id) return null;
+        const currentSession = this.getSession(input.currentSession!);
+        if (!currentSession
+          || currentSession.staff.id !== binding.staff_id || currentSession.staff.role !== "admin"
+          || currentSession.staff.organization_id !== binding.handoff_organization_id) return null;
+      }
+      const session = this.createSession(staff.id);
+      // Commit the audit with the claim + new session. It intentionally holds
+      // only the staff actor and purpose — never codes, state or session ids.
+      this.audit(null, staff.username, "desktop_handoff_exchanged", `purpose=${input.purpose}`);
+      const organizationId = (input.purpose === "mailbox"
+        ? binding.handoff_organization_id
+        : browserSession.staff.organization_id) ?? null;
+      return { purpose: input.purpose, staff, organizationId, session };
+    }).immediate();
+  }
+
+  /**
    * Record a pending OAuth round trip.
    *
    * The row binds the state to more than a browser: the PURPOSE (sign in vs
@@ -5178,10 +5441,23 @@ export class Repo {
      */
     organizationId: number | null;
     sessionToken?: string | null;
+    desktopReturn?: boolean;
+    desktopChallenge?: string;
+    desktopOrigin?: string;
     expiresAt: string;
   }): void {
     if (!/^[a-f0-9]{64}$/i.test(input.state) || !/^[a-f0-9]{64}$/i.test(input.browserToken)) {
       throw new Error("Invalid OAuth transaction token");
+    }
+    const desktopReturn = input.desktopReturn === true;
+    const desktopOrigin = canonicalDesktopOrigin(input.desktopOrigin);
+    if (desktopReturn && !(["google_login", "gmail_connect"] as OAuthPurpose[]).includes(input.purpose)) {
+      throw new Error("Invalid desktop OAuth purpose");
+    }
+    if (desktopReturn ? !isDesktopState(input.state) || !isDesktopChallenge(input.desktopChallenge)
+      || !desktopOrigin || desktopOrigin !== input.desktopOrigin
+      : input.desktopChallenge !== undefined || input.desktopOrigin !== undefined) {
+      throw new Error("Invalid desktop OAuth binding");
     }
     const isMailbox = input.purpose === "gmail_connect";
     if (isMailbox) {
@@ -5201,11 +5477,14 @@ export class Repo {
     const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
     const browserHash = crypto.createHash("sha256").update(input.browserToken).digest("hex");
     const sessionHash = input.sessionToken ? crypto.createHash("sha256").update(input.sessionToken).digest("hex") : null;
+    const desktopChallenge = desktopReturn ? input.desktopChallenge! : null;
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM oauth_transactions WHERE expires_at <= ?").run(nowIso());
-      this.db.prepare(`INSERT INTO oauth_transactions (state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(stateHash, browserHash, input.purpose, input.staffId, organizationId, sessionHash, new Date(input.expiresAt).toISOString());
+      this.db.prepare(`INSERT INTO oauth_transactions
+        (state_hash, browser_hash, purpose, staff_id, organization_id, session_hash, desktop_return, desktop_challenge, desktop_origin, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(stateHash, browserHash, input.purpose, input.staffId, organizationId, sessionHash, desktopReturn ? 1 : 0,
+          desktopChallenge, desktopReturn ? desktopOrigin : null, new Date(input.expiresAt).toISOString());
     })();
   }
 
@@ -5228,10 +5507,10 @@ export class Repo {
     const stateHash = crypto.createHash("sha256").update(input.state).digest("hex");
     const browserHash = crypto.createHash("sha256").update(input.browserToken).digest("hex");
     return this.db.transaction(() => {
-      const row = this.db.prepare(`SELECT purpose, staff_id, organization_id, session_hash, browser_hash FROM oauth_transactions
+      const row = this.db.prepare(`SELECT purpose, staff_id, organization_id, session_hash, browser_hash, desktop_return, desktop_challenge, desktop_origin FROM oauth_transactions
         WHERE state_hash = ? AND expires_at > ?`)
         .get(stateHash, new Date(input.now ?? nowIso()).toISOString()) as
-        { purpose: OAuthPurpose; staff_id: number | null; organization_id: number | null; session_hash: string | null; browser_hash: string } | undefined;
+        { purpose: OAuthPurpose; staff_id: number | null; organization_id: number | null; session_hash: string | null; browser_hash: string; desktop_return: number; desktop_challenge: string | null; desktop_origin: string | null } | undefined;
       if (!row) return null;
       // A state presented from a DIFFERENT browser is refused WITHOUT spending
       // it: a stranger who learns a state string must not be able to cancel an
@@ -5251,7 +5530,16 @@ export class Repo {
         const requested = Number(input.organizationId);
         if (!Number.isInteger(requested) || requested !== row.organization_id) return null;
       }
-      return { purpose: row.purpose, staffId: row.staff_id, organizationId: row.organization_id };
+      return {
+        purpose: row.purpose,
+        staffId: row.staff_id,
+        organizationId: row.organization_id,
+        ...(row.desktop_return === 1 ? {
+          desktopReturn: true as const,
+          desktopChallenge: row.desktop_challenge ?? "",
+          desktopOrigin: row.desktop_origin ?? "",
+        } : {}),
+      };
     })();
   }
 

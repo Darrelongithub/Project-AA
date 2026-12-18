@@ -31,12 +31,31 @@ describe("signup integration with the tenant model", () => {
     expect(upgraded.pragma("user_version", { simple: true })).toBe(4);
     expect(upgraded.prepare("SELECT purpose, session_hash FROM oauth_transactions WHERE state_hash = ?").get("state-hash"))
       .toEqual({ purpose: "gmail_connect", session_hash: "session-hash" });
+    const oauthColumns = (upgraded.pragma("table_info(oauth_transactions)") as Array<{ name: string }>).map((column) => column.name);
+    expect(oauthColumns).toEqual(expect.arrayContaining(["desktop_return", "desktop_challenge", "desktop_origin"]));
+    expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('desktop_handoff_codes','desktop_flow_tickets') ORDER BY name").all())
+      .toEqual([{ name: "desktop_flow_tickets" }, { name: "desktop_handoff_codes" }]);
     expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_operations'").get())
       .toEqual({ name: "ai_operations" });
     expect(() => upgraded.prepare("INSERT INTO oauth_transactions (state_hash, browser_hash, purpose, expires_at) VALUES (?, ?, ?, ?)")
       .run("new-state", "browser-hash", "google_signup", "2100-01-01T00:00:00.000Z")).not.toThrow();
     expect(upgraded.pragma("foreign_key_check")).toEqual([]);
     upgraded.close();
+  });
+
+  it("creates constrained desktop handoff and mailbox flow storage on a fresh database", () => {
+    const db = openDb(":memory:");
+    try {
+      const handoff = db.pragma("table_info(desktop_handoff_codes)") as Array<{ name: string; notnull: number }>;
+      expect(handoff.find((column) => column.name === "origin")?.notnull).toBe(1);
+      expect(handoff.find((column) => column.name === "state_hash")?.notnull).toBe(1);
+      expect(handoff.find((column) => column.name === "desktop_challenge")?.notnull).toBe(1);
+      const tickets = db.pragma("table_info(desktop_flow_tickets)") as Array<{ name: string; notnull: number }>;
+      expect(tickets.find((column) => column.name === "session_token")?.notnull).toBe(1);
+      expect(tickets.find((column) => column.name === "organization_id")?.notnull).toBe(1);
+      expect(tickets.find((column) => column.name === "origin")?.notnull).toBe(1);
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+    } finally { db.close(); }
   });
 
   it("rolls back a conflicting linked email and does not create a workspace", () => {
