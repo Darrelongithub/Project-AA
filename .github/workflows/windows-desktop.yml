@@ -64,7 +64,20 @@ jobs:
           node --check desktop/scripts/proof-activate.cjs
 
       - name: Test web
-        run: npm test -- --reporter=dot
+        id: test-web
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "web-test.log"
+          npm test -- --reporter=dot *> $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $text = Get-Content -Raw $log
+            $tail = $text.Substring([Math]::Max(0, $text.Length - 16000))
+            Write-Output $tail
+            Write-Output "::error title=Windows web test tail::$([Uri]::EscapeDataString($tail))"
+            exit $code
+          }
+          Get-Content $log -Tail 30
 
       - name: Test desktop and protocol helpers
         run: npm --prefix desktop test
@@ -105,9 +118,11 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Run real Edge and pinned Electron authentication/restart proof
+        id: auth
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          "attempted=true" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           $root = $env:GITHUB_WORKSPACE
           $env:ARS_PROOF_HTTPS_KEY = Join-Path $env:PROOF_DIR "key.pem"
           $env:ARS_PROOF_HTTPS_CERT = Join-Path $env:PROOF_DIR "cert.pem"
@@ -148,8 +163,8 @@ jobs:
             if (Test-Path $backendErr) { Get-Content $backendErr -Tail 30 }
           }
 
-      - name: Publish non-secret runtime proof results
-        if: always()
+      - name: Publish Windows diagnostics and non-secret runtime proof
+        if: always() && (steps.test-web.outcome != 'skipped' || steps.auth.outputs.attempted == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: electron-auth-proof-${{ github.sha }}
@@ -158,8 +173,9 @@ jobs:
             ${{ runner.temp }}/auth-read.json
             ${{ runner.temp }}/auth-backend.log
             ${{ runner.temp }}/auth-backend.err.log
+            ${{ runner.temp }}/web-test.log
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Remove ephemeral trust, policy and proof data
         if: always()
