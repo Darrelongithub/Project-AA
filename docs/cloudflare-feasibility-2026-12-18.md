@@ -4,7 +4,7 @@
 **Repository:** `Darrelongithub/Project-AA`
 **Branch:** `arena/e1e79c5e-project-aa` (Arena-assigned session branch; session setup does not allow a custom branch, so `spike/cloudflare-hosting-feasibility` could not be used — recorded here per owner direction)
 **Base SHA:** `076e047462c868232fceccf115c3775a1a3bfc77` (fetched `origin/main` on 2026-12-18; matches the expected base exactly, no re-pin needed)
-**PR:** opened against `main`, not merged — see PR body for the link-back
+**PR:** [#67](https://github.com/Darrelongithub/Project-AA/pull/67) against `main` — open, not merged
 **Scope:** bounded spike. No production file was edited; production code was imported read-only by the isolated proof. No cloud account, Worker, database, bucket, queue, domain, or public listener was created. No real Gmail, payments, or AI spend.
 
 **Files changed (complete list, all additive):**
