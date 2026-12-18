@@ -17,6 +17,7 @@ import { log, logField } from "../util/log";
 import { EmailTooLargeError, classifyGmailError, type GmailClient } from "./gmailClient";
 import { PlanLimitExceededError } from "../billing/plans";
 import { markMonthlyCaseLimit } from "../billing/processing";
+import { receivedBeforeReconnectFloor } from "./sync";
 
 export async function ingestNewEmails(
   gmail: GmailClient,
@@ -28,7 +29,14 @@ export async function ingestNewEmails(
    *  a recipient header. */
   organizationId: number,
   /** Resume-window work is ordered by message receivedAt, not Gmail's page order. */
-  oldestFirst = false
+  oldestFirst = false,
+  /**
+   * The organization's D2 RECONNECT FLOOR (see `receivedBeforeReconnectFloor`),
+   * or null. A NORMAL sync passes the stored floor; the operator-explicit
+   * backfill (`syncOrganizationMailbox` with `lookbackDays` supplied) passes
+   * null and therefore still ingests deep history on purpose.
+   */
+  reconnectFloorAt: string | null = null
 ): Promise<ProcessResult[]> {
   const { repo } = ctx;
   // SUSPENSION: a suspended institution's mailbox is not polled at all. Nothing
@@ -109,6 +117,17 @@ export async function ingestNewEmails(
     } else {
       try { email = await gmail.fetchEmail(id); }
       catch (error) { handleFetchFailure(id, error); continue; }
+    }
+
+    // D2 RECONNECT FLOOR. The processed-mail ledger purge that follows a
+    // >90-day disconnect deleted this organization's "already processed"
+    // records, so pre-disconnect history would look new. Normal sync skips it;
+    // this happens BEFORE the pipeline, so a skipped message consumes no
+    // processing allowance (message/attachment/case) and creates no hold, case
+    // or reply. The operator-explicit backfill passes no floor at all.
+    if (receivedBeforeReconnectFloor(email.receivedAt, reconnectFloorAt)) {
+      log(`ingestion: ${logField(id)} received ${logField(email.receivedAt)} is before the reconnect floor — skipped (explicit backfill still ingests it)`, "warn");
+      continue;
     }
 
     // OWNERSHIP IS BOUND HERE — and checked, never assumed.
