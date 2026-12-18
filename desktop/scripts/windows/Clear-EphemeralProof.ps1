@@ -19,10 +19,10 @@ function Register-CleanupError {
     [Parameter(Mandatory = $true)][System.Management.Automation.ErrorRecord]$ErrorRecord
   )
   $script:failed = $true
-  $safe = "$Stage: $($ErrorRecord.Exception.GetType().FullName): $($ErrorRecord.Exception.Message)"
+  $safe = "${Stage}: $($ErrorRecord.Exception.GetType().FullName): $($ErrorRecord.Exception.Message)"
   if ($safe.Length -gt 1500) { $safe = $safe.Substring(0, 1500) }
   $script:errors += $safe
-  Write-Output "::error title=Proof cleanup $Stage::$([Uri]::EscapeDataString($safe))"
+  Write-Output "::error title=Proof cleanup ${Stage}::$([Uri]::EscapeDataString($safe))"
 }
 
 try {

@@ -138,7 +138,7 @@ jobs:
             $failures = @($clean -split '\r?\n' | Where-Object { $_ -match '^\s*FAIL\s+' } | ForEach-Object { $_.Trim() })
             for ($i = 0; $i -lt $failures.Count; $i++) {
               $title = "Windows web failure $($i + 1)/$($failures.Count)"
-              Write-Output "::error title=$title::$([Uri]::EscapeDataString($failures[$i]))"
+              Write-Output "::error title=${title}::$([Uri]::EscapeDataString($failures[$i]))"
             }
             $tail = $clean.Substring([Math]::Max(0, $clean.Length - 12000))
             Write-Output $tail

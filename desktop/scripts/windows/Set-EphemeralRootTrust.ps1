@@ -127,6 +127,6 @@ try {
   try { Write-ArsProofEvidence -Path $EvidencePath -Evidence $evidence } catch { }
   $safe = "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
   if ($safe.Length -gt 1500) { $safe = $safe.Substring(0, 1500) }
-  Write-Output "::error title=Ephemeral root $Operation::$([Uri]::EscapeDataString($safe))"
+  Write-Output "::error title=Ephemeral root ${Operation}::$([Uri]::EscapeDataString($safe))"
   throw
 }
