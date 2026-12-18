@@ -104,8 +104,12 @@ jobs:
             foreach ($name in @("cert.der", "ca.pem", "cert.pem", "key.pem", "thumbprint.txt")) {
               if (-not (Test-Path (Join-Path $proof $name))) { throw "certificate generator missing $name" }
             }
-            certutil -user -addstore Root "$proof\cert.der"
-            if ($LASTEXITCODE -ne 0) { throw "ephemeral CA trust failed" }
+            $trust = Start-Process certutil -ArgumentList @("-f", "-user", "-addstore", "Root", "$proof\cert.der") -NoNewWindow -PassThru
+            if (-not $trust.WaitForExit(30000)) {
+              Stop-Process -Id $trust.Id -Force -ErrorAction SilentlyContinue
+              throw "ephemeral CA trust timed out"
+            }
+            if ($trust.ExitCode -ne 0) { throw "ephemeral CA trust failed with exit code $($trust.ExitCode)" }
 
             $edge = @(
               "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
@@ -222,8 +226,12 @@ jobs:
           Remove-Item "HKCU:\Software\Classes\ars-desktop" -Recurse -Force -ErrorAction SilentlyContinue
           if ($env:PROOF_DIR -and (Test-Path "$env:PROOF_DIR\thumbprint.txt")) {
             $thumbprint = (Get-Content "$env:PROOF_DIR\thumbprint.txt" -Raw).Trim()
-            certutil -user -delstore Root $thumbprint
-            if ($LASTEXITCODE -ne 0) { throw "ephemeral CA trust removal failed" }
+            $remove = Start-Process certutil -ArgumentList @("-f", "-user", "-delstore", "Root", $thumbprint) -NoNewWindow -PassThru
+            if (-not $remove.WaitForExit(30000)) {
+              Stop-Process -Id $remove.Id -Force -ErrorAction SilentlyContinue
+              throw "ephemeral CA trust removal timed out"
+            }
+            if ($remove.ExitCode -ne 0) { throw "ephemeral CA trust removal failed with exit code $($remove.ExitCode)" }
             $remaining = Get-ChildItem "Cert:\CurrentUser\Root" | Where-Object { $_.Thumbprint -eq $thumbprint }
             if ($remaining) { throw "ephemeral CA is still trusted" }
           }
