@@ -104,7 +104,36 @@ jobs:
                 $redactedProbe -match 'ars-desktop://|BEGIN [A-Z0-9 ]*PRIVATE KEY|Bearer\s+[A-Za-z0-9_-]{43}') {
               throw "Diagnostic redaction self-test failed"
             }
-            $evidence = [ordered]@{ ok = $true; pathGuard = $true; powerShellSyntax = $scriptNames.Count; diagnosticRedaction = $true }
+            $annotationProbe = [ordered]@{
+              phase = "write"
+              stage = "synthetic"
+              error = "synthetic $secret64"
+              deepLinkActivations = 1
+              protocolInvocations = 1
+              malformedDeepLinkActivations = 0
+              lastActivatedFlow = "signin"
+              externalLaunches = 1
+              passwordResumes = 0
+              arsProofState = [ordered]@{ providerAuthorizations = 1; identityCallbacks = 1 }
+              diagnostics = [ordered]@{
+                fetch = [ordered]@{ synthetic = [ordered]@{ calls = 1; resolved = 1; failed = 0 } }
+                cookies = [ordered]@{}
+                parsers = [ordered]@{}
+                transactions = [ordered]@{}
+              }
+              mainStatus = [ordered]@{ scheme = "file"; localPage = "google-handoff.html" }
+              externalPageLocations = @([ordered]@{ scheme = "about" })
+            }
+            $annotationPath = Join-Path $env:RUNNER_TEMP "annotation-probe.json"
+            Write-ArsProofEvidence -Path $annotationPath -Evidence $annotationProbe
+            $annotationOutput = @(Write-ArsProofResultAnnotations -Path $annotationPath)
+            $joinedAnnotations = $annotationOutput -join "`n"
+            if ($annotationOutput.Count -ne 6 -or $joinedAnnotations.Contains($secret64) -or
+                -not ($annotationOutput[0].Contains("Proof activation and backend"))) {
+              throw "Proof annotation self-test failed"
+            }
+            Remove-Item -LiteralPath $annotationPath -Force
+            $evidence = [ordered]@{ ok = $true; pathGuard = $true; powerShellSyntax = $scriptNames.Count; diagnosticRedaction = $true; annotationFormatting = $true }
             foreach ($key in $runner.Keys) { $evidence[$key] = $runner[$key] }
             Write-ArsProofEvidence -Path (Join-Path $env:RUNNER_TEMP "trust-preflight.json") -Evidence $evidence
           } catch {
@@ -313,11 +342,8 @@ jobs:
             if ($details.Length -gt 2000) { $details = $details.Substring(0, 2000) }
             Write-Output "::error title=Electron/Edge proof::$([Uri]::EscapeDataString($details))"
             foreach ($file in @($env:ARS_PROOF_OUT, $env:ARS_PROOF_WRITE_RESULT)) {
-              if ($file -and (Test-Path $file)) {
-                $evidence = (Get-Content -Raw $file).Trim()
-                $evidence = Protect-ArsProofDiagnosticText $evidence
-                if ($evidence.Length -gt 1000) { $evidence = $evidence.Substring(0, 1000) }
-                Write-Output "::error title=Non-secret proof evidence::$([Uri]::EscapeDataString($evidence))"
+              if ($file -and (Test-Path -LiteralPath $file)) {
+                Write-ArsProofResultAnnotations -Path $file
               }
             }
             exit 1

@@ -221,22 +221,23 @@ The `auth-runtime-proof` job is designed to produce `auth-write.json` and
   codes, verifiers, tickets, private keys or deep-link URLs.
 
 **Current status: the pinned runtime, HTTPS backend health, LocalMachine trust
-setup and cleanup passed at `d734d86`, but authentication is not yet proven.** In
-[run 50345404459](https://github.com/Darrelongithub/Project-AA/actions/runs/50345404459),
-Electron `45.7.0` and Edge `159.0.4402.55` launched, the real throwaway ARS
-backend became healthy, and Edge launched with certificate verification enabled.
-One protocol invocation reached Electron, but the write phase timed out during
-Google sign-in return. Trust setup, exact-thumbprint removal, temporary-data
-cleanup and artifact upload succeeded. The current revision tightens canonical
-activation counting and adds non-secret parser/backend/window diagnostics; it has
-not yet been rerun. The PR Checks page and artifact for the current SHA are
-authoritative.
+setup and cleanup steps passed at `baa0c5d`, but authentication is not yet
+proven.** In [run 50346191069](https://github.com/Darrelongithub/Project-AA/actions/runs/50346191069),
+Electron `45.7.0` and Edge `159.0.4402.55` launched and the real throwaway ARS
+backend became healthy. One canonical `signin` protocol invocation reached
+Electron with no malformed invocation; the main window then showed the handoff
+return error and the write phase timed out. Trust setup, cleanup and artifact
+upload steps succeeded. The current revision adds fixed-outcome
+fetch/cookie/parser/transaction diagnostics and preflight-tested short
+annotations; it has not yet been rerun. The PR Checks page and artifact for the
+current SHA are authoritative.
 
 | Runtime assertion | Current evidence |
 | --- | --- |
-| LocalMachine CA import and exact removal with temporary-key cleanup | **Passed at `d734d86`**; revalidate on the current SHA |
+| LocalMachine CA import | **Setup step passed at `baa0c5d`**; revalidate on the current SHA |
+| Exact owned-certificate removal and temporary-key cleanup | Cleanup step passed; downloaded evidence and the exact ownership match remain unresolved |
 | Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the write flow did not complete |
-| Edge activates the canonical custom protocol | **Not proven**; one invocation was observed, but canonical return did not complete |
+| Edge activates the canonical custom protocol | **Partial only**; one canonical `signin` invocation was observed, but the return exchange failed |
 | Partitioned HttpOnly session survives a fresh Electron process | **Not proven**; no successful restart assertion |
 
 Update this section with the current run link and observed result only after

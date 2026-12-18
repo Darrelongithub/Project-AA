@@ -112,3 +112,52 @@ function Write-ArsProofDiagnosticLog {
   New-Item -ItemType Directory -Force $parent | Out-Null
   [IO.File]::WriteAllText($full, $safe, [System.Text.UTF8Encoding]::new($false))
 }
+
+function Write-ArsProofResultAnnotation {
+  param(
+    [Parameter(Mandatory = $true)][string]$Title,
+    [AllowNull()][object]$Evidence
+  )
+  $json = ConvertTo-Json -InputObject $Evidence -Depth 6 -Compress
+  if ($null -eq $json) { $json = "null" }
+  $safe = Protect-ArsProofDiagnosticText ([string]$json)
+  if ($safe.Length -gt 900) { $safe = $safe.Substring(0, 900) }
+  Write-Output "::error title=${Title}::$([Uri]::EscapeDataString($safe))"
+}
+
+function Write-ArsProofResultAnnotations {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  if (-not (Test-ArsProofTemporaryPath $Path)) {
+    throw "Proof result annotations require a path outside the repository and under RUNNER_TEMP"
+  }
+  $parsed = $null
+  try { $parsed = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json } catch { }
+  if ($null -eq $parsed) {
+    $raw = (Get-Content -Raw -LiteralPath $Path).Trim()
+    Write-ArsProofResultAnnotation -Title "Non-secret proof evidence" -Evidence $raw
+    return
+  }
+  $activation = [ordered]@{
+    phase = $parsed.phase
+    stage = $parsed.stage
+    error = $parsed.error
+    deepLinkActivations = $parsed.deepLinkActivations
+    protocolInvocations = $parsed.protocolInvocations
+    malformedDeepLinkActivations = $parsed.malformedDeepLinkActivations
+    lastActivatedFlow = $parsed.lastActivatedFlow
+    externalLaunches = $parsed.externalLaunches
+    passwordResumes = $parsed.passwordResumes
+    backend = $parsed.arsProofState
+  }
+  $window = [ordered]@{
+    mainStatus = $parsed.mainStatus
+    externalPageLocations = $parsed.externalPageLocations
+    driverError = $parsed.driverError
+  }
+  Write-ArsProofResultAnnotation -Title "Proof activation and backend" -Evidence $activation
+  Write-ArsProofResultAnnotation -Title "Proof fetch outcomes" -Evidence $parsed.diagnostics.fetch
+  Write-ArsProofResultAnnotation -Title "Proof cookie outcomes" -Evidence $parsed.diagnostics.cookies
+  Write-ArsProofResultAnnotation -Title "Proof parser outcomes" -Evidence $parsed.diagnostics.parsers
+  Write-ArsProofResultAnnotation -Title "Proof transaction outcomes" -Evidence $parsed.diagnostics.transactions
+  Write-ArsProofResultAnnotation -Title "Proof window state" -Evidence $window
+}

@@ -13,8 +13,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { app, BrowserWindow, shell } = require("electron");
 const { chromium } = require("playwright-core");
-const { DesktopCookieTransport } = require("../dist/desktop-cookies.js");
-const { desktopReturnFromArgv } = require("../dist/auth-return.js");
+const desktopCookies = require("../dist/desktop-cookies.js");
+const { DesktopCookieTransport } = desktopCookies;
+const authReturn = require("../dist/auth-return.js");
+const { desktopReturnFromArgv } = authReturn;
 
 const phase = process.argv.includes("--read") ? "read" : process.argv.includes("--write") ? "write" : null;
 const origin = process.env.ARS_PROOF_ORIGIN || "";
@@ -42,6 +44,179 @@ const result = {
     node: process.versions.node,
   },
 };
+
+const diagnostics = { fetch: {}, cookies: {}, parsers: {}, transactions: {} };
+let diagnosticsInstalled = false;
+function diagnosticBucket(group, key) {
+  if (!diagnostics[group][key]) diagnostics[group][key] = { calls: 0, resolved: 0, failed: 0 };
+  return diagnostics[group][key];
+}
+
+function installProofDiagnostics() {
+  if (diagnosticsInstalled) return;
+  diagnosticsInstalled = true;
+  const originalFetch = globalThis.fetch;
+  const knownPaths = new Set([
+    "/auth/desktop/exchange",
+    "/auth/desktop/browser-start",
+    "/auth/desktop/session",
+    "/__proof/state",
+  ]);
+  globalThis.fetch = async (input, init) => {
+    let key = "invalid";
+    try {
+      const raw = typeof input === "string" || input instanceof URL
+        ? String(input)
+        : typeof Request !== "undefined" && input instanceof Request ? input.url : "";
+      const url = new URL(raw);
+      key = url.origin === origin && knownPaths.has(url.pathname) ? url.pathname : "other";
+    } catch { /* retain the fixed invalid bucket */ }
+    const bucket = diagnosticBucket("fetch", key);
+    bucket.calls += 1;
+    try {
+      const response = await originalFetch.call(globalThis, input, init);
+      bucket.resolved += 1;
+      const status = String(response.status);
+      bucket.statuses ??= {};
+      bucket.statuses[status] = (bucket.statuses[status] ?? 0) + 1;
+      const contentType = (response.headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+      const safeType = ["application/json", "text/html", "text/plain"].includes(contentType) ? contentType : "other";
+      bucket.contentTypes ??= {};
+      bucket.contentTypes[safeType] = (bucket.contentTypes[safeType] ?? 0) + 1;
+      const setCookies = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : [];
+      const cookieCount = String(setCookies.length);
+      bucket.setCookieCounts ??= {};
+      bucket.setCookieCounts[cookieCount] = (bucket.setCookieCounts[cookieCount] ?? 0) + 1;
+      const originalMethod = response.text;
+      const originalText = originalMethod.bind(response);
+      response.text = async () => {
+        bucket.textCalls = (bucket.textCalls ?? 0) + 1;
+        try {
+          const text = await originalText();
+          bucket.textResolved = (bucket.textResolved ?? 0) + 1;
+          const size = text.length === 0 ? "empty" : text.length <= 16_384 ? "valid" : "tooLarge";
+          bucket.textSizes ??= {};
+          bucket.textSizes[size] = (bucket.textSizes[size] ?? 0) + 1;
+          return text;
+        } catch (error) {
+          bucket.textFailed = (bucket.textFailed ?? 0) + 1;
+          throw error;
+        }
+      };
+      proofAssert(response.text !== originalMethod, "proof response instrumentation could not be installed");
+      return response;
+    } catch (error) {
+      bucket.failed += 1;
+      const name = error instanceof Error && ["TypeError", "AbortError", "TimeoutError"].includes(error.name)
+        ? error.name : "Other";
+      bucket.errorNames ??= {};
+      bucket.errorNames[name] = (bucket.errorNames[name] ?? 0) + 1;
+      throw error;
+    }
+  };
+
+  for (const name of ["readCurrentDesktopSession", "installDesktopSessionCookie"]) {
+    const original = desktopCookies[name];
+    proofAssert(typeof original === "function", "proof cookie instrumentation is unavailable");
+    const wrapped = async function (...args) {
+      const bucket = diagnosticBucket("cookies", name);
+      bucket.calls += 1;
+      try {
+        const value = await original.apply(this, args);
+        bucket.resolved += 1;
+        if (value === null) bucket.null = (bucket.null ?? 0) + 1;
+        if (value === true) bucket.true = (bucket.true ?? 0) + 1;
+        if (value === false) bucket.false = (bucket.false ?? 0) + 1;
+        return value;
+      } catch (error) {
+        bucket.failed += 1;
+        throw error;
+      }
+    };
+    desktopCookies[name] = wrapped;
+    proofAssert(desktopCookies[name] === wrapped, "proof cookie wrapper could not be installed");
+  }
+
+  for (const name of ["parseDesktopExchangeResponse", "parseDesktopSessionCookie", "parseDesktopBrowserStartResponse"]) {
+    const original = authReturn[name];
+    proofAssert(typeof original === "function", "proof parser instrumentation is unavailable");
+    const wrapped = function (...args) {
+      const bucket = diagnosticBucket("parsers", name);
+      bucket.calls += 1;
+      try {
+        const value = original.apply(this, args);
+        bucket.resolved += 1;
+        const outcome = value === null ? "null" : value === false ? "false" : value === true ? "true" : "value";
+        bucket.outcomes ??= {};
+        bucket.outcomes[outcome] = (bucket.outcomes[outcome] ?? 0) + 1;
+        return value;
+      } catch (error) {
+        bucket.failed += 1;
+        throw error;
+      }
+    };
+    authReturn[name] = wrapped;
+    proofAssert(authReturn[name] === wrapped, "proof parser wrapper could not be installed");
+  }
+
+  const originalTake = authReturn.DesktopTransactionStore?.prototype?.take;
+  proofAssert(typeof originalTake === "function", "proof transaction instrumentation is unavailable");
+  const wrappedTake = function (...args) {
+    const bucket = diagnosticBucket("transactions", "take");
+    bucket.calls += 1;
+    try {
+      const value = originalTake.apply(this, args);
+      bucket.resolved += 1;
+      const outcome = value === null ? "null" : "value";
+      bucket.outcomes ??= {};
+      bucket.outcomes[outcome] = (bucket.outcomes[outcome] ?? 0) + 1;
+      return value;
+    } catch (error) {
+      bucket.failed += 1;
+      throw error;
+    }
+  };
+  authReturn.DesktopTransactionStore.prototype.take = wrappedTake;
+  proofAssert(authReturn.DesktopTransactionStore.prototype.take === wrappedTake,
+    "proof transaction wrapper could not be installed");
+
+  const originalOpen = DesktopCookieTransport.open;
+  proofAssert(typeof originalOpen === "function", "proof transport instrumentation is unavailable");
+  const wrappedOpen = async function (...args) {
+    const bucket = diagnosticBucket("cookies", "DesktopCookieTransport.open");
+    bucket.calls += 1;
+    try {
+      const value = await originalOpen.apply(DesktopCookieTransport, args);
+      bucket.resolved += 1;
+      return value;
+    } catch (error) {
+      bucket.failed += 1;
+      throw error;
+    }
+  };
+  DesktopCookieTransport.open = wrappedOpen;
+  proofAssert(DesktopCookieTransport.open === wrappedOpen, "proof transport wrapper could not be installed");
+
+  const originalVerify = DesktopCookieTransport.prototype.verifyDesktopSession;
+  proofAssert(typeof originalVerify === "function", "proof verification instrumentation is unavailable");
+  const wrappedVerify = async function (...args) {
+    const bucket = diagnosticBucket("cookies", "verifyDesktopSession");
+    bucket.calls += 1;
+    try {
+      const value = await originalVerify.apply(this, args);
+      bucket.resolved += 1;
+      if (value === null) bucket.null = (bucket.null ?? 0) + 1;
+      return value;
+    } catch (error) {
+      bucket.failed += 1;
+      throw error;
+    }
+  };
+  DesktopCookieTransport.prototype.verifyDesktopSession = wrappedVerify;
+  proofAssert(DesktopCookieTransport.prototype.verifyDesktopSession === wrappedVerify,
+    "proof verification wrapper could not be installed");
+}
+
 let stage = "boot";
 let browser = null;
 let context = null;
@@ -75,6 +250,7 @@ function writeResult() {
   result.passwordResumes = passwordResumes;
   if (lastState) result.arsProofState = lastState;
   if (lastCookie) result.cookie = lastCookie;
+  result.diagnostics = diagnostics;
   if (!outPath) return;
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n", { mode: 0o600 });
@@ -446,6 +622,8 @@ async function run() {
     shell.openExternal = async () => { throw new ProofError("unexpected external navigation during restart"); };
   }
 
+  installProofDiagnostics();
+  proofAssert(diagnosticsInstalled, "proof diagnostics were not installed");
   require("../dist/main.js");
   await app.whenReady();
   if (phase === "write") {
