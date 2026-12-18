@@ -14,6 +14,7 @@ const path = require("node:path");
 const { app, BrowserWindow, shell } = require("electron");
 const { chromium } = require("playwright-core");
 const { DesktopCookieTransport } = require("../dist/desktop-cookies.js");
+const { desktopReturnFromArgv } = require("../dist/auth-return.js");
 
 const phase = process.argv.includes("--read") ? "read" : process.argv.includes("--write") ? "write" : null;
 const origin = process.env.ARS_PROOF_ORIGIN || "";
@@ -48,6 +49,9 @@ let transport = null;
 let finished = false;
 let watchdog = null;
 let deepLinkActivations = 0;
+let protocolInvocations = 0;
+let malformedDeepLinkActivations = 0;
+let lastActivatedFlow = null;
 let externalLaunches = 0;
 let passwordResumes = 0;
 let lastState = null;
@@ -64,6 +68,9 @@ function writeResult() {
   result.ok = Boolean(result.ok);
   result.stage = stage;
   result.deepLinkActivations = deepLinkActivations;
+  result.protocolInvocations = protocolInvocations;
+  result.malformedDeepLinkActivations = malformedDeepLinkActivations;
+  if (lastActivatedFlow) result.lastActivatedFlow = lastActivatedFlow;
   result.externalLaunches = externalLaunches;
   result.passwordResumes = passwordResumes;
   if (lastState) result.arsProofState = lastState;
@@ -71,6 +78,55 @@ function writeResult() {
   if (!outPath) return;
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n", { mode: 0o600 });
+}
+
+function safeLocation(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return {
+        origin: url.origin,
+        pathname: /^\/[A-Za-z0-9/_-]{0,160}$/.test(url.pathname) ? url.pathname : null,
+      };
+    }
+    return { scheme: url.protocol.replace(/:$/, "") };
+  } catch {
+    return { scheme: "unknown" };
+  }
+}
+
+async function captureFailureEvidence() {
+  try { await readControlState(); } catch { /* backend may not be available */ }
+  const win = visibleMainWindow();
+  if (win) {
+    try {
+      const value = await win.webContents.executeJavaScript(`(() => ({
+        loginForm: Boolean(document.querySelector('#login-username')),
+        proofAdmin: document.body ? document.body.innerText.includes('Proof Admin') : false,
+        handoff: Boolean(document.querySelector('#return-copy')),
+        returnError: Boolean(document.querySelector('#error') && !document.querySelector('#error').hidden),
+        unreachable: document.title.includes('service unreachable'),
+        certificateError: document.body ? document.body.innerText.includes('secure connection') : false,
+        localPage: location.protocol === 'file:' ? location.pathname.split('/').pop() : ''
+      }))()`);
+      if (value && typeof value === "object") {
+        result.mainStatus = {
+          ...safeLocation(win.webContents.getURL()),
+          loginForm: value.loginForm === true,
+          proofAdmin: value.proofAdmin === true,
+          handoff: value.handoff === true,
+          returnError: value.returnError === true,
+          unreachable: value.unreachable === true,
+          certificateError: value.certificateError === true,
+          localPage: typeof value.localPage === "string" && /^[a-z-]+\.html$/.test(value.localPage)
+            ? value.localPage : null,
+        };
+      }
+    } catch { /* the main window may be navigating or destroyed */ }
+  }
+  result.externalPageLocations = pages.map((page) => {
+    try { return safeLocation(page.url()); } catch { return { scheme: "unknown" }; }
+  });
 }
 
 async function finish(ok, error) {
@@ -82,6 +138,9 @@ async function finish(ok, error) {
     result.error = error instanceof ProofError
       ? error.message
       : error instanceof Error ? error.name : "Error";
+  }
+  if (!ok) {
+    try { await captureFailureEvidence(); } catch { /* best-effort non-secret diagnostics */ }
   }
   for (const page of pages.splice(0)) {
     try { await page.close(); } catch { /* already closed */ }
@@ -95,6 +154,8 @@ async function finish(ok, error) {
     browser = null;
     context = null;
   }
+  await Promise.allSettled([...drivers]);
+  drivers.clear();
   try { writeResult(); } catch { app.exit(1); return; }
   app.exit(ok ? 0 : 1);
 }
@@ -146,11 +207,13 @@ async function readControlState() {
   proofAssert(response.status === 200, "proof state endpoint refused the request");
   const value = await response.json();
   proofAssert(value && typeof value === "object", "invalid proof state");
+  const counters = {};
   for (const key of ["providerAuthorizations", "identityCallbacks", "mailboxCallbacks", "passwordResumes", "identityProofs"]) {
     proofAssert(Number.isInteger(value[key]) && value[key] >= 0, "invalid proof state counter");
+    counters[key] = value[key];
   }
-  lastState = value;
-  return value;
+  lastState = counters;
+  return counters;
 }
 
 async function getBrowserContext() {
@@ -182,7 +245,7 @@ async function driveExternalPage(page, target, expectedActivation) {
   // may intentionally abort the page's navigation after activating Electron.
   void page.goto(target, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
   const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline && deepLinkActivations < expectedActivation) {
+  while (!finished && Date.now() < deadline && deepLinkActivations < expectedActivation) {
     try {
       const current = new URL(page.url());
       if (current.origin === origin && current.pathname === "/login" && !submittedLogin
@@ -351,7 +414,15 @@ async function run() {
   app.setPath("userData", userData);
   app.disableHardwareAcceleration();
   app.on("second-instance", (_event, argv) => {
-    if (argv.some((argument) => /^ars-desktop:/i.test(argument))) deepLinkActivations += 1;
+    const incoming = desktopReturnFromArgv(argv);
+    if (!incoming.sawProtocol) return;
+    protocolInvocations += 1;
+    if (incoming.link) {
+      deepLinkActivations += 1;
+      lastActivatedFlow = incoming.link.flow;
+    } else {
+      malformedDeepLinkActivations += 1;
+    }
   });
 
   if (phase === "write") {
@@ -363,8 +434,10 @@ async function run() {
       const page = await browserContext.newPage();
       pages.push(page);
       const driver = driveExternalPage(page, target, expectedActivation).catch((error) => {
-        // The main wait reports a fixed stage; retain only a non-secret name.
-        if (!(error instanceof ProofError)) result.driverError = error instanceof Error ? error.name : "Error";
+        // ProofError messages are fixed assertions; other errors retain only their name.
+        result.driverError = error instanceof ProofError
+          ? error.message
+          : error instanceof Error ? error.name : "Error";
       });
       drivers.add(driver);
       void driver.finally(() => drivers.delete(driver));

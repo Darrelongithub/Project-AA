@@ -221,21 +221,22 @@ The `auth-runtime-proof` job is designed to produce `auth-write.json` and
   codes, verifiers, tickets, private keys or deep-link URLs.
 
 **Current status: the pinned runtime, HTTPS backend health, LocalMachine trust
-setup and cleanup passed at `a4187b4`, but authentication is not yet proven.** In
-[run 50344596325](https://github.com/Darrelongithub/Project-AA/actions/runs/50344596325),
-Electron `45.7.0` was explicitly installed and version-checked, and the real
-throwaway ARS backend became healthy with certificate verification enabled.
-Preflight, certificate generation, LocalMachine import, exact-thumbprint removal,
-temporary-data cleanup and artifact upload also succeeded. The Electron write
-phase then exited before writing its result. The current revision adds sanitized
-phase logs and a preflight redaction self-test and has not yet been rerun. The PR
-Checks page and artifact for the current SHA are authoritative.
+setup and cleanup passed at `d734d86`, but authentication is not yet proven.** In
+[run 50345404459](https://github.com/Darrelongithub/Project-AA/actions/runs/50345404459),
+Electron `45.7.0` and Edge `159.0.4402.55` launched, the real throwaway ARS
+backend became healthy, and Edge launched with certificate verification enabled.
+One protocol invocation reached Electron, but the write phase timed out during
+Google sign-in return. Trust setup, exact-thumbprint removal, temporary-data
+cleanup and artifact upload succeeded. The current revision tightens canonical
+activation counting and adds non-secret parser/backend/window diagnostics; it has
+not yet been rerun. The PR Checks page and artifact for the current SHA are
+authoritative.
 
 | Runtime assertion | Current evidence |
 | --- | --- |
-| LocalMachine CA import and exact removal with temporary-key cleanup | **Passed at `a4187b4`**; revalidate on the current SHA |
-| Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the backend did not become healthy |
-| Edge activates the canonical custom protocol | **Not proven**; no successful runtime assertion |
+| LocalMachine CA import and exact removal with temporary-key cleanup | **Passed at `d734d86`**; revalidate on the current SHA |
+| Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the write flow did not complete |
+| Edge activates the canonical custom protocol | **Not proven**; one invocation was observed, but canonical return did not complete |
 | Partitioned HttpOnly session survives a fresh Electron process | **Not proven**; no successful restart assertion |
 
 Update this section with the current run link and observed result only after
