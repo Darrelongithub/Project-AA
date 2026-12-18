@@ -40,7 +40,9 @@ seedDefaults(repo);
 configureTestOrganization(repo, { name: "Electron Runtime Proof", refPrefix: "PROOF" });
 repo.createStaff("proof.admin", "Proof Admin", hashPassword("Proof-A1-pass"), "admin");
 const admin = repo.getStaffByUsername("proof.admin");
-if (!admin) throw new Error("Proof administrator was not created");
+if (!admin || admin.id !== 1 || admin.organization_id !== 1 || admin.role !== "admin" || admin.active !== 1) {
+  throw new Error("Proof administrator identity is not the expected fresh-database administrator");
+}
 repo.linkGoogleAccount(admin.id, "admin@example.test", "proof-google-sub-admin");
 repo.saveMailConnection(admin.organization_id ?? 1, {
   address: "mailbox@example.test",

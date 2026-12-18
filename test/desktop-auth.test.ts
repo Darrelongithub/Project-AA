@@ -447,6 +447,59 @@ describe("desktop Google return", () => {
     expect(repo.db.prepare("SELECT COUNT(*) AS n FROM desktop_handoff_codes").get()).toEqual({ n: 0 });
   });
 
+  it("rolls back mailbox finalization when its consumed ticket expires during the provider call", async () => {
+    const desktopSession = repo.createSession(adminId);
+    const browserSession = repo.createSession(adminId);
+    const start = await startMailbox(browserSession.token, desktopSession.token);
+    const beforeGrant = repo.getMailConnection(1)?.refresh_token;
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        repo.db.prepare("UPDATE desktop_flow_tickets SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
+        return json({ refresh_token: "must-not-be-saved", access_token: "mailbox-access", expires_in: 3600 });
+      }
+      if (url.includes("tokeninfo")) {
+        return json({ scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send" });
+      }
+      return json({ error: "unexpected_url" }, 404);
+    }));
+    const callback = await httpFetch(`${base}/settings/gmail/callback?state=${state}&code=mailbox-provider-code`, {
+      headers: { cookie: cookie(browserSession.token, start.browser) }, redirect: "manual",
+    });
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).not.toContain("ars-desktop://");
+    expect(repo.getMailConnection(1)?.refresh_token).toBe(beforeGrant);
+    expect(repo.db.prepare("SELECT COUNT(*) AS n FROM desktop_handoff_codes").get()).toEqual({ n: 0 });
+  });
+
+  it("rechecks consumed mailbox ticket purpose as well as expiry", () => {
+    const desktopSession = repo.createSession(adminId);
+    const browserSession = repo.createSession(adminId);
+    const ticket = repo.issueDesktopFlowTicket({
+      currentSession: desktopSession.token, purpose: "mailbox", state, challenge, origin: base,
+    });
+    expect(repo.consumeDesktopFlowTicket({
+      ticket, purpose: "mailbox", state, challenge, origin: base, staffId: adminId, organizationId: 1,
+    })).toEqual({ staffId: adminId, organizationId: 1 });
+    const active = {
+      state, origin: base, staffId: adminId, organizationId: 1, browserSession: browserSession.token,
+    };
+    expect(repo.desktopMailboxFlowActive(active)).toBe(true);
+
+    // Simulate a legacy/corrupted row to prove the finalization query does not
+    // rely solely on the schema CHECK for its purpose boundary.
+    repo.db.pragma("ignore_check_constraints = ON");
+    try {
+      repo.db.prepare("UPDATE desktop_flow_tickets SET purpose = 'signin'").run();
+      expect(repo.desktopMailboxFlowActive(active)).toBe(false);
+    } finally {
+      repo.db.pragma("ignore_check_constraints = OFF");
+    }
+    repo.db.prepare("UPDATE desktop_flow_tickets SET purpose = 'mailbox', expires_at = ?")
+      .run(new Date(Date.now() - 1000).toISOString());
+    expect(repo.desktopMailboxFlowActive(active)).toBe(false);
+  });
+
   it("allows exactly one concurrent exchange and rejects a revoked desktop mailbox session", async () => {
     const signin = await finishSignin();
     const valid = { code: signin.code, purpose: "signin", state, verifier };

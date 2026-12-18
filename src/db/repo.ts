@@ -5272,9 +5272,10 @@ export class Repo {
     const flow = this.db.prepare(`SELECT t.session_token AS session_token
       FROM desktop_flow_tickets t
       JOIN sessions s ON s.token = t.session_token AND s.staff_id = t.staff_id AND s.expires_at > ?
-      WHERE t.state_hash = ? AND t.origin = ? AND t.staff_id = ? AND t.organization_id = ?
+      WHERE t.purpose = 'mailbox' AND t.expires_at > ?
+        AND t.state_hash = ? AND t.origin = ? AND t.staff_id = ? AND t.organization_id = ?
         AND t.consumed_at IS NOT NULL`)
-      .get(now, stateHash, origin, input.staffId, input.organizationId) as { session_token: string } | undefined;
+      .get(now, now, stateHash, origin, input.staffId, input.organizationId) as { session_token: string } | undefined;
     if (!flow) return false;
     const desktopSession = this.getSession(flow.session_token);
     const browserSession = this.getSession(input.browserSession);
