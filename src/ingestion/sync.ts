@@ -13,6 +13,8 @@
  * while another keeps a fortnight, so every read names its organization.
  */
 
+import { instantIso } from "../db/retention";
+
 export const DEFAULT_LOOKBACK_DAYS = 14;
 export const MAX_LOOKBACK_DAYS = 365;
 /** The one-off backfill offers these windows (deeper history, paid for in API calls). */
@@ -31,4 +33,21 @@ export function resolveLookbackDays(repo: SettingsReader, organizationId: number
   const v = raw !== "" ? Number(raw) : (envDays ?? DEFAULT_LOOKBACK_DAYS);
   if (!Number.isFinite(v)) return DEFAULT_LOOKBACK_DAYS;
   return Math.min(MAX_LOOKBACK_DAYS, Math.max(1, Math.round(v)));
+}
+
+/**
+ * D2 reconnection floor: was this message received BEFORE the instant at which
+ * the organization's processed-mail ledger was purged?
+ *
+ * A normal sync must not process such a message — its "already handled" record
+ * no longer exists, but the mail is old history, not new work. Comparisons use
+ * the same instant normalisation as the retention sweeps, and an unparseable
+ * side never skips: ambiguous dates must never silently drop mail.
+ */
+export function receivedBeforeReconnectFloor(receivedAt: string, reconnectFloorAt: string | null | undefined): boolean {
+  if (!reconnectFloorAt) return false;
+  const received = instantIso(receivedAt);
+  const floor = instantIso(reconnectFloorAt);
+  if (!received || !floor) return false;
+  return received < floor;
 }

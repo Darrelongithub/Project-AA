@@ -284,6 +284,101 @@ describe("Owner decisions D2 — data retention sweeps", () => {
     });
   });
 
+  describe("3b. Dead-letter re-park after a resolution (F1 regression)", () => {
+    const now = new Date("2026-12-17T00:00:00.000Z");
+    const resolvedCutoff = new Date(now.getTime() - 30 * 24 * 3600_000).toISOString(); // 2026-11-17T00:00:00.000Z
+    const unresolvedCutoff = new Date(now.getTime() - 90 * 24 * 3600_000).toISOString(); // 2026-09-18T00:00:00.000Z
+    const recentCreatedAt = "2026-12-17 00:00:00"; // never due on the 90-day unresolved path
+
+    it("re-parking through parkDeadLetter clears resolved_at, keeps dead=1, and the sweep keeps the row", () => {
+      const rawDb = (repo as unknown as { db: import("better-sqlite3").Database }).db;
+      const messageId = "dl-repark-park";
+
+      // Parked, then a human resolves it.
+      const parked = repo.parkDeadLetter({
+        organizationId: orgId, message_id: messageId, subject: "Repark subject",
+        from_addr: "sender@example.test", error: "oversized mail",
+      });
+      expect(parked.dead).toBe(1);
+      expect(parked.resolved_at).toBeFalsy();
+
+      repo.resetDeadLetter(parked.id, orgId);
+      // The resolution is 40 days old — on the pre-F1 code this alone made the
+      // row purgeable, even after it failed again.
+      rawDb.prepare("UPDATE dead_letters SET resolved_at = ?, created_at = ? WHERE id = ?")
+        .run("2026-11-07 00:00:00", recentCreatedAt, parked.id);
+
+      // The message fails again: re-parked through parkDeadLetter.
+      const reparked = repo.parkDeadLetter({
+        organizationId: orgId, message_id: messageId, subject: "Repark subject",
+        from_addr: "sender@example.test", error: "oversized mail, second attempt",
+      });
+      expect(reparked.id).toBe(parked.id);
+      expect(reparked.dead).toBe(1);
+      expect(reparked.resolved_at).toBeNull();
+      expect(reparked.hold).toBe(0);
+
+      // Neither path is due (created_at is recent), so the sweep keeps it.
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(0);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeTruthy();
+
+      // Resolved again 31 days ago: now the RESOLVED path may purge it.
+      repo.resetDeadLetter(parked.id, orgId);
+      rawDb.prepare("UPDATE dead_letters SET resolved_at = ?, created_at = ? WHERE id = ?")
+        .run("2026-11-16 00:00:00", recentCreatedAt, parked.id);
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(1);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeUndefined();
+    });
+
+    it("reaching dead=1 again through recordDeadLetter attempts clears resolved_at and the sweep keeps the row", () => {
+      const rawDb = (repo as unknown as { db: import("better-sqlite3").Database }).db;
+      const messageId = "dl-repark-attempts";
+
+      const parked = repo.parkDeadLetter({
+        organizationId: orgId, message_id: messageId, subject: "Retry subject",
+        from_addr: "sender@example.test", error: "temporary failure",
+      });
+      repo.resetDeadLetter(parked.id, orgId);
+      rawDb.prepare("UPDATE dead_letters SET resolved_at = ?, created_at = ? WHERE id = ?")
+        .run("2026-11-07 00:00:00", recentCreatedAt, parked.id);
+
+      // The very next failure already withdraws the resolution — even before
+      // the retry budget is spent.
+      const firstFailure = repo.recordDeadLetter({
+        organizationId: orgId, message_id: messageId, subject: "Retry subject",
+        from_addr: "sender@example.test", error: "temporary failure again",
+      });
+      expect(firstFailure.dead).toBe(false);
+      let row = repo.getDeadLetter(parked.id, orgId);
+      expect(row?.resolved_at).toBeNull();
+      expect(row?.dead).toBe(0);
+
+      // Spend the rest of the retry budget: the row is parked again.
+      let last = firstFailure;
+      for (let attempt = firstFailure.attempts; attempt < repo.deadLetterMaxAttempts(); attempt++) {
+        last = repo.recordDeadLetter({
+          organizationId: orgId, message_id: messageId, subject: "Retry subject",
+          from_addr: "sender@example.test", error: `failure ${attempt + 1}`,
+        });
+      }
+      expect(last.dead).toBe(true);
+      row = repo.getDeadLetter(parked.id, orgId);
+      expect(row?.dead).toBe(1);
+      expect(row?.resolved_at).toBeNull();
+
+      // A dead row is governed SOLELY by the unresolved created_at path.
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(0);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeTruthy();
+
+      // Resolved again 31 days ago: the resolved path purges it.
+      repo.resetDeadLetter(parked.id, orgId);
+      rawDb.prepare("UPDATE dead_letters SET resolved_at = ?, created_at = ? WHERE id = ?")
+        .run("2026-11-16 00:00:00", recentCreatedAt, parked.id);
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(1);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeUndefined();
+    });
+  });
+
   describe("4. Disconnected timestamp tracking on mailbox connections", () => {
     it("sets disconnected_at when mailbox is disconnected and clears it when reconnected", () => {
       repo.saveMailConnection(orgId, {
@@ -436,6 +531,163 @@ describe("Owner decisions D2 — data retention sweeps", () => {
       // Verification: new message is processed, old pre-disconnect message is NOT processed/re-sent
       expect(repo.isProcessed(newEmail.id, orgId)).toBe(true);
       expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false);
+    });
+  });
+
+  describe("5b. Reconnect floor after a ledger purge (F2 regression, synthetic stubbed Gmail)", () => {
+    const DAY_MS = 86_400_000;
+    const SYNTHETIC_SCOPES = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send";
+
+    /** SYNTHETIC STUB: a Gmail stand-in with no network, no provider and no
+     *  credentials. It lists by receivedAt window and fetches from memory. */
+    function stubMailbox(state: { messages: IncomingEmail[]; now: Date }) {
+      return {
+        watchTarget: () => "synthetic sandbox inbox",
+        listRecentMessageIds: async (lookbackDays: number) => {
+          const cutoffMs = state.now.getTime() - lookbackDays * DAY_MS;
+          return state.messages.filter((m) => new Date(m.receivedAt).getTime() >= cutoffMs).map((m) => m.id);
+        },
+        fetchEmail: async (id: string) => {
+          const found = state.messages.find((m) => m.id === id);
+          if (!found) throw new Error("not found");
+          return found;
+        },
+      } as unknown as GmailClient;
+    }
+
+    function syntheticMessage(id: string, receivedAt: Date, subject: string): IncomingEmail {
+      return {
+        id,
+        threadId: `thread-${id}`,
+        subject,
+        from: "sender@example.test",
+        fromName: "Synthetic Sender",
+        to: "intake@example.test",
+        body: "Please find my application.",
+        receivedAt: receivedAt.toISOString(),
+        organizationId: orgId,
+        caseTypeCode: "SERVICE_REQUEST",
+        attachments: [],
+      };
+    }
+
+    function connect(verifiedAt: string): void {
+      repo.saveMailConnection(orgId, {
+        address: "intake@example.test",
+        clientId: "cid",
+        clientSecret: "sec",
+        refreshToken: `rt-${verifiedAt}`,
+        disabled: "",
+        lifecycleState: "connected",
+        grantedScopes: SYNTHETIC_SCOPES,
+        verifiedAt,
+      });
+    }
+
+    function rawDb(): import("better-sqlite3").Database {
+      return (repo as unknown as { db: import("better-sqlite3").Database }).db;
+    }
+
+    function setDisconnectedAt(instant: string): void {
+      rawDb().prepare("UPDATE organization_mailbox_connections SET disconnected_at = ? WHERE organization_id = ?").run(instant, orgId);
+    }
+
+    it("normal sync skips mail received before the floor, while the operator-explicit backfill still ingests it", async () => {
+      // A year-wide window proves the FLOOR does the work, not the window.
+      repo.setOrganizationSetting(orgId, "gmail_lookback_days", "365");
+      connect("2026-01-01T00:00:00.000Z");
+
+      const day0 = new Date("2026-01-01T10:00:00.000Z");
+      const oldEmail = syntheticMessage("msg-floor-old", day0, "Application from Day 0");
+      const state = { messages: [oldEmail], now: day0 };
+      const gmail = stubMailbox(state);
+      const deps = { repo, ctx: testContext(repo), clientFactory: () => gmail };
+
+      const first = await syncOrganizationMailbox(deps, orgId, { now: day0 });
+      expect(first.processed).toBe(1);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(true);
+
+      // Disconnect at Day 1 and fast-forward past 90 days.
+      repo.disconnectMailConnection(orgId);
+      setDisconnectedAt("2026-01-02 00:00:00");
+      const day100 = new Date("2026-04-11T10:00:00.000Z");
+      state.now = day100;
+      const purgeCutoff = new Date(day100.getTime() - 90 * DAY_MS).toISOString();
+
+      // A DRY RUN deletes nothing, so it must not create a floor.
+      expect(repo.purgeDueProcessedEmails(purgeCutoff, true)).toBe(1);
+      expect(repo.getReconnectFloorAt(orgId)).toBeNull();
+
+      // The real sweep deletes the completed ledger row and persists the floor
+      // at the disconnect instant it used.
+      expect(repo.purgeDueProcessedEmails(purgeCutoff, false)).toBe(1);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false);
+      expect(repo.getReconnectFloorAt(orgId)).toBe("2026-01-02T00:00:00.000Z");
+
+      // Reconnect; the mailbox now holds the pre-disconnect mail and brand new mail.
+      connect(day100.toISOString());
+      const newEmail = syntheticMessage("msg-floor-new", day100, "Application from Day 100");
+      state.messages = [oldEmail, newEmail];
+
+      // NORMAL sync (no lookbackDays): the 365-day window lists both messages,
+      // and the floor keeps the pre-disconnect one out.
+      const normal = await syncOrganizationMailbox(deps, orgId, { now: day100 });
+      expect(normal.processed).toBe(1);
+      expect(repo.isProcessed(newEmail.id, orgId)).toBe(true);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false);
+      expect(repo.isDeadLetter(oldEmail.id, orgId)).toBe(false);
+      // Skipped BEFORE the pipeline: no hold, no case, and no allowance admission.
+      expect((rawDb().prepare("SELECT COUNT(*) AS n FROM applicants WHERE organization_id=? AND demo=0").get(orgId) as { n: number }).n).toBe(1);
+      expect((rawDb().prepare("SELECT COUNT(*) AS n FROM intake_processing_usage WHERE organization_id=?").get(orgId) as { n: number }).n).toBe(0);
+
+      // OPERATOR-EXPLICIT backfill (lookbackDays supplied) ignores the floor.
+      const backfill = await syncOrganizationMailbox(deps, orgId, { now: day100, lookbackDays: 365 });
+      expect(backfill.processed).toBe(1);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(true);
+      expect(repo.getReconnectFloorAt(orgId)).toBe("2026-01-02T00:00:00.000Z");
+    });
+
+    it("without a ledger purge there is no floor and normal sync behaviour is unchanged", async () => {
+      repo.setOrganizationSetting(orgId, "gmail_lookback_days", "365");
+      connect("2026-01-01T00:00:00.000Z");
+
+      const now = new Date("2026-04-11T10:00:00.000Z");
+      const beforeDisconnect = syntheticMessage("msg-no-floor", new Date("2026-03-15T09:00:00.000Z"), "Application before the disconnect");
+      const state = { messages: [beforeDisconnect], now };
+      const gmail = stubMailbox(state);
+      const deps = { repo, ctx: testContext(repo), clientFactory: () => gmail };
+
+      // A short disconnect: nothing is >90 days due, so the sweep deletes nothing.
+      repo.disconnectMailConnection(orgId);
+      setDisconnectedAt("2026-04-01 00:00:00");
+      expect(repo.purgeDueProcessedEmails(new Date(now.getTime() - 90 * DAY_MS).toISOString(), false)).toBe(0);
+      expect(repo.getReconnectFloorAt(orgId)).toBeNull();
+
+      connect(now.toISOString());
+      const normal = await syncOrganizationMailbox(deps, orgId, { now });
+      expect(normal.processed).toBe(1);
+      expect(repo.isProcessed(beforeDisconnect.id, orgId)).toBe(true);
+      expect(repo.getReconnectFloorAt(orgId)).toBeNull();
+    });
+
+    it("the persisted floor only moves forward, never back", () => {
+      connect("2026-01-01T00:00:00.000Z");
+      const day100 = new Date("2026-04-11T10:00:00.000Z");
+      const purgeCutoff = new Date(day100.getTime() - 90 * DAY_MS).toISOString();
+
+      repo.claimProcessed("msg-floor-first", "thread-first", orgId);
+      repo.completeProcessed("msg-floor-first", orgId);
+      repo.disconnectMailConnection(orgId);
+      setDisconnectedAt("2026-01-02 00:00:00");
+      expect(repo.purgeDueProcessedEmails(purgeCutoff, false)).toBe(1);
+      expect(repo.getReconnectFloorAt(orgId)).toBe("2026-01-02T00:00:00.000Z");
+
+      // A later purge that used an EARLIER disconnect instant must not lower it.
+      repo.claimProcessed("msg-floor-second", "thread-second", orgId);
+      repo.completeProcessed("msg-floor-second", orgId);
+      setDisconnectedAt("2025-12-01 00:00:00");
+      expect(repo.purgeDueProcessedEmails(purgeCutoff, false)).toBe(1);
+      expect(repo.getReconnectFloorAt(orgId)).toBe("2026-01-02T00:00:00.000Z");
     });
   });
 
