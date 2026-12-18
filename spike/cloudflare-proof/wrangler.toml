@@ -1,0 +1,46 @@
+#:schema node_modules/wrangler/config-schema.json
+#
+# NON-PRODUCTION spike configuration. Local-emulator first: every binding here
+# resolves to a miniflare-simulated local resource under .wrangler/state when
+# run with `wrangler dev --local` or the vitest workers pool. No real
+# Cloudflare account resource is created by this file; the D1 database_id is a
+# placeholder that is never used by the local emulator.
+name = "ars-cloudflare-proof"
+main = "src/worker.ts"
+compatibility_date = "2026-08-04"
+compatibility_flags = ["nodejs_compat"]
+
+# D1 (SQLite) — local emulator stores this as a real SQLite file under
+# .wrangler/state; remotely it would be a managed D1 database.
+[[d1_databases]]
+binding = "DB"
+database_name = "ars-proof-db"
+database_id = "00000000-0000-0000-0000-000000000000" # placeholder — local emulator only
+migrations_dir = "migrations"
+
+# Queue: synthetic inbound-email jobs.
+[[queues.producers]]
+binding = "INBOUND_QUEUE"
+queue = "ars-proof-inbound"
+
+[[queues.consumers]]
+queue = "ars-proof-inbound"
+max_batch_size = 5
+max_batch_timeout = 5
+max_retries = 2
+dead_letter_queue = "ars-proof-inbound-dlq"
+
+[[queues.consumers]]
+queue = "ars-proof-inbound-dlq"
+max_batch_size = 1
+max_retries = 0
+
+# Cron: one scheduled sweep. The Workers Free plan allows 5 triggers per
+# account; this spike uses exactly one.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+# Proof-only flag: this worker is a labelled non-production spike. It refuses
+# to start handlers that would touch real providers — there are none wired.
+ARS_PROOF_MODE = "synthetic-only"
