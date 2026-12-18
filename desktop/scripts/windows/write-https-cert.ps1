@@ -67,5 +67,5 @@ $serverDer = $serverCert.Export([System.Security.Cryptography.X509Certificates.X
 [IO.File]::WriteAllBytes((Join-Path $OutDir "cert.der"), $caDer)
 Write-Pem "CERTIFICATE" $caDer (Join-Path $OutDir "ca.pem")
 Write-Pem "CERTIFICATE" $serverDer (Join-Path $OutDir "cert.pem")
-Write-Pem "PRIVATE KEY" $serverRsa.ExportPkcs8PrivateKey() (Join-Path $OutDir "key.pem")
+Write-Pem "PRIVATE KEY" ($serverRsa.ExportPkcs8PrivateKey()) (Join-Path $OutDir "key.pem")
 $caCert.Thumbprint | Out-File (Join-Path $OutDir "thumbprint.txt") -Encoding ascii
