@@ -201,18 +201,41 @@ The `auth-runtime-proof` job is designed to produce `auth-write.json` and
   database transitions, cookies, deep links and Electron processes are real.
   A green run therefore does not prove the live Google consent screen or a
   production Google client configuration.
-- The job creates an ephemeral CA/leaf, temporarily trusts it, and removes the
-  trust afterwards. Neither Edge nor Electron disables certificate
-  verification. Edge's protocol allow policy is limited to
-  `https://localhost:8443` and is removed afterwards.
-- Evidence files contain runtime versions, non-secret counters and cookie
-  attributes only—no session IDs, codes, verifiers, tickets or deep-link URLs.
+- The job first verifies GitHub Actions for `Darrelongithub/Project-AA` on
+  github.com, a GitHub-hosted Windows image and an elevated administrator process. It refuses self-hosted runners,
+  developer machines and customer machines. Every attempt creates a fresh CA
+  with a unique GUID subject and a one-hour validity bound in a new directory
+  under `RUNNER_TEMP`; an existing output directory is refused.
+- Only the public CA is imported, explicitly into **LocalMachine Root** (never
+  CurrentUser). Import and removal each have a 30-second bound. An always-run
+  cleanup helper removes the exact owned thumbprint, verifies its absence and
+  fails the job on any cleanup error. Policy, protocol and temporary-data
+  cleanup are attempted independently so one failure does not skip the others.
+- The leaf private key remains under `RUNNER_TEMP` and is deleted during
+  cleanup. The artifact uses an explicit file allowlist and never includes the
+  proof directory, `key.pem`, certificate private keys or native command logs.
+  Neither Edge nor Electron disables certificate verification. Edge's protocol
+  allow policy is limited to `https://localhost:8443` and is removed afterwards.
+- Evidence files contain runtime versions, non-secret counters, public CA
+  identity/validity, cleanup results and cookie attributes only—no session IDs,
+  codes, verifiers, tickets, private keys or deep-link URLs.
 
-**Current status: not yet executed.** The PR Checks page and the artifact for
-the same SHA are authoritative. Update this section with the run link and
-observed result only after that run completes. A physical Windows machine,
-live Google account/client and Windows App Certification Kit run remain
-separate owner gates.
+**Current status: the LocalMachine implementation has not yet executed.** The
+previous attempt at `846957c` ([run 50324116919](https://github.com/Darrelongithub/Project-AA/actions/runs/50324116919))
+failed while adding the CA to CurrentUser Root; its 30-second wait expired and
+the real Edge/Electron step was skipped. That attempt does not prove the new
+route. The PR Checks page and artifact for the current SHA are authoritative.
+
+| Runtime assertion | Current evidence |
+| --- | --- |
+| Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the real step has not passed |
+| Edge activates the canonical custom protocol | **Not proven**; no successful runtime assertion |
+| Partitioned HttpOnly session survives a fresh Electron process | **Not proven**; no successful restart assertion |
+| Exact LocalMachine CA removal and temporary-key cleanup | **Not proven** for this implementation |
+
+Update this section with the current run link and observed result only after
+that run completes. A physical Windows machine, live Google account/client and
+Windows App Certification Kit run remain separate owner gates.
 
 ## 5. Packaging and identity gate
 

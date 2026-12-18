@@ -50,6 +50,51 @@ jobs:
             package-lock.json
             desktop/package-lock.json
 
+      - name: Verify disposable GitHub-hosted Windows proof boundary
+        id: preflight
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          try {
+            . "$env:GITHUB_WORKSPACE\desktop\scripts\windows\proof-runner-policy.ps1"
+            $runner = Assert-ArsProofRunner
+            $probe = Join-Path $env:RUNNER_TEMP "path-probe.json"
+            if (-not (Test-ArsProofTemporaryPath $probe)) { throw "A normal RUNNER_TEMP path was refused" }
+            $unsafePaths = @(
+              $env:RUNNER_TEMP,
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:GITHUB_WORKSPACE "path-probe.json"),
+              (Join-Path $env:RUNNER_TEMP "..\path-probe.json"),
+              (Join-Path $env:RUNNER_TEMP "bad*probe.json"),
+              (Join-Path $env:SystemRoot "ars-path-probe.json")
+            )
+            foreach ($unsafe in $unsafePaths) {
+              if (Test-ArsProofTemporaryPath $unsafe) { throw "The proof path guard accepted an unsafe path" }
+            }
+            $scriptNames = @(
+              "proof-runner-policy.ps1",
+              "write-https-cert.ps1",
+              "Set-EphemeralRootTrust.ps1",
+              "Clear-EphemeralProof.ps1"
+            )
+            foreach ($scriptName in $scriptNames) {
+              $scriptPath = Join-Path $env:GITHUB_WORKSPACE "desktop\scripts\windows\$scriptName"
+              $tokens = $null
+              $parseErrors = $null
+              $null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+              if ($parseErrors.Count -ne 0) {
+                throw "PowerShell parse failure in ${scriptName} at line $($parseErrors[0].Extent.StartLineNumber): $($parseErrors[0].Message)"
+              }
+            }
+            $evidence = [ordered]@{ ok = $true; pathGuard = $true; powerShellSyntax = $scriptNames.Count }
+            foreach ($key in $runner.Keys) { $evidence[$key] = $runner[$key] }
+            Write-ArsProofEvidence -Path (Join-Path $env:RUNNER_TEMP "trust-preflight.json") -Evidence $evidence
+          } catch {
+            $safe = "$($_.Exception.GetType().FullName): $($_.Exception.Message)"
+            Write-Output "::error title=Proof runner preflight::$([Uri]::EscapeDataString($safe))"
+            exit 1
+          }
+
       - name: Install web app and desktop
         run: |
           npm ci --no-audit --no-fund
@@ -104,12 +149,11 @@ jobs:
             foreach ($name in @("cert.der", "ca.pem", "cert.pem", "key.pem", "thumbprint.txt")) {
               if (-not (Test-Path (Join-Path $proof $name))) { throw "certificate generator missing $name" }
             }
-            $trust = Start-Process certutil -ArgumentList @("-f", "-user", "-addstore", "Root", "$proof\cert.der") -NoNewWindow -PassThru
-            if (-not $trust.WaitForExit(30000)) {
-              Stop-Process -Id $trust.Id -Force -ErrorAction SilentlyContinue
-              throw "ephemeral CA trust timed out"
-            }
-            if ($trust.ExitCode -ne 0) { throw "ephemeral CA trust failed with exit code $($trust.ExitCode)" }
+            $thumbprint = (Get-Content "$proof\thumbprint.txt" -Raw).Trim()
+            & "$env:GITHUB_WORKSPACE\desktop\scripts\windows\Set-EphemeralRootTrust.ps1" `
+              -Operation Add -CertificatePath "$proof\cert.der" -Thumbprint $thumbprint `
+              -EvidencePath (Join-Path $env:RUNNER_TEMP "trust-add.json")
+            if (-not $?) { throw "ephemeral LocalMachine Root trust failed" }
 
             $edge = @(
               "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
@@ -136,7 +180,7 @@ jobs:
               "NODE_EXTRA_CA_CERTS=$proof\ca.pem"
             ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           } catch {
-            $details = (($_ | Out-String) + $_.ScriptStackTrace).Trim()
+            $details = "$($_.Exception.GetType().FullName): $($_.Exception.Message)`n$($_.InvocationInfo.PositionMessage)"
             if ($details.Length -gt 3000) { $details = $details.Substring(0, 3000) }
             Write-Output "::error title=HTTPS trust setup::$([Uri]::EscapeDataString($details))"
             exit 1
@@ -189,7 +233,7 @@ jobs:
               if (Test-Path $backendErr) { Get-Content $backendErr -Tail 30 }
             }
           } catch {
-            $details = (($_ | Out-String) + $_.ScriptStackTrace).Trim()
+            $details = "$($_.Exception.GetType().FullName): $($_.Exception.Message)`n$($_.InvocationInfo.PositionMessage)"
             if ($details.Length -gt 2000) { $details = $details.Substring(0, 2000) }
             Write-Output "::error title=Electron/Edge proof::$([Uri]::EscapeDataString($details))"
             foreach ($file in @($env:ARS_PROOF_OUT, $env:ARS_PROOF_WRITE_RESULT)) {
@@ -202,12 +246,28 @@ jobs:
             exit 1
           }
 
+      - name: Remove ephemeral trust, policy and proof data
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cleanupArgs = @{ EvidencePath = (Join-Path $env:RUNNER_TEMP "cleanup.json") }
+          if ($env:PROOF_DIR) { $cleanupArgs.ProofDir = $env:PROOF_DIR }
+          if ($env:ARS_PROOF_USER_DATA) { $cleanupArgs.ProfilePath = $env:ARS_PROOF_USER_DATA }
+          if ($env:ARS_PROOF_DB) { $cleanupArgs.DatabasePath = $env:ARS_PROOF_DB }
+          & "$env:GITHUB_WORKSPACE\desktop\scripts\windows\Clear-EphemeralProof.ps1" @cleanupArgs
+          if (-not $?) { exit 1 }
+
       - name: Publish Windows diagnostics and non-secret runtime proof
-        if: always() && (steps.test-web.outcome != 'skipped' || steps.auth.outputs.attempted == 'true')
+        if: always() && (steps.preflight.outcome != 'skipped' || steps.test-web.outcome != 'skipped' || steps.auth.outputs.attempted == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: electron-auth-proof-${{ github.sha }}
           path: |
+            ${{ runner.temp }}/trust-preflight.json
+            ${{ runner.temp }}/trust-add.json
+            ${{ runner.temp }}/trust-remove.json
+            ${{ runner.temp }}/cleanup.json
             ${{ runner.temp }}/auth-write.json
             ${{ runner.temp }}/auth-read.json
             ${{ runner.temp }}/auth-backend.log
@@ -215,29 +275,6 @@ jobs:
             ${{ runner.temp }}/web-test.log
           retention-days: 14
           if-no-files-found: error
-
-      - name: Remove ephemeral trust, policy and proof data
-        if: always()
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $policyPath = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
-          Remove-ItemProperty -Path $policyPath -Name AutoLaunchProtocolsFromOrigins,DoNotSilentlyBlockProtocolsFromOrigins,AutoLaunchProtocolsComponentEnabled -ErrorAction SilentlyContinue
-          Remove-Item "HKCU:\Software\Classes\ars-desktop" -Recurse -Force -ErrorAction SilentlyContinue
-          if ($env:PROOF_DIR -and (Test-Path "$env:PROOF_DIR\thumbprint.txt")) {
-            $thumbprint = (Get-Content "$env:PROOF_DIR\thumbprint.txt" -Raw).Trim()
-            $remove = Start-Process certutil -ArgumentList @("-f", "-user", "-delstore", "Root", $thumbprint) -NoNewWindow -PassThru
-            if (-not $remove.WaitForExit(30000)) {
-              Stop-Process -Id $remove.Id -Force -ErrorAction SilentlyContinue
-              throw "ephemeral CA trust removal timed out"
-            }
-            if ($remove.ExitCode -ne 0) { throw "ephemeral CA trust removal failed with exit code $($remove.ExitCode)" }
-            $remaining = Get-ChildItem "Cert:\CurrentUser\Root" | Where-Object { $_.Thumbprint -eq $thumbprint }
-            if ($remaining) { throw "ephemeral CA is still trusted" }
-          }
-          if ($env:ARS_PROOF_USER_DATA) { Remove-Item -Recurse -Force $env:ARS_PROOF_USER_DATA -ErrorAction SilentlyContinue }
-          if ($env:ARS_PROOF_DB) { Remove-Item -Force "$env:ARS_PROOF_DB*" -ErrorAction SilentlyContinue }
-          if ($env:PROOF_DIR) { Remove-Item -Recurse -Force $env:PROOF_DIR -ErrorAction SilentlyContinue }
 
   build-msix:
     name: build shell + unsigned MSIX (Store-shaped, placeholder identity)

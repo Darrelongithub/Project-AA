@@ -6,11 +6,18 @@ param(
 # Nothing here is used by the packaged application or written into the repo.
 $ErrorActionPreference = "Stop"
 trap {
-  $details = (($_ | Out-String) + $_.ScriptStackTrace).Trim()
+  # Do not dump the ErrorRecord: certificate/key arguments must never reach logs.
+  $details = "$($_.Exception.GetType().FullName): $($_.Exception.Message)`n$($_.InvocationInfo.PositionMessage)"
   if ($details.Length -gt 2000) { $details = $details.Substring(0, 2000) }
   Write-Output "::error title=Certificate generator::$([Uri]::EscapeDataString($details))"
   exit 1
 }
+. (Join-Path $PSScriptRoot "proof-runner-policy.ps1")
+$null = Assert-ArsProofRunner
+if (-not (Test-ArsProofTemporaryPath $OutDir)) {
+  throw "Certificate output must be under RUNNER_TEMP and outside the repository"
+}
+if (Test-Path $OutDir) { throw "Refusing to reuse a certificate output directory" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 function Write-Pem([string]$Label, [byte[]]$Bytes, [string]$File) {
@@ -19,11 +26,15 @@ function Write-Pem([string]$Label, [byte[]]$Bytes, [string]$File) {
   [IO.File]::WriteAllText($File, $text, [System.Text.UTF8Encoding]::new($false))
 }
 
-$notBefore = [DateTimeOffset]::UtcNow.AddDays(-1)
-$notAfter = $notBefore.AddDays(2)
+# Five minutes of clock skew and a one-hour lifetime bound the trusted CA's
+# exposure beyond the job's 45-minute timeout. A fresh key and GUID subject make
+# every job attempt unique.
+$notBefore = [DateTimeOffset]::UtcNow.AddMinutes(-5)
+$notAfter = [DateTimeOffset]::UtcNow.AddHours(1)
+$caUnique = [Guid]::NewGuid().ToString("N")
 $caRsa = [System.Security.Cryptography.RSA]::Create(2048)
 $caRequest = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-  "CN=ARS Ephemeral Proof CA",
+  "CN=ARS Ephemeral Proof CA $caUnique",
   $caRsa,
   [System.Security.Cryptography.HashAlgorithmName]::SHA256,
   [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
@@ -49,8 +60,9 @@ $serverRequest.CertificateExtensions.Add(
 )
 $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
 $san.AddDnsName("localhost")
-# The CI-only provider stub is reached through Edge's loopback host-resolver
-# mapping. The certificate is still validated normally for both names.
+# These are the only two issued names: the loopback ARS endpoint and the
+# provider name used solely for its loopback-mapped stub. The leaf key never
+# leaves RUNNER_TEMP, and normal hostname verification remains enabled.
 $san.AddDnsName("accounts.google.com")
 $serverRequest.CertificateExtensions.Add($san.Build())
 $oids = [System.Security.Cryptography.OidCollection]::new()
@@ -66,9 +78,9 @@ $serial = [byte[]]::new(16)
 [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
 $serverPublic = $serverRequest.Create($caCert, $notBefore, $notAfter, $serial)
 
-# cert.der/ca.pem are the ephemeral root; cert.pem/key.pem are the HTTPS leaf.
-# Node receives the public leaf and PKCS#8 key separately, so no Windows-specific
-# CopyWithPrivateKey extension-method conversion is needed.
+# cert.der/ca.pem are the ephemeral public root; cert.pem/key.pem are the HTTPS
+# leaf. The CA private key is never exported. Node receives the public leaf and
+# PKCS#8 leaf key separately, so no private-key conversion is needed.
 $caDer = $caCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
 $serverDer = $serverPublic.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
 [IO.File]::WriteAllBytes((Join-Path $OutDir "cert.der"), $caDer)
@@ -76,3 +88,7 @@ Write-Pem "CERTIFICATE" $caDer (Join-Path $OutDir "ca.pem")
 Write-Pem "CERTIFICATE" $serverDer (Join-Path $OutDir "cert.pem")
 Write-Pem "PRIVATE KEY" ($serverRsa.ExportPkcs8PrivateKey()) (Join-Path $OutDir "key.pem")
 $caCert.Thumbprint | Out-File (Join-Path $OutDir "thumbprint.txt") -Encoding ascii
+$serverPublic.Dispose()
+$caCert.Dispose()
+$serverRsa.Dispose()
+$caRsa.Dispose()
