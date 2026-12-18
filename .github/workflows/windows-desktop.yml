@@ -72,9 +72,14 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $text = Get-Content -Raw $log
-            $tail = $text.Substring([Math]::Max(0, $text.Length - 16000))
+            $clean = $text -replace '\x1B\[[0-9;]*[A-Za-z]', ''
+            $failures = @($clean -split '\r?\n' | Where-Object { $_ -match '^\s*FAIL\s+' } | ForEach-Object { $_.Trim() })
+            for ($i = 0; $i -lt $failures.Count; $i++) {
+              $title = "Windows web failure $($i + 1)/$($failures.Count)"
+              Write-Output "::error title=$title::$([Uri]::EscapeDataString($failures[$i]))"
+            }
+            $tail = $clean.Substring([Math]::Max(0, $clean.Length - 12000))
             Write-Output $tail
-            Write-Output "::error title=Windows web test tail::$([Uri]::EscapeDataString($tail))"
             exit $code
           }
           Get-Content $log -Tail 30
