@@ -348,19 +348,19 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const paidActive = access.decision === "full_access" && access.reason === "paid_period_active";
     const trialActive = access.decision === "full_access" && access.reason === "trial_active";
     const nextPayment = access.reason === "entitlement_revoked"
-      ? "Entitlement revoked · contact support"
+      ? 'Entitlement revoked · <a href="mailto:darrelochimi@gmail.com">contact support</a>'
       : row.cancel_at_period_end
         ? "No future renewal scheduled"
         : trialActive
           ? monthlyAmountLabel
             ? `First charge: ${escapeHtml(monthlyAmountLabel)} on ${escapeHtml(trialEnd)} unless you cancel before then`
-            : "Billing terms unavailable · contact support"
+            : 'Billing terms unavailable · <a href="mailto:darrelochimi@gmail.com">contact support</a>'
           : paidActive && !row.card_auth_reusable
             ? `Paid through ${escapeHtml(paidThrough)} · add a reusable card before the next charge`
             : paidActive
               ? monthlyAmountLabel
                 ? `Next ${escapeHtml(monthlyAmountLabel)} charge is due ${escapeHtml(paidThrough)} unless you cancel before renewal`
-                : "Billing terms unavailable · contact support"
+                : 'Billing terms unavailable · <a href="mailto:darrelochimi@gmail.com">contact support</a>'
               : row.status === "payment_failed"
                 ? "Payment failed · resolve billing to restore access"
                 : "No subscription payment is currently verified";
@@ -382,6 +382,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
           ${cancel}
           <p class="small muted billing-retention">After access expires, administrators retain billing/recovery access and can download a full tenant export (cases, stored original attachments, configuration and billing history). Operational case pages, syncing, automation and configuration edits remain locked. Exported data is retained under the workspace retention policy.</p>
           <p class="small"><a class="btn small ghost" href="/export/workspace.json">Download full workspace data</a> <a href="/export/applicants.csv">Applicants CSV</a> · <a href="/export/queue.csv">Queue CSV</a> · <a href="/export/audit.csv">Audit CSV</a></p>
+          <p class="small muted" style="margin:12px 0 0">Support: <a href="mailto:darrelochimi@gmail.com">darrelochimi@gmail.com</a></p>
         </div>
       </section>
       ${usagePanel}${cardForm}${retryForm}${paymentHistory}

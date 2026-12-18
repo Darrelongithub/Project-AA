@@ -183,4 +183,24 @@ describe("billing recovery and access routes", () => {
     const allowed = await fetch(`${base}/billing/cancel`, { method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: `_csrf=${encodeURIComponent(csrf)}`, redirect: "manual" });
     expect(allowed.status).toBe(409); // card_required cannot cancel a subscription
   });
+
+  it("links the billing dead-ends and support line to the approved support address", async () => {
+    const { base, cookie, repo } = await boot("enforce");
+    const billing = new BillingRepository(repo.db);
+    billing.ensure(1);
+    // Force the revoked dead-end so its "contact support" copy is rendered.
+    repo.db.prepare("UPDATE billing_subscriptions SET entitlement_revoked_at = ? WHERE organization_id = 1")
+      .run("2026-01-01T00:00:00.000Z");
+    const html = await (await fetch(`${base}/billing`, { headers: { cookie } })).text();
+
+    // The always-present support line uses the exact approved address.
+    expect(html).toContain("Support: <a href=\"mailto:darrelochimi@gmail.com\">darrelochimi@gmail.com</a>");
+    // The revoked dead-end is a mailto to the same address, not bare text.
+    expect(html).toContain('Entitlement revoked · <a href="mailto:darrelochimi@gmail.com">contact support</a>');
+    const mailtos = html.match(/href="mailto:([^"]+)"/g) ?? [];
+    expect(mailtos.length).toBeGreaterThan(0);
+    expect([...new Set(mailtos)]).toEqual(['href="mailto:darrelochimi@gmail.com"']);
+    // No other invented contact address or placeholder URL appears.
+    expect(html).not.toMatch(/mailto:(?!darrelochimi@gmail\.com)[^"]+/);
+  });
 });
