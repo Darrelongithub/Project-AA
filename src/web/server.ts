@@ -1871,6 +1871,24 @@ export function createApp(deps: WebDeps): Express {
     res.redirect(back(`"${d.subject || d.message_id}" was dropped.`));
   });
 
+  // Investigation hold: parks a message outside the retention purge while a
+  // human works it. Same guardrails as retry/drop — admin, CSRF, org+demo
+  // scoping, redirect back to the parked-mail card, audit with org+message id.
+  app.post("/config/dead-letter/hold", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const back = (m: string) => `/config?tab=requirements&msg=${encodeURIComponent(m)}#deadletters`;
+    const orgId = ownOrganizationId(req);
+    const demo = req.staff!.demo ?? 0;
+    const d = repo.getDeadLetter(Number(req.body.id ?? 0), orgId, demo);
+    if (!d) return res.redirect(back("That parked message no longer exists."));
+    const raw = String(req.body.hold ?? "");
+    if (raw !== "1" && raw !== "0") return res.redirect(back("Unknown hold state — nothing changed."));
+    const hold = raw === "1";
+    repo.setDeadLetterHold(d.id, hold, orgId, demo);
+    repo.audit(null, req.staff!.username, hold ? "dead_letter_hold_set" : "dead_letter_hold_cleared",
+      `organization ${orgId}: message ${d.message_id} ("${d.subject}") ${hold ? "placed on investigation hold" : "released from investigation hold"}`);
+    res.redirect(back(hold ? `"${d.subject || d.message_id}" is on investigation hold.` : `"${d.subject || d.message_id}" hold released.`));
+  });
+
   /**
    * The Register. Renders the redesigned screen from live data; every filter is
    * a query parameter so refresh, back and deep links all work.
