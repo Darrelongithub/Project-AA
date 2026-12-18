@@ -1,0 +1,21 @@
+{
+  "name": "ars-cloudflare-proof",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NON-PRODUCTION compatibility spike: smallest representative ARS flow on Cloudflare Workers + D1 + Queues, run entirely in the local emulator (wrangler/miniflare). No real Gmail, no payments, no AI spend, no deployment.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "dev": "wrangler dev --local",
+    "test": "vitest run",
+    "migrate:local": "wrangler d1 migrations apply ars-proof-db --local"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.5.4",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.40.0"
+  },
+  "type": "module"
+}
