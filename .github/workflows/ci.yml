@@ -54,11 +54,40 @@ jobs:
       - name: Install
         run: npm ci --no-audit --no-fund
 
+      - name: Read installed Playwright version
+        id: playwright-version
+        run: echo "version=$(node -p 'require("playwright-core/package.json").version')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
+
+      # Uses the CLI installed by npm ci, so both Chromium and its headless shell
+      # are pinned to the playwright-core version in the lockfile. This adds about
+      # 2–4 minutes on a cache miss; system libraries are checked/installed each run.
+      - name: Install Chromium headless shell and system libraries
+        run: ./node_modules/.bin/playwright-core install --with-deps chromium-headless-shell
+
       - name: Typecheck
         run: npm run typecheck
 
+      # A green full suite can hide runtime skips; require both browser specs to pass.
       - name: Tests
-        run: npm test
+        run: |
+          npm test -- --reporter=json --outputFile=vitest-results.json
+          node <<'NODE'
+          const fs = require("node:fs");
+          const report = JSON.parse(fs.readFileSync("vitest-results.json", "utf8"));
+          for (const filename of ["agent1-browser.test.ts", "responsive.test.ts"]) {
+            const suite = report.testResults.find((result) => result.name.endsWith(filename));
+            const tests = suite?.assertionResults ?? [];
+            if (!suite || suite.status !== "passed" || tests.length === 0 || tests.some((test) => test.status !== "passed")) {
+              throw new Error(`${filename} did not execute successfully (it may have been skipped)`);
+            }
+            console.log(`EXECUTED (passed, not skipped): ${filename}`);
+          }
+          NODE
 
       # Synthetic classifier regression gate: 100 generated messages, 30 held
       # out, accuracy >= 90% and auto-send precision >= 95%. It writes no
