@@ -329,6 +329,16 @@ CREATE TABLE IF NOT EXISTS organization_mail_connections (
   updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- A ledger purge records the disconnect instant that made old dedupe rows
+-- unsafe to replay. This is deliberately separate from the mutable credentials
+-- row: reconnecting must not erase the floor, and later purges may only advance
+-- it. One row per organization, with no installation-wide fallback.
+CREATE TABLE IF NOT EXISTS organization_reconnect_floors (
+  organization_id    INTEGER PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  reconnect_floor_at TEXT NOT NULL,
+  updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS ref_counters (
   year     INTEGER PRIMARY KEY,
   last_seq INTEGER NOT NULL DEFAULT 0

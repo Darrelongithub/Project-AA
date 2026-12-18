@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
 import { configureTestOrganization, freshRepo } from "./helpers";
@@ -8,6 +8,9 @@ import type { GmailClient } from "../src/ingestion/gmailClient";
 import type { IncomingEmail } from "../src/types";
 import { MockSender, MockVisionAdapter, type PipelineContext } from "../src/pipeline/adapters";
 import { makeHeuristicWatcher } from "../src/watcher";
+import { BillingRepository } from "../src/db/billing";
+import { processingUsage } from "../src/billing/processing";
+import { sha256 } from "../src/billing/credit-terms";
 
 function testContext(repo: Repo): PipelineContext {
   return {
@@ -29,6 +32,8 @@ describe("Owner decisions D2 — data retention sweeps", () => {
     orgId = configureTestOrganization(repo, { name: "Retention Test Org" }).organizationId;
     seedStarterTemplates(repo, orgId);
   });
+
+  afterEach(() => { vi.unstubAllEnvs(); });
 
   describe("1. Audit logs purge (12 months / 365 days)", () => {
     it("purges audit_log rows older than 12 months, keeps boundary and recent, preserves unparseable dates, and leaves billing_audit_events untouched", () => {
@@ -249,6 +254,54 @@ describe("Owner decisions D2 — data retention sweeps", () => {
       expect(remainingMessages).toContain("dl-unresolved-corrupt");
     });
 
+    it("re-parking clears resolution and keeps the dead row on the unresolved 90d path", () => {
+      const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+      const resolvedCutoff = daysAgo(30);
+      const unresolvedCutoff = daysAgo(90);
+      const input = { organizationId: orgId, message_id: "dl-repark-park", subject: "test", from_addr: "test@example.com", error: "test error" };
+
+      const parked = repo.parkDeadLetter(input);
+      repo.resetDeadLetter(parked.id, orgId);
+      repo.db.prepare("UPDATE dead_letters SET resolved_at=? WHERE id=?").run(daysAgo(40), parked.id);
+
+      const reparked = repo.parkDeadLetter(input);
+      expect(reparked.dead).toBe(1);
+      expect(reparked.resolved_at).toBeNull();
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(0);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeDefined();
+
+      repo.resetDeadLetter(parked.id, orgId);
+      repo.db.prepare("UPDATE dead_letters SET resolved_at=? WHERE id=?").run(daysAgo(31), parked.id);
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(1);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeUndefined();
+    });
+
+    it("recordDeadLetter attempts also clear resolution and re-enter the unresolved sweep path", () => {
+      const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+      const resolvedCutoff = daysAgo(30);
+      const unresolvedCutoff = daysAgo(90);
+      const input = { organizationId: orgId, message_id: "dl-repark-record", subject: "test", from_addr: "test@example.com", error: "test error" };
+      const maxAttempts = repo.deadLetterMaxAttempts();
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) repo.recordDeadLetter(input);
+      const parked = repo.listDeadLetters(false, orgId)[0];
+      expect(parked.dead).toBe(1);
+      repo.resetDeadLetter(parked.id, orgId);
+      repo.db.prepare("UPDATE dead_letters SET resolved_at=? WHERE id=?").run(daysAgo(40), parked.id);
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) repo.recordDeadLetter(input);
+      const reparked = repo.getDeadLetter(parked.id, orgId)!;
+      expect(reparked.dead).toBe(1);
+      expect(reparked.resolved_at).toBeNull();
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(0);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeDefined();
+
+      repo.resetDeadLetter(parked.id, orgId);
+      repo.db.prepare("UPDATE dead_letters SET resolved_at=? WHERE id=?").run(daysAgo(31), parked.id);
+      expect(repo.purgeDueDeadLetters(resolvedCutoff, unresolvedCutoff, 0, false)).toBe(1);
+      expect(repo.getDeadLetter(parked.id, orgId)).toBeUndefined();
+    });
+
     it("repo.resetDeadLetter sets resolved_at and dead=0", () => {
       repo.recordDeadLetter({ organizationId: orgId, message_id: "dl-to-resolve", subject: "test subject", from_addr: "test@example.com", error: "test error" });
       repo.parkDeadLetter({ organizationId: orgId, message_id: "dl-to-resolve", subject: "test subject", from_addr: "test@example.com", error: "test error" });
@@ -328,114 +381,173 @@ describe("Owner decisions D2 — data retention sweeps", () => {
     });
   });
 
-  describe("5. Reconnection safety (synthetic stubbed-Gmail test)", () => {
-    it("after a ledger purge and reconnect, normal sync does NOT process mail received before disconnection", async () => {
-      // Step 1: Connect mailbox at Day 0 (2026-01-01)
+  describe("5. Reconnection safety (synthetic stubbed-Gmail tests; no live provider calls)", () => {
+    const day0 = new Date("2026-01-01T10:00:00.000Z");
+    const day100 = new Date("2026-04-11T10:00:00.000Z");
+    const disconnectedAt = "2026-01-02 00:00:00";
+
+    const connect = (refreshToken = "rt"): void => {
       repo.saveMailConnection(orgId, {
         address: "intake@example.test",
         clientId: "cid",
         clientSecret: "sec",
-        refreshToken: "rt",
-        lifecycleState: "connected",
-        grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
-        verifiedAt: "2026-01-01T00:00:00.000Z",
-      });
-
-      const day0 = new Date("2026-01-01T10:00:00.000Z");
-      const oldEmail: IncomingEmail = {
-        id: "msg-day0-old",
-        threadId: "thread-day0",
-        subject: "Application from Day 0",
-        from: "alice@example.test",
-        fromName: "Alice",
-        to: "intake@example.test",
-        body: "Please find my application.",
-        receivedAt: day0.toISOString(),
-        organizationId: orgId,
-        caseTypeCode: "SERVICE_REQUEST",
-        attachments: [],
-      };
-
-      // Ingest oldEmail at Day 0
-      let clientMessages = [oldEmail];
-      let currentTestTime: Date | null = day0;
-      const fakeGmail = {
-        watchTarget: () => "sandbox inbox",
-        listRecentMessageIds: async (lookbackDays: number) => {
-          // Synthetic stub simulation: filter messages within lookbackDays
-          const cutoffMs = (currentTestTime?.getTime() ?? day0.getTime()) - lookbackDays * 86_400_000;
-          return clientMessages
-            .filter((m) => new Date(m.receivedAt).getTime() >= cutoffMs)
-            .map((m) => m.id);
-        },
-        fetchEmail: async (id: string) => {
-          const found = clientMessages.find((m) => m.id === id);
-          if (!found) throw new Error("not found");
-          return found;
-        },
-      } as unknown as GmailClient;
-
-      const deps = {
-        repo,
-        ctx: testContext(repo),
-        clientFactory: () => fakeGmail,
-      };
-
-      const sync1 = await syncOrganizationMailbox(deps, orgId, { now: day0, lookbackDays: 14 });
-      expect(sync1.processed).toBe(1);
-      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(true);
-
-      // Step 2: Disconnect mailbox at Day 1 (2026-01-02)
-      repo.disconnectMailConnection(orgId);
-      const rawDb = (repo as unknown as { db: import("better-sqlite3").Database }).db;
-      rawDb.prepare("UPDATE organization_mailbox_connections SET disconnected_at = '2026-01-02 00:00:00' WHERE organization_id = ?")
-        .run(orgId);
-
-      // Step 3: Fast-forward to Day 100 (2026-04-11, >90 days disconnected)
-      const day100 = new Date("2026-04-11T10:00:00.000Z");
-      currentTestTime = day100;
-
-      // Run data retention sweep: completed processed_emails row is purged
-      const cutoff90d = new Date(day100.getTime() - 90 * 24 * 3600_000).toISOString();
-      const purged = repo.purgeDueProcessedEmails(cutoff90d, false);
-      expect(purged).toBe(1);
-      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false); // ledger was purged
-
-      // Step 4: Organization reconnects at Day 100
-      repo.saveMailConnection(orgId, {
-        address: "intake@example.test",
-        clientId: "cid",
-        clientSecret: "sec",
-        refreshToken: "rt-new",
+        refreshToken,
         disabled: "",
         lifecycleState: "connected",
         grantedScopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
-        verifiedAt: day100.toISOString(),
+        verifiedAt: day0.toISOString(),
       });
+    };
+    const syntheticMessage = (id: string, receivedAt: Date): IncomingEmail => ({
+      id,
+      threadId: `${id}-thread`,
+      subject: `Application ${id}`,
+      from: `${id}@example.test`,
+      fromName: "Synthetic sender",
+      to: "intake@example.test",
+      body: "Synthetic application body.",
+      receivedAt: receivedAt.toISOString(),
+      organizationId: orgId,
+      caseTypeCode: "SERVICE_REQUEST",
+      attachments: [],
+    });
+    const syntheticClient = (
+      messages: () => IncomingEmail[],
+      now: () => Date,
+      fetched: string[] = [],
+      listCalls: Array<{ days: number; maxPages?: number }> = [],
+    ): GmailClient => ({
+      watchTarget: () => "synthetic sandbox inbox",
+      listRecentMessageIds: async (lookbackDays: number, opts: { maxPages?: number } = {}) => {
+        listCalls.push({ days: lookbackDays, maxPages: opts.maxPages });
+        const cutoffMs = now().getTime() - lookbackDays * 86_400_000;
+        return messages()
+          .filter((message) => new Date(message.receivedAt).getTime() >= cutoffMs)
+          .map((message) => message.id);
+      },
+      fetchEmail: async (id: string) => {
+        fetched.push(id);
+        const found = messages().find((message) => message.id === id);
+        if (!found) throw new Error("not found");
+        return found;
+      },
+    } as unknown as GmailClient);
+    const depsFor = (client: GmailClient) => ({ repo, ctx: testContext(repo), clientFactory: () => client });
+    const enableProcessingAllowance = (): void => {
+      const runtimeJson = JSON.stringify({ version: "synthetic-reconnect-runtime-v1", slot: "org-month-sha256", admission: "transactional", resume: "widened-lookback" });
+      vi.stubEnv("BILLING_ENFORCEMENT", "enforce");
+      vi.stubEnv("RESTORE_DRILL", "0");
+      vi.stubEnv("PROCESSING_ALLOWANCE_RUNTIME_JSON", runtimeJson);
+      vi.stubEnv("PROCESSING_ALLOWANCE_TERMS_JSON", JSON.stringify({
+        version: "synthetic-reconnect-allowance-v1", approvedAt: "2026-12-16", ownerApproval: "synthetic-test-only",
+        runtimeSha256: sha256(runtimeJson), monthlyMessages: 10, monthlyAttachments: 20, rolloverMonths: 0, automaticOverage: false,
+      }));
+      vi.stubEnv("AI_CREDIT_TERMS_JSON", "");
+      vi.stubEnv("AI_RUNTIME_POLICY_JSON", "");
+      const billing = new BillingRepository(repo.db);
+      billing.ensure(orgId);
+      repo.db.prepare(`UPDATE billing_subscriptions SET status='active',
+        current_period_start='2026-01-01T00:00:00.000Z', current_period_end='2027-01-01T00:00:00.000Z',
+        current_period_verified=1 WHERE organization_id=?`).run(orgId);
+    };
 
-      // Mailbox in Gmail has both the old pre-disconnect message (from Day 0) and a brand new message (Day 100)
-      const newEmail: IncomingEmail = {
-        id: "msg-day100-new",
-        threadId: "thread-day100",
-        subject: "Application from Day 100",
-        from: "bob@example.test",
-        fromName: "Bob",
-        to: "intake@example.test",
-        body: "New submission after reconnect.",
-        receivedAt: day100.toISOString(),
-        organizationId: orgId,
-        caseTypeCode: "SERVICE_REQUEST",
-        attachments: [],
-      };
+    it("normal sync honours the purge floor while an explicit 365-day backfill ignores it", async () => {
+      enableProcessingAllowance();
+      repo.setOrganizationSetting(orgId, "gmail_lookback_days", "365");
+      connect();
+      const oldEmail = syntheticMessage("msg-day0-old", day0);
+      let clientMessages = [oldEmail];
+      let currentTestTime = day0;
+      const fakeGmail = syntheticClient(() => clientMessages, () => currentTestTime);
+      const deps = depsFor(fakeGmail);
+
+      // Process the old message through the configured 365-day normal window.
+      const sync1 = await syncOrganizationMailbox(deps, orgId, { now: day0 });
+      expect(sync1.processed).toBe(1);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(true);
+
+      // Disconnect more than 90 days before the synthetic purge instant.
+      repo.disconnectMailConnection(orgId);
+      repo.db.prepare("UPDATE organization_mailbox_connections SET disconnected_at=? WHERE organization_id=?")
+        .run(disconnectedAt, orgId);
+      currentTestTime = day100;
+      const cutoff90d = new Date(day100.getTime() - 90 * 86_400_000).toISOString();
+
+      // A dry run and a zero-delete purge must not create a floor. The real
+      // delete creates it at the exact disconnect instant used for eligibility.
+      expect(repo.purgeDueProcessedEmails(cutoff90d, true)).toBe(1);
+      expect(repo.getReconnectFloor(orgId)).toBeNull();
+      expect(repo.purgeDueProcessedEmails(cutoff90d, false)).toBe(1);
+      expect(repo.getReconnectFloor(orgId)).toBe(disconnectedAt);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false);
+
+      connect("rt-new");
+      expect(repo.getReconnectFloor(orgId)).toBe(disconnectedAt); // reconnect preserves it
+      const newEmail = syntheticMessage("msg-day100-new", day100);
       clientMessages = [oldEmail, newEmail];
 
-      // Step 5: NORMAL sync runs with default lookback (14 days)
-      const sync2 = await syncOrganizationMailbox(deps, orgId, { now: day100, lookbackDays: 14 });
-      expect(sync2.processed).toBe(1);
-
-      // Verification: new message is processed, old pre-disconnect message is NOT processed/re-sent
+      // No lookbackDays: this is normal sync, not an explicit backfill.
+      const normal = await syncOrganizationMailbox(deps, orgId, { now: day100 });
+      expect(normal.processed).toBe(1);
       expect(repo.isProcessed(newEmail.id, orgId)).toBe(true);
       expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false);
+      expect(processingUsage(repo.db, orgId, day100)).toEqual({ messages: 1, attachments: 0 });
+
+      // Supplying lookbackDays is the operator-explicit backfill exception.
+      const backfill = await syncOrganizationMailbox(deps, orgId, { now: day100, lookbackDays: 365 });
+      expect(backfill.processed).toBe(1);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(true);
+      expect(repo.isProcessed(newEmail.id, orgId)).toBe(true);
+      expect(processingUsage(repo.db, orgId, day100)).toEqual({ messages: 2, attachments: 0 });
+    });
+
+    it("keeps the floor through allowance-resume widening without counting skipped mail", async () => {
+      enableProcessingAllowance();
+      repo.setOrganizationSetting(orgId, "gmail_lookback_days", "14");
+      connect();
+      repo.claimProcessed("ledger-seed", "thread-seed", orgId);
+      repo.completeProcessed("ledger-seed", orgId);
+      repo.disconnectMailConnection(orgId);
+      repo.db.prepare("UPDATE organization_mailbox_connections SET disconnected_at=? WHERE organization_id=?")
+        .run(disconnectedAt, orgId);
+      const cutoff90d = new Date(day100.getTime() - 90 * 86_400_000).toISOString();
+      expect(repo.purgeDueProcessedEmails(cutoff90d, false)).toBe(1);
+      connect("rt-new");
+
+      // A prior-month denial makes this a normal, widened, oldest-first sync.
+      repo.setOrganizationSetting(orgId, "processing_allowance_exhausted_since", "2025-12-20T00:00:00.000Z");
+      const oldEmail = syntheticMessage("msg-resume-old", day0);
+      const newEmail = syntheticMessage("msg-resume-new", day100);
+      const listCalls: Array<{ days: number; maxPages?: number }> = [];
+      const fakeGmail = syntheticClient(() => [oldEmail, newEmail], () => day100, [], listCalls);
+      const result = await syncOrganizationMailbox(depsFor(fakeGmail), orgId, { now: day100 });
+
+      expect(result.error).toBeNull();
+      expect(result.processed).toBe(1);
+      expect(listCalls).toHaveLength(1);
+      expect(listCalls[0].days).toBeGreaterThan(14);
+      expect(listCalls[0].maxPages).toBe(Number.MAX_SAFE_INTEGER);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(false);
+      expect(repo.isProcessed(newEmail.id, orgId)).toBe(true);
+      expect(processingUsage(repo.db, orgId, day100)).toEqual({ messages: 1, attachments: 0 });
+    });
+
+    it("leaves behaviour unchanged when no ledger rows are deleted and no floor exists", async () => {
+      repo.setOrganizationSetting(orgId, "gmail_lookback_days", "365");
+      connect();
+      repo.disconnectMailConnection(orgId);
+      repo.db.prepare("UPDATE organization_mailbox_connections SET disconnected_at=? WHERE organization_id=?")
+        .run(disconnectedAt, orgId);
+      const cutoff90d = new Date(day100.getTime() - 90 * 86_400_000).toISOString();
+      expect(repo.purgeDueProcessedEmails(cutoff90d, false)).toBe(0);
+      expect(repo.getReconnectFloor(orgId)).toBeNull();
+
+      connect("rt-new");
+      const oldEmail = syntheticMessage("msg-no-purge-old", day0);
+      const fakeGmail = syntheticClient(() => [oldEmail], () => day100);
+      const result = await syncOrganizationMailbox(depsFor(fakeGmail), orgId, { now: day100 });
+      expect(result.processed).toBe(1);
+      expect(repo.isProcessed(oldEmail.id, orgId)).toBe(true);
     });
   });
 

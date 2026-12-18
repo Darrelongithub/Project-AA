@@ -17,6 +17,7 @@ import { log, logField } from "../util/log";
 import { EmailTooLargeError, classifyGmailError, type GmailClient } from "./gmailClient";
 import { PlanLimitExceededError } from "../billing/plans";
 import { markMonthlyCaseLimit } from "../billing/processing";
+import { retentionDue } from "../db/retention";
 
 export async function ingestNewEmails(
   gmail: GmailClient,
@@ -28,7 +29,9 @@ export async function ingestNewEmails(
    *  a recipient header. */
   organizationId: number,
   /** Resume-window work is ordered by message receivedAt, not Gmail's page order. */
-  oldestFirst = false
+  oldestFirst = false,
+  /** Normal connection sync only. Explicit backfills pass null and ignore it. */
+  reconnectFloorAt: string | null = null
 ): Promise<ProcessResult[]> {
   const { repo } = ctx;
   // SUSPENSION: a suspended institution's mailbox is not polled at all. Nothing
@@ -38,6 +41,13 @@ export async function ingestNewEmails(
     log(`ingestion: organization #${organizationId} is suspended — mailbox not polled`);
     return [];
   }
+  const floorSkipped = new Set<string>();
+  const skipBeforeReconnectFloor = (email: IncomingEmail): boolean => {
+    if (!reconnectFloorAt || typeof email.receivedAt !== "string"
+      || !retentionDue(email.receivedAt, reconnectFloorAt)) return false;
+    log(`ingestion: ${logField(email.id)} skipped — received before organization reconnect floor`, "warn");
+    return true;
+  };
   let ids: string[];
   try {
     ids = await gmail.listRecentMessageIds(lookbackDays, oldestFirst ? { maxPages: Number.MAX_SAFE_INTEGER } : undefined);
@@ -83,9 +93,16 @@ export async function ingestNewEmails(
     // resume window once, then order by the message's own receivedAt timestamp.
     for (const id of ids) {
       if (repo.isProcessed(id, organizationId) || repo.isDeadLetter(id, organizationId)) continue;
-      try { cached.set(id, await gmail.fetchEmail(id)); }
-      catch (error) { cached.set(id, null); handleFetchFailure(id, error); }
+      try {
+        const email = await gmail.fetchEmail(id);
+        if (skipBeforeReconnectFloor(email)) {
+          floorSkipped.add(id);
+          continue;
+        }
+        cached.set(id, email);
+      } catch (error) { cached.set(id, null); handleFetchFailure(id, error); }
     }
+    ids = ids.filter((id) => !floorSkipped.has(id));
     ids.sort((a, b) => {
       const time = (cached.get(a)?.receivedAt ?? "9999-12-31T23:59:59.999Z");
       const other = (cached.get(b)?.receivedAt ?? "9999-12-31T23:59:59.999Z");
@@ -110,6 +127,10 @@ export async function ingestNewEmails(
       try { email = await gmail.fetchEmail(id); }
       catch (error) { handleFetchFailure(id, error); continue; }
     }
+
+    // The floor is checked before attribution, pipeline claims and allowance
+    // admission. A skipped message therefore has no processing side effects.
+    if (skipBeforeReconnectFloor(email)) continue;
 
     // OWNERSHIP IS BOUND HERE — and checked, never assumed.
     //

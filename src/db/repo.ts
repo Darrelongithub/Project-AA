@@ -4558,11 +4558,37 @@ export class Repo {
     }).immediate();
   }
 
+  /** The durable normal-sync floor for one organization, if a purge created one. */
+  getReconnectFloor(organizationId: number): string | null {
+    const owner = this.requireOrganizationId(organizationId, "getReconnectFloor");
+    const row = this.db.prepare(
+      "SELECT reconnect_floor_at FROM organization_reconnect_floors WHERE organization_id = ?"
+    ).get(owner) as { reconnect_floor_at: string } | undefined;
+    return row?.reconnect_floor_at ?? null;
+  }
+
+  /** Advance, never retreat, the floor using instant-aware SQLite date math. */
+  private advanceReconnectFloor(organizationId: number, disconnectAt: string): void {
+    this.db.prepare(`INSERT INTO organization_reconnect_floors
+      (organization_id, reconnect_floor_at, updated_at) VALUES (?, ?, datetime('now'))
+      ON CONFLICT(organization_id) DO UPDATE SET
+        reconnect_floor_at = CASE
+          WHEN julianday(excluded.reconnect_floor_at) IS NOT NULL AND (
+            julianday(organization_reconnect_floors.reconnect_floor_at) IS NULL
+            OR julianday(excluded.reconnect_floor_at) > julianday(organization_reconnect_floors.reconnect_floor_at)
+          ) THEN excluded.reconnect_floor_at
+          ELSE organization_reconnect_floors.reconnect_floor_at
+        END,
+        updated_at = datetime('now')`).run(organizationId, disconnectAt);
+  }
+
   /**
    * Purge completed processed_emails rows for organizations whose mailbox has been
    * disconnected for strictly more than 90 days (D2 retention).
    * In-flight claims (completed_at IS NULL) and active connections are never purged.
    * intake_processing_usage and organization_mail_connection_claims are never touched.
+   * A real delete also advances that organization's durable reconnect floor to the
+   * disconnect instant used for eligibility; dry runs and zero-row deletes do not.
    */
   purgeDueProcessedEmails(cutoffIso: string, dryRun = false): number {
     const orgRows = this.db.prepare(`SELECT DISTINCT organization_id FROM processed_emails
@@ -4570,6 +4596,7 @@ export class Repo {
 
     let totalPurged = 0;
     for (const { organization_id } of orgRows) {
+      let disconnectAt: string | null = null;
       const activeMailbox = this.db.prepare(
         "SELECT 1 FROM organization_mailbox_connections WHERE organization_id = ? AND active = 1 LIMIT 1"
       ).get(organization_id);
@@ -4590,6 +4617,7 @@ export class Repo {
         ).get(organization_id) as { lifecycle_state: string; updated_at: string } | undefined;
         if (!mailConn || mailConn.lifecycle_state !== "disconnected") continue;
         if (!retentionDue(mailConn.updated_at, cutoffIso)) continue;
+        disconnectAt = mailConn.updated_at;
       } else {
         if (mailboxRows.some((m) => m.active === 1)) continue;
         let maxDisconnectedAt: string | null = null;
@@ -4605,7 +4633,9 @@ export class Repo {
         }
         if (hasInvalid || !maxDisconnectedAt) continue;
         if (!retentionDue(maxDisconnectedAt, cutoffIso)) continue;
+        disconnectAt = maxDisconnectedAt;
       }
+      if (!disconnectAt) continue;
 
       if (dryRun) {
         const count = (this.db.prepare(
@@ -4614,9 +4644,11 @@ export class Repo {
         totalPurged += count;
       } else {
         const result = this.db.transaction(() => {
-          return this.db.prepare(
+          const deleted = this.db.prepare(
             "DELETE FROM processed_emails WHERE organization_id = ? AND completed_at IS NOT NULL"
           ).run(organization_id).changes;
+          if (deleted > 0) this.advanceReconnectFloor(organization_id, disconnectAt);
+          return deleted;
         }).immediate();
         totalPurged += result;
       }
@@ -4626,29 +4658,31 @@ export class Repo {
 
   /**
    * Purge dead_letters metadata (D2 retention):
-   * - 30 days after resolution (resolved_at is set and strictly older than resolvedCutoffIso)
-   * - 90 days from created_at for unresolved rows (resolved_at is null/empty and created_at strictly older than unresolvedCutoffIso)
+   * - 30 days after resolution for resolved rows with dead=0
+   * - 90 days from created_at for unresolved rows; dead=1 rows always use this
+   *   path, even if an older resolved_at value is still present
    * - ONLY if NOT on investigation hold (hold = 0).
    * Demo-realm rows are excluded unless realm is undefined.
    */
   purgeDueDeadLetters(resolvedCutoffIso: string, unresolvedCutoffIso: string, realm?: number, dryRun = false): number {
     const rows = (realm === 0
-      ? this.db.prepare("SELECT id, created_at, resolved_at, hold FROM dead_letters WHERE demo = 0").all()
-      : this.db.prepare("SELECT id, created_at, resolved_at, hold FROM dead_letters").all()
-    ) as Array<{ id: number; created_at: string; resolved_at: string | null; hold: number }>;
+      ? this.db.prepare("SELECT id, created_at, resolved_at, hold, dead FROM dead_letters WHERE demo = 0").all()
+      : this.db.prepare("SELECT id, created_at, resolved_at, hold, dead FROM dead_letters").all()
+    ) as Array<{ id: number; created_at: string; resolved_at: string | null; hold: number; dead: number }>;
 
     const dueIds: number[] = [];
     for (const r of rows) {
       if (r.hold === 1 || r.hold > 0) continue;
 
-      if (r.resolved_at) {
+      if (r.dead === 0 && r.resolved_at) {
         if (retentionDue(r.resolved_at, resolvedCutoffIso)) {
           dueIds.push(r.id);
         }
-      } else {
-        if (retentionDue(r.created_at, unresolvedCutoffIso)) {
-          dueIds.push(r.id);
-        }
+      } else if (retentionDue(r.created_at, unresolvedCutoffIso)) {
+        // A parked/dead row is never purged by the resolved_at branch. If a
+        // new failure re-parks it, its original created_at is the sole age
+        // input until it is reset again.
+        dueIds.push(r.id);
       }
     }
 
@@ -4915,7 +4949,7 @@ export class Repo {
     if (existing) {
       const attempts = existing.attempts + 1;
       const dead = attempts >= this.deadLetterMaxAttempts() ? 1 : existing.dead;
-      this.db.prepare(`UPDATE dead_letters SET attempts=?, error=?, dead=?, updated_at=datetime('now') WHERE id=? AND organization_id=?`)
+      this.db.prepare(`UPDATE dead_letters SET attempts=?, error=?, dead=?, resolved_at=NULL, updated_at=datetime('now') WHERE id=? AND organization_id=?`)
         .run(attempts, input.error, dead, existing.id, owner);
       return { attempts, dead: dead === 1, id: existing.id };
     }
@@ -4954,7 +4988,7 @@ export class Repo {
       (organization_id,demo,message_id,subject,from_addr,error,attempts,dead) VALUES (?,?,?,?,?,?,?,1)
       ON CONFLICT(organization_id,message_id) DO UPDATE SET
         subject=excluded.subject, from_addr=excluded.from_addr, error=excluded.error,
-        attempts=MAX(dead_letters.attempts,excluded.attempts), dead=1, updated_at=datetime('now')`)
+        attempts=MAX(dead_letters.attempts,excluded.attempts), dead=1, resolved_at=NULL, updated_at=datetime('now')`)
       .run(owner, demo, input.message_id, input.subject, input.from_addr, input.error, max);
     return this.db.prepare("SELECT * FROM dead_letters WHERE organization_id=? AND message_id=?")
       .get(owner, input.message_id) as DeadLetter;
