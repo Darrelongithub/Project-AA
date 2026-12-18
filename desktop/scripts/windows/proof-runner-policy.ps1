@@ -81,3 +81,34 @@ function Write-ArsProofEvidence {
   New-Item -ItemType Directory -Force $parent | Out-Null
   $Evidence | ConvertTo-Json -Depth 6 | Out-File -FilePath $full -Encoding utf8
 }
+
+function Protect-ArsProofDiagnosticText {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+  $safe = $Text
+  $safe = $safe -replace '(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', '[redacted private key]'
+  $safe = $safe -replace '(?i)ars-desktop://[^\s"<>]+', '[redacted deep link]'
+  $safe = $safe -replace '(?i)\b(SECRETS_ENCRYPTION_KEY|ARS_PROOF_CONTROL_KEY|GOOGLE_CLIENT_SECRET|ARS_CERT_PASSWORD)(\s*[=:]\s*)[^\s]+', '${1}${2}[redacted]'
+  $safe = $safe -replace '(?i)("(?:code|state|verifier|challenge|desktop_state|desktop_challenge|desktop_ticket|ticket|sid|session_id|sessionId|sessionToken|access_token|refresh_token|client_secret|token|password)"\s*:\s*")[^"]*(")', '${1}[redacted]${2}'
+  $safe = $safe -replace '(?i)(\b(?:code|state|verifier|challenge|desktop_state|desktop_challenge|desktop_ticket|ticket|access_token|refresh_token)=)[^&\s]+', '${1}[redacted]'
+  $safe = $safe -replace '(?i)(\bsid=)[^;\s]+', '${1}[redacted]'
+  $safe = $safe -replace '(?i)(\bauthorization:\s*bearer\s+)[^\s]+', '${1}[redacted]'
+  $safe = $safe -replace '(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])', '[redacted-64-hex]'
+  $safe = $safe -replace '(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])', '[redacted-43-base64url]'
+  return $safe
+}
+
+function Write-ArsProofDiagnosticLog {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text
+  )
+  if (-not (Test-ArsProofTemporaryPath $Path)) {
+    throw "Diagnostic logs must be outside the repository and under RUNNER_TEMP"
+  }
+  $safe = Protect-ArsProofDiagnosticText $Text
+  if ($safe.Length -gt 20000) { $safe = $safe.Substring($safe.Length - 20000) }
+  $full = [IO.Path]::GetFullPath($Path)
+  $parent = [IO.Path]::GetDirectoryName($full)
+  New-Item -ItemType Directory -Force $parent | Out-Null
+  [IO.File]::WriteAllText($full, $safe, [System.Text.UTF8Encoding]::new($false))
+}

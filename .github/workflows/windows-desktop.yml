@@ -86,7 +86,25 @@ jobs:
             foreach ($unsafe in $unsafePaths) {
               if (Test-ArsProofTemporaryPath $unsafe) { throw "The proof path guard accepted an unsafe path" }
             }
-            $evidence = [ordered]@{ ok = $true; pathGuard = $true; powerShellSyntax = $scriptNames.Count }
+            $secret64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            $secret43 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq"
+            if ($secret64.Length -ne 64 -or $secret43.Length -ne 43) { throw "Invalid redaction self-test fixture" }
+            $redactionProbe = @(
+              "ars-desktop://auth/return?state=$secret64&code=$secret64",
+              "verifier=$secret43 sid=$secret64",
+              '{"code":"' + $secret64 + '","verifier":"' + $secret43 + '"}',
+              "SECRETS_ENCRYPTION_KEY=$secret64",
+              "Authorization: Bearer $secret43",
+              "-----BEGIN PRIVATE KEY-----",
+              $secret64,
+              "-----END PRIVATE KEY-----"
+            ) -join "`n"
+            $redactedProbe = Protect-ArsProofDiagnosticText $redactionProbe
+            if ($redactedProbe.Contains($secret64) -or $redactedProbe.Contains($secret43) -or
+                $redactedProbe -match 'ars-desktop://|BEGIN [A-Z0-9 ]*PRIVATE KEY|Bearer\s+[A-Za-z0-9_-]{43}') {
+              throw "Diagnostic redaction self-test failed"
+            }
+            $evidence = [ordered]@{ ok = $true; pathGuard = $true; powerShellSyntax = $scriptNames.Count; diagnosticRedaction = $true }
             foreach ($key in $runner.Keys) { $evidence[$key] = $runner[$key] }
             Write-ArsProofEvidence -Path (Join-Path $env:RUNNER_TEMP "trust-preflight.json") -Evidence $evidence
           } catch {
@@ -216,6 +234,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           "attempted=true" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           try {
+            . "$env:GITHUB_WORKSPACE\desktop\scripts\windows\proof-runner-policy.ps1"
             $root = $env:GITHUB_WORKSPACE
             $env:ARS_PROOF_HTTPS_KEY = Join-Path $env:PROOF_DIR "key.pem"
             $env:ARS_PROOF_HTTPS_CERT = Join-Path $env:PROOF_DIR "cert.pem"
@@ -238,42 +257,65 @@ jobs:
               if (-not $healthy) {
                 if (Test-Path $backendErr) {
                   $startup = (Get-Content -Raw $backendErr).Trim()
-                  $startup = $startup -replace '(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', '[redacted private key]'
-                  $startup = $startup -replace '(?i)(SECRETS_ENCRYPTION_KEY\s*[=:]\s*)[^\s]+', '${1}[redacted]'
-                  $startup = $startup -replace '(?i)([?&](?:code|state|desktop_state|desktop_ticket|desktop_challenge)=)[^&\s]+', '${1}[redacted]'
-                  $startup = $startup -replace '(?i)(sid=)[^;\s]+', '${1}[redacted]'
-                  $startup = $startup -replace '(?i)ars-desktop://[^\s"]+', '[redacted deep link]'
+                  $startup = Protect-ArsProofDiagnosticText $startup
                   if ($startup.Length -gt 2000) { $startup = $startup.Substring(0, 2000) }
                   if ($startup) { Write-Output "::error title=Proof backend startup::$([Uri]::EscapeDataString($startup))" }
                 }
                 throw "real ARS proof backend never became healthy"
               }
 
-              & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --write
-              if ($LASTEXITCODE -ne 0) {
+              $writeLog = Join-Path $env:RUNNER_TEMP "auth-electron-write.log"
+              $writeOutput = & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --write 2>&1 | Out-String
+              $writeCode = $LASTEXITCODE
+              Write-ArsProofDiagnosticLog -Path $writeLog -Text $writeOutput
+              if ($writeCode -ne 0) {
                 if (Test-Path $writeResult) { Get-Content $writeResult }
+                if (Test-Path $writeLog) {
+                  $details = (Get-Content -Raw $writeLog).Trim()
+                  if ($details.Length -gt 4000) { $details = $details.Substring(0, 4000) }
+                  if ($details) { Write-Output "::error title=Electron write output::$([Uri]::EscapeDataString($details))" }
+                }
                 throw "pinned Electron/Edge write-phase proof failed"
               }
               $env:ARS_PROOF_WRITE_RESULT = $writeResult
               $env:ARS_PROOF_OUT = $readResult
-              & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --read
-              if ($LASTEXITCODE -ne 0) {
+              $readLog = Join-Path $env:RUNNER_TEMP "auth-electron-read.log"
+              $readOutput = & "$root\desktop\node_modules\electron\dist\electron.exe" "$root\desktop\scripts\proof-auth.cjs" --read 2>&1 | Out-String
+              $readCode = $LASTEXITCODE
+              Write-ArsProofDiagnosticLog -Path $readLog -Text $readOutput
+              if ($readCode -ne 0) {
                 if (Test-Path $readResult) { Get-Content $readResult }
+                if (Test-Path $readLog) {
+                  $details = (Get-Content -Raw $readLog).Trim()
+                  if ($details.Length -gt 4000) { $details = $details.Substring(0, 4000) }
+                  if ($details) { Write-Output "::error title=Electron read output::$([Uri]::EscapeDataString($details))" }
+                }
                 throw "pinned Electron restart proof failed"
               }
               if (-not (Test-Path $writeResult) -or -not (Test-Path $readResult)) { throw "proof evidence was not written" }
               Get-Content $readResult
             } finally {
-              if (-not $backend.HasExited) { Stop-Process -Id $backend.Id -Force -ErrorAction SilentlyContinue }
+              if (-not $backend.HasExited) {
+                Stop-Process -Id $backend.Id -Force -ErrorAction SilentlyContinue
+                $null = $backend.WaitForExit(5000)
+              }
+              foreach ($file in @($backendOut, $backendErr)) {
+                if (Test-Path $file) {
+                  $text = Get-Content -Raw $file
+                  Write-ArsProofDiagnosticLog -Path $file -Text $text
+                }
+              }
               if (Test-Path $backendErr) { Get-Content $backendErr -Tail 30 }
             }
           } catch {
             $details = "$($_.Exception.GetType().FullName): $($_.Exception.Message)`n$($_.InvocationInfo.PositionMessage)"
+            $details = Protect-ArsProofDiagnosticText $details
             if ($details.Length -gt 2000) { $details = $details.Substring(0, 2000) }
             Write-Output "::error title=Electron/Edge proof::$([Uri]::EscapeDataString($details))"
             foreach ($file in @($env:ARS_PROOF_OUT, $env:ARS_PROOF_WRITE_RESULT)) {
               if ($file -and (Test-Path $file)) {
                 $evidence = (Get-Content -Raw $file).Trim()
+                $evidence = Protect-ArsProofDiagnosticText $evidence
                 if ($evidence.Length -gt 1000) { $evidence = $evidence.Substring(0, 1000) }
                 Write-Output "::error title=Non-secret proof evidence::$([Uri]::EscapeDataString($evidence))"
               }
@@ -321,6 +363,8 @@ jobs:
             ${{ runner.temp }}/auth-read.json
             ${{ runner.temp }}/auth-backend.log
             ${{ runner.temp }}/auth-backend.err.log
+            ${{ runner.temp }}/auth-electron-write.log
+            ${{ runner.temp }}/auth-electron-read.log
             ${{ runner.temp }}/web-test.log
           retention-days: 14
           if-no-files-found: error

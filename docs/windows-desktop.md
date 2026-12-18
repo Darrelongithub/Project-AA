@@ -220,20 +220,20 @@ The `auth-runtime-proof` job is designed to produce `auth-write.json` and
   identity/validity, cleanup results and cookie attributes only—no session IDs,
   codes, verifiers, tickets, private keys or deep-link URLs.
 
-**Current status: HTTPS backend health, LocalMachine trust setup and cleanup
-passed at `176c504`, but the runtime proof is still blocked.** In
-[run 50343917712](https://github.com/Darrelongithub/Project-AA/actions/runs/50343917712),
-the real throwaway ARS backend became healthy with certificate verification
-enabled. Preflight, certificate generation, LocalMachine import, exact-thumbprint
-removal, temporary-data cleanup and artifact upload also succeeded. Direct
-Electron launch then failed because the current Electron package downloads its
-binary lazily and `dist/electron.exe` was absent. The current revision explicitly
-installs and verifies the pinned runtime and has not yet been rerun. The PR
+**Current status: the pinned runtime, HTTPS backend health, LocalMachine trust
+setup and cleanup passed at `a4187b4`, but authentication is not yet proven.** In
+[run 50344596325](https://github.com/Darrelongithub/Project-AA/actions/runs/50344596325),
+Electron `45.7.0` was explicitly installed and version-checked, and the real
+throwaway ARS backend became healthy with certificate verification enabled.
+Preflight, certificate generation, LocalMachine import, exact-thumbprint removal,
+temporary-data cleanup and artifact upload also succeeded. The Electron write
+phase then exited before writing its result. The current revision adds sanitized
+phase logs and a preflight redaction self-test and has not yet been rerun. The PR
 Checks page and artifact for the current SHA are authoritative.
 
 | Runtime assertion | Current evidence |
 | --- | --- |
-| LocalMachine CA import and exact removal with temporary-key cleanup | **Passed at `176c504`**; revalidate on the current SHA |
+| LocalMachine CA import and exact removal with temporary-key cleanup | **Passed at `a4187b4`**; revalidate on the current SHA |
 | Edge validates the ephemeral HTTPS chain with verification enabled | **Not proven**; the backend did not become healthy |
 | Edge activates the canonical custom protocol | **Not proven**; no successful runtime assertion |
 | Partitioned HttpOnly session survives a fresh Electron process | **Not proven**; no successful restart assertion |
