@@ -50,7 +50,7 @@ import { TEMPLATE_DEFAULTS, seedStarterTemplates, seedProcessTemplate, PROCESS_T
 import { processEmail } from "../pipeline";
 import { makeTextPdf } from "../simulation/pdfFactory";
 import { avatar, layout } from "./views";
-import { authMiddleware, clearSessionCookie, csrfCheck, loginAttempt, parseCookies, requireLogin, requirePlatformAdmin, requirePlatformOwner, requireRole, sessionCookie } from "./auth";
+import { authMiddleware, clearSessionCookie, csrfCheck, isPlatformOperator, loginAttempt, parseCookies, requireLogin, requirePlatformAdmin, requirePlatformOwner, requireRole, sessionCookie } from "./auth";
 import { log } from "../util/log";
 import type { OnceResult } from "../util/once";
 import { hashPassword, verifyPassword } from "../util/password";
@@ -272,6 +272,9 @@ export function createApp(deps: WebDeps): Express {
     // that cannot state it delivers raises the banner, exactly like the send
     // paths that refuse to record a delivery.
     mailDelivers: ctx.adapters?.sender?.delivers === true,
+    // Dashboard copy is workspace-specific even though the console-wide banner
+    // above intentionally uses the installation-wide sender capability.
+    workspaceMailDelivers: ctx.adapters?.sender ? senderDeliversFor(ctx.adapters.sender, organizationId(req)) : false,
     // Credential presence and call authorization are separate statuses. A key
     // never bypasses the owner-approved runtime policy or the trusted registry.
     geminiAvailable: geminiCredentials() !== null,
@@ -1722,7 +1725,8 @@ export function createApp(deps: WebDeps): Express {
 
   app.get("/mail/thread/:tkey", requireLogin, (req, res) => {
     const tkey = String(req.params.tkey);
-    const emails = repo.emailsForThread(tkey);
+    const orgId = organizationId(req);
+    const emails = repo.emailsForThread(tkey, orgId);
     if (!emails.length) {
       return res.status(404).send(layout({
         title: "Conversation not found",
@@ -1744,8 +1748,8 @@ export function createApp(deps: WebDeps): Express {
       // Parked mail (no applicant) belongs to the live realm — demo accounts never see it.
       return refuseScope(req, res, "/mail", "← Back to mail");
     }
-    repo.markThreadRead(tkey);
-    const labels = repo.threadLabelState(tkey);
+    repo.markThreadRead(tkey, orgId);
+    const labels = repo.threadLabelState(tkey, orgId);
     const backUrl = mailBack(req.query.back, labels.bin ? "/mail?f=bin" : labels.spam ? "/mail?f=spam" : "/mail");
     res.send(mailThreadPage(c(req), { applicant: a, emails, tkey, labels, backUrl }));
   });
@@ -1765,7 +1769,8 @@ export function createApp(deps: WebDeps): Express {
   };
   app.post("/mail/thread/:tkey/action", requireLogin, csrfCheck, (req, res) => {
     const tkey = String(req.params.tkey);
-    const emails = repo.emailsForThread(tkey);
+    const orgId = organizationId(req);
+    const emails = repo.emailsForThread(tkey, orgId);
     if (!emails.length) return res.status(404).send("Conversation not found.");
     const a = emails[0].applicant_id != null ? (repo.getApplicant(emails[0].applicant_id) ?? null) : null;
     if (a) {
@@ -1778,11 +1783,11 @@ export function createApp(deps: WebDeps): Express {
     if (!action) return res.redirect(`/mail/thread/${encodeURIComponent(tkey)}`);
     const refBit = a ? ` (${a.ref_number})` : " (no case)";
     if ("unread" in action) {
-      repo.markThreadUnread(tkey);
+      repo.markThreadUnread(tkey, orgId);
       repo.audit(a?.id ?? null, req.staff!.username, "mail_marked_unread", a?.ref_number ?? "no case");
       return res.redirect(mailBack(req.body.back, "/mail"));
     }
-    repo.setThreadLabel(tkey, action.label, action.on);
+    repo.setThreadLabel(tkey, action.label, action.on, orgId);
     repo.audit(a?.id ?? null, req.staff!.username, "mail_label", `${action.label} ${action.on ? "added" : "removed"}${refBit}`);
     res.redirect(mailBack(req.body.back, `/mail/thread/${encodeURIComponent(tkey)}`));
   });
@@ -2766,6 +2771,11 @@ export function createApp(deps: WebDeps): Express {
   // it; the old tab redirects so bookmarks keep working.
   app.get("/config", requireLogin, requireRole("admin"), (req, res) => {
     if (req.query.tab === "courses") return res.redirect("/staff");
+    const selectedOrganizationId = req.query.organization ? Number(req.query.organization) : undefined;
+    if (selectedOrganizationId !== undefined && Number.isSafeInteger(selectedOrganizationId)
+      && selectedOrganizationId !== ownOrganizationId(req) && !isPlatformOperator(req.staff)) {
+      return res.status(403).send("403 — this configuration belongs to another organization.");
+    }
     if (req.query.tab === "requirements" && (req.staff!.organization_id ?? 1) !== 1) return res.redirect("/config?tab=case-types");
     return res.send(
       configPage(
@@ -2775,7 +2785,7 @@ export function createApp(deps: WebDeps): Express {
         req.query.reqs ? String(req.query.reqs) : undefined,
         req.query.tab ? String(req.query.tab) : undefined,
         req.query.system ? String(req.query.system) : undefined,
-        req.query.organization ? Number(req.query.organization) : undefined,
+        selectedOrganizationId,
         req.query.edit ? Number(req.query.edit) : undefined
       ));
   });

@@ -6,8 +6,8 @@ import { randomBytes } from "node:crypto";
 import { activityPanel, periodPanel, purchasePanel, type WorkspaceCreditUsage } from "./credit-usage";
 import { envInt } from "../util/envnum";
 import { resolveLookbackDays } from "../ingestion/sync";
-import { missingConnectionParts } from "../ingestion/connections";
-import type { Repo } from "../db/repo";
+import { connectionIsConnected, missingConnectionParts } from "../ingestion/connections";
+import type { MailConnection, Repo } from "../db/repo";
 import type { ApplicantRow, CaseType, DocType, EmailRecord, RuleNode, StaffUser } from "../types";
 import { EMAIL_CATEGORIES, EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, PERMISSIONS, PERMISSION_LABELS } from "../types";
 import { compareRuleOrder, describeRule } from "../rules/workflow";
@@ -37,8 +37,10 @@ interface Ctx {
   /** The running server may have env-only Gmail credentials. */
   gmailConfigured?: boolean;
   gmailAddress?: string;
-  /** Is outgoing mail actually delivered, or only recorded? */
+  /** Installation-wide sender capability used by the console-wide notice. */
   mailDelivers?: boolean;
+  /** Sender capability for the acting workspace, used by workspace dashboards. */
+  workspaceMailDelivers?: boolean;
   /** Is a Gemini credential present in the installation secret store? */
   geminiAvailable?: boolean;
   /** Does the current deployment policy and trusted registry permit Gemini vision/classification? */
@@ -279,7 +281,7 @@ function dashboardHeader(
   const modeLabel = state.globalMode === "draft"
     ? "Draft mode · automated replies are held"
     : "Automatic mode · only allowlisted categories may send";
-  const deliverable = c.mailDelivers === true;
+  const deliverable = c.workspaceMailDelivers === true;
   const primaryHref = state.drafts > 0 ? "/queue" : "/applicants";
   const primaryLabel = state.drafts > 0 ? `Review ${state.drafts} saved drafts` : "Open the case queue";
   return `<header class="overview-header">
@@ -316,6 +318,31 @@ function automationSummary(globalMode: "auto" | "draft", mailDelivers: boolean |
   </section>`;
 }
 
+type MailboxViewState = {
+  key: "not_configured" | "disconnected" | "paused" | "needs_verification" | "needs_reconnect" | "incomplete" | "sync_failed" | "connected";
+  label: string;
+  badge: string;
+  connected: boolean;
+};
+
+/** Presentation only: the operating decision remains connectionIsConnected. */
+function mailboxViewState(connection: MailConnection | null): MailboxViewState {
+  if (!connection) return { key: "not_configured", label: "Not configured", badge: "b-gray", connected: false };
+  if (connection.lifecycle_state === "disconnected") return { key: "disconnected", label: "Disconnected", badge: "b-gray", connected: false };
+  // Confirmed revocation also sets disabled=1; its actionable state is reconnect,
+  // not an ordinary administrator pause.
+  if (connection.lifecycle_state === "needs_reconnect") return { key: "needs_reconnect", label: "Reconnect required", badge: "b-red", connected: false };
+  if (connection.disabled === "1" || connection.disabled === "true") return { key: "paused", label: "Paused", badge: "b-orange", connected: false };
+  const envClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.GMAIL_OAUTH_CLIENT_SECRET?.trim();
+  const completeCredentials = Boolean(connection.address.trim() && connection.client_id.trim() && connection.refresh_token.trim()
+    && (connection.client_secret.trim() || envClientSecret));
+  if (connection.lifecycle_state === "needs_verification" && completeCredentials) return { key: "needs_verification", label: "saved — awaiting Google verification", badge: "b-orange", connected: false };
+  const connected = connectionIsConnected(connection, { clientSecret: envClientSecret });
+  if (!connected) return { key: "incomplete", label: "Connection incomplete", badge: "b-orange", connected: false };
+  if (connection.last_sync_error.trim()) return { key: "sync_failed", label: "Connected · sync failed", badge: "b-red", connected: true };
+  return { key: "connected", label: "Connected", badge: "b-green", connected: true };
+}
+
 function adminDashboard(c: Ctx): string {
   const { repo } = c;
   const realm = c.user.demo;
@@ -328,9 +355,9 @@ function adminDashboard(c: Ctx): string {
   const all = repo.allApplicants(realm, scope);
   const missingDocs = repo.commonMissingDocs(realm, scope, 5);
   const triage = repo.triageCounts(realm, scope);
-  // Mail health is THIS organization's own connection, never the installation's.
+  // Mail health is THIS organization's own verified lifecycle, never a credential-presence shortcut.
   const connection = repo.getMailConnection(orgId);
-  const gmailConnected = Boolean(connection?.refresh_token.trim() && connection.address.trim());
+  const mailbox = mailboxViewState(connection);
   const lastSync = connection?.last_sync_at ?? "";
   const globalMode = repo.globalAutomationMode(orgId);
   const applications = Number(s.applications);
@@ -522,15 +549,15 @@ ${triageTile(triage)}
 <section class="card">
   <h2>Workspace</h2>
   <div class="kv">
-    <div><span>Gmail</span><b>${gmailConnected ? `connected${lastSync ? ` · synced ${esc(fmtDate(lastSync))}` : ""}` : "not connected"} <a class="small" href="/settings#connections">manage</a></b></div>
+    <div><span>Gmail</span><b>${esc(connection ? mailbox.label : "not connected")}${mailbox.connected && lastSync ? ` · synced ${esc(fmtDate(lastSync))}` : ""} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key", 1) ? c.geminiVisionEnabled ? "approved by runtime policy" : "credential saved · AI disabled" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Automation</span><b>${globalMode === "draft" ? "draft first" : "auto"} · <a class="small" href="/settings#automation">change</a></b></div>
     <div><span>Team</span><b>${team.filter((t) => t.active).length}/${team.length} active · <a class="small" href="/staff">Staff configuration</a></b></div>
-    <div><span>Replies to date</span><b>${(() => { const ac = repo.accuracyStats(realm); return Number(ac.autoSends) + Number(ac.humanSends); })()}</b></div>
+    <div><span>Replies to date</span><b>${Number(accuracy.autoSends) + Number(accuracy.humanSends)}</b></div>
   </div>
 </section>
 
-${automationSummary(globalMode, c.mailDelivers, c.user.role === "admin")}
+${automationSummary(globalMode, c.workspaceMailDelivers, c.user.role === "admin")}
 
 </div>
 `
@@ -730,7 +757,7 @@ ${triageTile(triage)}
   <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
 </section>
 
-${automationSummary(globalMode, c.mailDelivers, c.user.role === "admin")}
+${automationSummary(globalMode, c.workspaceMailDelivers, c.user.role === "admin")}
 
 </div>
 `
@@ -995,7 +1022,7 @@ export function applicantsPage(
   <select name="case_type"><option value="">Every case type</option>${caseTypes.map((p) => opt(p.code, p.name, q.caseType)).join("")}</select>
   <select name="intake"><option value="">Every intake</option>${intakes.map((i) => opt(i, i, q.intake)).join("")}</select>
   <button class="btn ghost">Refine results</button>
-  ${c.user.role === "admin" ? `<a class="btn small ghost" href="/applicants/export.csv">Export records</a>` : ""}
+  ${c.user.role === "admin" ? `<a class="btn small ghost" href="/export/applicants.csv">Export records</a>` : ""}
   ${c.user.role === "admin" && repo.listCaseTypes(c.user.organization_id ?? 1).length ? `<a class="btn small ghost" href="/intake/test">Test intake</a>` : ""}
 </form>
 
@@ -1802,10 +1829,10 @@ export function mailPage(
     const parked = t.applicant_id == null;
     const name = t.a_name ?? (parked ? (t.a_email ?? "Unknown sender") : (t.ref_number ?? "(no case)"));
     const threadUrl = `/mail/thread/${encodeURIComponent(t.tkey)}`;
-    return `<tr style="cursor:pointer" onclick="location.href='${threadUrl}'">
+    return `<tr>
       <td style="width:26px;padding-right:0">${unread ? `<span title="Unread" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--plum)"></span>` : ""}</td>
       <td style="width:34px;padding-right:0">
-        <form class="starform" method="post" action="${threadUrl}/action" onclick="event.stopPropagation()" style="margin:0">
+        <form class="starform" method="post" action="${esc(threadUrl)}/action" style="margin:0">
           <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
           <input type="hidden" name="action" value="${t.star_n ? "unstar" : "star"}">
           <input type="hidden" name="back" value="${esc(opts.backUrl)}">
@@ -1815,7 +1842,7 @@ export function mailPage(
       <td style="width:34px;padding-right:0">${avatar(name, 28)}</td>
       <td style="${unread ? "font-weight:700" : ""};white-space:nowrap">${esc(name)}</td>
       <td style="min-width:0">
-        <span style="${unread ? "font-weight:700" : ""}">${esc(t.subject || "(no subject)")}</span>
+        <a class="mail-thread-link" href="${esc(threadUrl)}" style="color:inherit;text-decoration:none"><span style="${unread ? "font-weight:700" : ""}">${esc(t.subject || "(no subject)")}</span></a>
         <span class="muted"> — ${esc(snippet.slice(0, 140))}${snippet.length > 140 ? "…" : ""}</span>
         ${t.imp_n ? `<span title="Important" style="color:var(--plum)">${icon("flag", 12)}</span>` : ""}
         ${parked ? `<span class="badge b-gray" title="No intake hotword matched — kept in Mail, never processed as an application">not linked to a case</span>` : ""}
@@ -1852,7 +1879,7 @@ export function mailPage(
     <a class="btn" href="/compose" style="display:block;text-align:center;margin-bottom:14px">Compose</a>
     <nav>${sidebar}</nav>
   </aside>
-  <div style="flex:1;min-width:0">
+  <div class="mail-content" style="flex:1;min-width:0">
     <div class="card" style="padding:14px 20px;margin-bottom:16px">
       <form method="get" action="/mail" class="formrow" style="align-items:end;margin:0">
         ${opts.unreadOnly || opts.folder !== "inbox" ? `<input type="hidden" name="f" value="${activeKey}">` : ""}
@@ -2507,12 +2534,12 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   // organization. There is no shared mailbox: what is shown, tested, synced,
   // backfilled or disconnected here is this organization's connection only.
   const connection = repo.getMailConnection(organizationId);
+  const mailbox = mailboxViewState(connection);
   const gAddress = connection?.address || "";
   const gClientId = connection?.client_id ?? "";
   // PPR P0-1: secrets are presence-only here — a settings page can never
   // read the stored credential value back out.
   const gClientSecret = connection?.client_secret.trim() ? "saved" : "";
-  const gRefresh = connection?.refresh_token.trim() ? "saved" : "";
   const geminiKeySaved = repo.hasSecret("gemini_api_key", 1);
   const groqKeySaved = repo.hasSecret("groq_api_key", 1);
   const platformOperator = c.user.is_platform_owner === true || c.user.is_platform_admin === true;
@@ -2520,8 +2547,8 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   // Google-verified row may claim "live sorting on" or offer sync/test. A
   // saved-but-unverified row (manual save or environment adoption) offers the
   // verify action and says plainly that it will not poll yet (R-47-1).
-  const connected = Boolean(connection && connection.lifecycle_state === "connected" && connection.disabled !== "1" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
-  const pendingVerification = Boolean(connection && connection.lifecycle_state === "needs_verification" && gAddress.trim() && gClientId.trim() && gClientSecret && gRefresh);
+  const connected = mailbox.connected;
+  const pendingVerification = mailbox.key === "needs_verification";
   // AUX-2: a plain-`http://` redirect URI on a NON-LOOPBACK host can never
   // be registered with a Google OAuth web client — the classic
   // behind-a-proxy trap (the app sees the plain HTTP hop to the proxy,
@@ -2545,18 +2572,28 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
 <div class="sub">This institution's mailbox, document AI and inbound channels.</div>
 
 <div class="card" id="gmail">
-  <h2>Gmail mailbox connection ${connected
-    ? `<span class="badge b-green">connected — live sorting on</span>`
-    : pendingVerification
-      ? `<span class="badge b-orange">saved — awaiting Google verification</span>`
-      : `<span class="badge b-orange">not connected</span>`}</h2>
+  <h2>Gmail mailbox connection ${!connection
+    ? `<span class="badge b-orange">not connected</span>`
+    : mailbox.key === "connected"
+      ? `<span class="badge b-green">connected — live sorting on</span>`
+      : `<span class="badge ${mailbox.badge}">${esc(mailbox.label)}</span>`}</h2>
   <p class="small muted" style="margin-top:-6px">Connect the case intake mailbox so incoming mail is fetched, triaged and sorted automatically every minute.</p>
   ${proxyUriWarning}
   ${pendingVerification
     ? `<p class="small" style="color:var(--orange);margin-top:10px"><b>Saved, but NOT verified.</b> Google has not yet confirmed this mailbox's identity or its read and send permissions, so it is not counted and will not be polled. Press <b>Verify with Google</b> below — the mailbox becomes connected only when Google confirms it.</p>`
-    : !connected && (gAddress || gClientId || gClientSecret || gRefresh)
-      ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail for this organization is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingConnectionParts(connection ?? null, { clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GMAIL_OAUTH_CLIENT_SECRET }).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
-      : ""}
+    : ""}
+  ${mailbox.key === "needs_reconnect"
+    ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Google authorization is no longer valid.</b> Mail is not being fetched and replies cannot be sent through this mailbox. Press <b>Connect with Google…</b> below to authorize it again.</p>`
+    : ""}
+  ${mailbox.key === "incomplete"
+    ? `<p class="small" style="color:var(--red);margin-top:10px"><b>Connection incomplete — mail for this organization is NOT being fetched until every piece is saved.</b> Missing: <b>${esc(missingConnectionParts(connection, { clientSecret: process.env.GOOGLE_CLIENT_SECRET || process.env.GMAIL_OAUTH_CLIENT_SECRET }).join(", "))}</b>. Add what's missing in the fields below (or via the OAuth connect) and save.</p>`
+    : ""}
+  ${mailbox.key === "paused"
+    ? `<p class="small" style="color:var(--orange);margin-top:10px"><b>This mailbox is paused.</b> Its saved configuration is retained, but fetching and sending are stopped until the connection is resumed.</p>`
+    : ""}
+  ${mailbox.key === "disconnected"
+    ? `<p class="small muted" style="margin-top:10px"><b>This mailbox is disconnected.</b> Its local credentials were removed. Use <b>Connect with Google…</b> below to connect a mailbox again.</p>`
+    : ""}
   <ol class="small" style="margin:0 0 14px 18px;line-height:1.7">
     <li><b>EASY:</b> if your admin set <span class="mono">GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET</span> in the environment, just press <b>Connect with Google…</b> — sign in as the intake Gmail and approve. No console steps needed. Otherwise:</li>
   <div class="card" style="background:#f0fdf4;border-color:#bbf7d0;margin-bottom:14px;padding:16px 18px">
@@ -2869,7 +2906,9 @@ export function ruleTreeText(nodes: RuleNode[]): string {
 }
 
 function caseTypesTab(c: Ctx, selectedOrganizationId?: number): string {
-  const organizations = c.repo.listOrganizations();
+  const canSelectOrganization = c.user.is_platform_owner === true || c.user.is_platform_admin === true || c.user.can_switch_org === true;
+  const organizations = c.repo.listOrganizations().filter((organization) =>
+    canSelectOrganization || organization.id === (c.user.organization_id ?? 1));
   const organizationId = selectedOrganizationId && organizations.some((o) => o.id === selectedOrganizationId)
     ? selectedOrganizationId
     : c.user.organization_id ?? 1;
@@ -3913,7 +3952,6 @@ function workflowRulesTab(c: Ctx, editRuleId?: number): string {
     });
     document.getElementById("fp-name").focus();
   }
-  }
 
   function hideForm() {
     form.style.display = "none";
@@ -4009,7 +4047,8 @@ function configurationChecklist(c: Ctx): string {
   const rules = types.filter((type) => c.repo.caseTypeRules(type).length > 0).length;
   const templates = c.repo.listTemplates(orgId).length;
   const connection = c.repo.getMailConnection(orgId);
-  const hasGmail = Boolean(connection && connection.disabled !== "1" && connection.address.trim() && connection.client_id.trim() && connection.refresh_token.trim());
+  const mailbox = mailboxViewState(connection);
+  const hasGmail = mailbox.connected && mailbox.key !== "sync_failed";
   const hasGemini = c.repo.hasSecret("gemini_api_key", 1);
   const checks: Array<{ label: string; detail: string; href: string; done: boolean }> = [
     { label: "Name the organization", detail: "Give the workspace its identity", href: "/settings#organization", done: Boolean(c.institution && c.institution !== "Organization") },
@@ -4017,7 +4056,7 @@ function configurationChecklist(c: Ctx): string {
     { label: "Add the document checklist", detail: "Define what contacts must provide", href: "/config?tab=case-types", done: docs > 0 },
     { label: "Define the requirements rules", detail: "Rules stay deterministic; uncertain cases go to staff", href: "/config?tab=case-types", done: rules > 0 },
     { label: "Review response templates", detail: `${templates} template${templates === 1 ? "" : "s"} available`, href: "/templates", done: templates > 0 },
-    { label: "Connect Gmail", detail: "Use Gmail as an intake channel", href: "/settings#connections", done: hasGmail },
+    { label: "Connect Gmail", detail: mailbox.key === "connected" ? "Verified Gmail intake is ready" : `Gmail intake: ${mailbox.label}`, href: "/settings#connections", done: hasGmail },
     { label: "Add Gemini (optional)", detail: "Classify messy messages and documents first", href: "/settings#gemini", done: hasGemini },
   ];
   const complete = checks.filter((item) => item.done).length;
@@ -4635,9 +4674,7 @@ export function securityConsolePage(c: Ctx): string {
   // THIS organization's connection only: one tenant's mailbox health is not
   // another tenant's business, and this page is read by workspace staff.
   const connection = repo.getMailConnection(organizationId);
-  const gmailPaused = (connection?.disabled ?? "") === "1";
-  const gmailStored = Boolean(connection?.client_id.trim() && connection.refresh_token.trim());
-  const gmailConfigured = !gmailPaused && gmailStored;
+  const mailbox = mailboxViewState(connection);
   const gmailLastSync = connection?.last_sync_at ?? "";
   const gmailLastError = (connection?.last_sync_error ?? "").trim();
   const geminiConfigured = Boolean(c.geminiAvailable) || repo.hasSecret("gemini_api_key", 1);
@@ -4688,7 +4725,7 @@ export function securityConsolePage(c: Ctx): string {
   </tr>`).join("");
 
   const metric = (value: number, label: string, detail: string) => `<div class="stat"><div class="n">${value}</div><div class="l">${esc(label)}</div><div class="context">${esc(detail)}</div></div>`;
-  const gmailStatus = gmailPaused ? "Disconnected" : gmailConfigured ? "Connected" : "Not configured";
+  const gmailStatus = mailbox.label;
   const geminiStatus = geminiConfigured ? "Configured" : "Not configured";
 
   return head(c, "Security Console", "security", `
@@ -4696,7 +4733,7 @@ export function securityConsolePage(c: Ctx): string {
   <h1>Security Console</h1>
   <p class="sub">View only access, decision provenance, error and integration health for <b>${esc(c.institution)}</b>.</p>
   <div class="card" style="border-left:4px solid var(--plum-mid)">
-    <b>Operational view without editing.</b> Activity is limited to this organization and its current live/demo realm. Integrations are shared by the running installation; this page shows stored status only and makes no Gmail or Gemini calls.
+    <b>Operational view without editing.</b> Activity and Gmail status are limited to this organization and its current live/demo realm. The Gemini credential is installation-wide; this page shows stored status only and makes no Gmail or Gemini calls.
   </div>
 
   <section class="card">
@@ -4715,9 +4752,9 @@ export function securityConsolePage(c: Ctx): string {
     <div class="card-head"><h2>Gemini &amp; Gmail service health</h2><a class="small" href="/settings#connections">Settings → Connections</a></div>
     <p class="small muted" style="padding:0 24px">Gmail is this institution's own mailbox; Gemini is the installation's document-reading key. Status uses saved configuration and the latest recorded result — it is not a live connectivity test, and no other institution's state is shown here.</p>
     <div class="kv" style="padding:0 24px 20px">
-      <div><span>Gmail</span><b><span class="badge ${gmailPaused ? "b-orange" : gmailConfigured ? "b-green" : "b-gray"}">${gmailStatus}</span></b></div>
+      <div><span>Gmail</span><b><span class="badge ${mailbox.badge}">${esc(gmailStatus)}</span></b></div>
       <div><span>Last successful sync</span><b>${gmailLastSync ? esc(fmtDate(gmailLastSync)) : "Not recorded"}</b></div>
-      <div><span>Latest Gmail result</span><b>${gmailLastError ? `<span class="badge b-red">Failure recorded</span>` : `<span class="badge ${gmailConfigured ? "b-green" : "b-gray"}">${gmailConfigured ? "No recorded failure" : "No connection configured"}</span>`}</b></div>
+      <div><span>Latest Gmail result</span><b>${gmailLastError ? `<span class="badge b-red">Failure recorded</span>` : `<span class="badge ${mailbox.key === "connected" ? "b-green" : "b-gray"}">${mailbox.key === "connected" ? "No recorded failure" : mailbox.key === "not_configured" ? "No connection configured" : "No successful sync recorded"}</span>`}</b></div>
       <div><span>Gemini</span><b><span class="badge ${geminiConfigured ? "b-green" : "b-gray"}">${geminiStatus}</span></b></div>
       <div><span>Latest Gemini result</span><b>${geminiLastError ? `<span class="badge b-red">Failure recorded</span>` : `<span class="badge ${geminiConfigured ? "b-green" : "b-gray"}">${geminiConfigured ? "No recorded failure" : "No connection configured"}</span>`}</b></div>
     </div>
