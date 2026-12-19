@@ -52,7 +52,7 @@ function geminiResponse(text: string, status = 200): Response {
 }
 
 const mockConfig = (mode: "mock" | "live"): AppConfig => ({
-  mode, dbPath: ":memory:", port: 0, ingestLookbackDays: 7, disableOcr: true,
+  mode, dbPath: ":memory:", host: "127.0.0.1", port: 0, ingestLookbackDays: 7, disableOcr: true,
   logToFile: false, autoMissingDocsEmails: false, autoStatusAnswers: false,
 });
 

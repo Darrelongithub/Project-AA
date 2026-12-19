@@ -50,7 +50,7 @@ openssl rand -base64 32   # generate separately for each key; store in owner sec
 - `BILLING_ENCRYPTION_KEY`: separate; required when billing is enforced, together with provider configuration.
 - Keep `NODE_ENV=production` for a real installation. The backup CLI then exits 1 unless it confirms off-host copy and retention. Use the harness (which sets `NODE_ENV=test`) for a local-only synthetic backup.
 - For owner-approved go-live only: set `MODE=live`, remove `RESTORE_DRILL=1`, set `PUBLIC_APP_URL=https://your-controlled-hostname`, `COOKIE_SECURE=1` and `TRUST_PROXY=1` only when behind exactly one controlled HTTPS proxy. Keep billing off until separately approved/configured. Configure mailbox OAuth/AI only through owner-approved channels and least privilege; no real provider was tested here.
-- The service binds `0.0.0.0:8080`; block public 8080 at OCI and host layers. The optional `Caddyfile.example` assumes direct TLS and proxies to `127.0.0.1:8080`. Caddy automatic HTTPS requires public DNS, reachable 80/443 and persistent writable data. If adding a CDN/edge, review trusted proxy headers and topology; do not expose the backend directly with proxy trust enabled.
+- The service binds the `HOST` env value on port 8080 (default `0.0.0.0` when unset). The deployment template sets `HOST=127.0.0.1` so the app is reachable only through the on-host reverse proxy; block public 8080 at OCI and host layers regardless. The optional `Caddyfile.example` assumes direct TLS and proxies to `127.0.0.1:8080`. Caddy automatic HTTPS requires public DNS, reachable 80/443 and persistent writable data. If adding a CDN/edge, review trusted proxy headers and topology; do not expose the backend directly with proxy trust enabled.
 
 ## 4. Backups and restore drill
 
