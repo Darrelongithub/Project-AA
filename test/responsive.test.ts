@@ -30,10 +30,16 @@ beforeAll(async () => {
   configureTestOrganization(repo);
   repo.createStaff("boss", "Responsive Tester", hashPassword("responsive-pass-1"), "admin");
   repo.createStaff("officer", "Responsive Officer", hashPassword("responsive-pass-2"), "user");
-  // One case so list/case pages render real table content.
-  repo.createCase({
+  // One case and conversation so list/case/mail pages render real content.
+  const responsiveCase = repo.createCase({
     emailAddress: "resp@example.org", threadId: "t-resp", organizationId: 1,
     fullName: "Responsive Test", caseTypeCode: "SERVICE_REQUEST",
+  });
+  repo.insertEmail({
+    organization_id: 1, applicant_id: responsiveCase.id, message_id: "m-resp",
+    thread_id: responsiveCase.thread_id, direction: "in", from_addr: responsiveCase.email_address,
+    to_addr: "intake@example.org", subject: "Responsive conversation", body: "Synthetic browser fixture",
+    category: null, auto: 0, at: new Date().toISOString(), attachments: [],
   });
   const ctx: PipelineContext = {
     repo,
@@ -113,4 +119,57 @@ describe("OR-3: responsive layout", () => {
     expect(bad).toEqual([]);
     expect(errors).toEqual([]);
   }, 120_000);
+
+  it("the Workflow Rules editor parses and opens its step form in Chromium", async (t) => {
+    if (!browser) { t.skip(); return; }
+    const target = await browser.newPage();
+    const errors: string[] = [];
+    target.on("pageerror", (error) => errors.push(error.message));
+    try {
+      await target.goto(`${base}/login`);
+      await target.fill('input[name="username"]', "boss");
+      await target.fill('input[name="password"]', "responsive-pass-1");
+      await Promise.all([target.waitForNavigation(), target.click('button.btn')]);
+      await target.goto(`${base}/config?tab=rules`, { waitUntil: "networkidle" });
+      expect(errors).toEqual([]);
+      await target.locator('[data-add="intake"]').first().click();
+      expect(await target.locator("#flow-panel-form").isVisible()).toBe(true);
+      expect(await target.locator("#fp-name").evaluate((element) => element === element.ownerDocument.activeElement)).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      await target.close();
+    }
+  }, 60_000);
+
+  it("case and mail conversations remain keyboard/no-JavaScript links", async (t) => {
+    if (!browser) { t.skip(); return; }
+    const context = await browser.newContext({ javaScriptEnabled: false, reducedMotion: "reduce" });
+    const target = await context.newPage();
+    try {
+      await target.goto(`${base}/login`);
+      await target.fill('input[name="username"]', "boss");
+      await target.fill('input[name="password"]', "responsive-pass-1");
+      await Promise.all([target.waitForNavigation(), target.click('form[action="/login"] button[type="submit"]')]);
+
+      await target.goto(`${base}/cases`);
+      const caseLink = target.locator('tbody tr[data-href] a.case-link[href^="/case/"]');
+      expect.soft(await caseLink.count()).toBe(1);
+      if (await caseLink.count()) {
+        await caseLink.focus();
+        await Promise.all([target.waitForNavigation(), target.keyboard.press("Enter")]);
+        expect(target.url()).toContain("/case/1");
+      }
+
+      await target.goto(`${base}/mail?f=all`);
+      const mailLink = target.locator("a.mail-thread-link");
+      expect.soft(await mailLink.count()).toBe(1);
+      if (await mailLink.count()) {
+        await mailLink.focus();
+        await Promise.all([target.waitForNavigation(), target.keyboard.press("Enter")]);
+        expect(target.url()).toContain("/mail/thread/");
+      }
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
 });
