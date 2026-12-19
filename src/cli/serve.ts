@@ -209,8 +209,10 @@ async function main(): Promise<void> {
   });
 
   const port = cfg.port;
-  const server = app.listen(port, "0.0.0.0", () => {
-    log(`serve: listening on http://0.0.0.0:${port}`);
+  const host = cfg.host;
+  const displayHost = host.includes(":") ? `[${host}]` : host;
+  const server = app.listen(port, host, () => {
+    log(`serve: listening on http://${displayHost}:${port}`);
     if (restoreDrill) {
       log(
         "serve: RESTORE DRILL — outbound mail is recorded only, mailbox polling is disabled and billing is disabled. " +

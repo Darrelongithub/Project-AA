@@ -2,6 +2,7 @@
  * Configuration. Everything external (Gemini, Gmail) is optional: without
  * credentials the system runs in mock mode (tests, simulation, demo).
  */
+import { isIP } from "node:net";
 import { DEFAULT_INTAKE_HOTWORDS } from "./intake";
 import type { Repo } from "./db/repo";
 import { envInt } from "./util/envnum";
@@ -12,6 +13,12 @@ dotenv.config();
 export interface AppConfig {
   mode: "mock" | "live";
   dbPath: string;
+  /**
+   * Bind address for the HTTP listener (`HOST` env). Defaults to `0.0.0.0`
+   * (all interfaces) when unset; set `127.0.0.1` when an on-host reverse
+   * proxy is the only intended path to the app. See `parseHost`.
+   */
+  host: string;
   port: number;
   gmail?: {
     address: string;
@@ -29,6 +36,28 @@ export interface AppConfig {
   autoStatusAnswers: boolean;
 }
 
+/**
+ * Bind address for the HTTP listener (`HOST` env). Unset keeps the historic
+ * `0.0.0.0` (all interfaces) default. An explicitly set but empty or invalid
+ * value is a startup error: silently falling back to all interfaces would
+ * widen exposure exactly when an operator meant to restrict it (for example
+ * `HOST=127.0.0.1` behind an on-host reverse proxy). Accepts an IPv4/IPv6
+ * literal or `localhost`.
+ */
+export function parseHost(raw: string | undefined): string {
+  if (raw === undefined) return "0.0.0.0";
+  const host = raw.trim();
+  if (!host) {
+    throw new Error(
+      "HOST is set but empty: set HOST to 0.0.0.0 (all interfaces), 127.0.0.1 (loopback only), another IP literal, or unset HOST entirely.",
+    );
+  }
+  if (host === "localhost" || isIP(host)) return host;
+  throw new Error(
+    `HOST "${raw}" is not a valid bind address: use an IPv4/IPv6 literal (for example 0.0.0.0 or 127.0.0.1) or "localhost", or unset HOST entirely.`,
+  );
+}
+
 export function loadConfig(): AppConfig {
   const env = process.env;
   const mode = env.MODE === "live" ? "live" : "mock";
@@ -41,6 +70,7 @@ export function loadConfig(): AppConfig {
   return {
     mode,
     dbPath: env.DB_PATH || "./data/email-sorter.sqlite",
+    host: parseHost(env.HOST),
     port: envInt(env.PORT, 8080),
     gmail: gmailConfigured
       ? {
