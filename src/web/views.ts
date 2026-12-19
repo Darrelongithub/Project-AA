@@ -780,8 +780,10 @@ input:checked + span, .chk { accent-color: var(--plum-mid); }
 .empty p { margin: 0 0 14px; font-size: 14px; }
 
 /* ── Mail window (gmail folders) ─────────────────────────────────────────── */
-.mail-wrap { display: flex; gap: 24px; align-items: flex-start; }
+.mail-wrap { display: flex; gap: 24px; align-items: flex-start; min-width: 0; }
 .mail-side { width: 216px; flex: 0 0 216px; position: sticky; top: 84px; }
+.mail-content { flex: 1; min-width: 0; max-width: 100%; }
+.mail-thread-link:focus-visible { outline: 2px solid var(--plum-mid); outline-offset: 3px; border-radius: 3px; }
 .mail-fold { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; font-size: 13.5px; color: var(--ink); margin-bottom: 1px; }
 .mail-fold .icn { color: var(--muted); }
 .mail-fold:hover { background: var(--card2); }
@@ -791,7 +793,7 @@ input:checked + span, .chk { accent-color: var(--plum-mid); }
 .starbtn { border: 0; background: none; padding: 2px; cursor: pointer; color: var(--plum-line); display: inline-flex; }
 .starbtn:hover { color: var(--plum-mid); }
 .starbtn.on { color: var(--plum); }
-@media (max-width: 860px) { .mail-wrap { flex-direction: column; } .mail-side { width: 100%; flex: none; position: static; } }
+@media (max-width: 860px) { .mail-wrap { flex-direction: column; } .mail-side { width: 100%; flex: none; position: static; } .mail-content { width: 100%; } }
 
 /* ── Case file components ──────────────────────────────────────────────── */
 .case-grid { display: grid; grid-template-columns: minmax(0, 13fr) minmax(300px, 7fr); gap: 32px; align-items: start; }
@@ -1634,7 +1636,7 @@ export function layout(opts: {
       ...(opts.user.is_platform_admin === true
         ? [{ href: "/platform", label: "Platform", active: "platform", description: "Customers and installation health" }]
         : []),
-      { href: "/account", label: "Account", active: "account", description: "Your your profile and access" },
+      { href: "/account", label: "Account", active: "account", description: "Your profile and access" },
     ];
     const navIcons: Record<string, keyof typeof ICONS> = {
       "Overview": "grid", "Cases": "chart", "Queues": "inbox", "Mail": "archive",

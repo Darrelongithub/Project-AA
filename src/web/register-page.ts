@@ -152,13 +152,13 @@ function sidebar(c: RegisterCtx, active: "desk" | "register", counts: {
     <a href="/mail">${ICONS.mail}Correspondence<span class="n">${counts.mail}</span></a>
     <a href="/compose">${ICONS.outbox}Outbox<span class="n">${counts.outbox}</span></a>
   </nav>
-  <nav class="nav">
+  ${isAdmin ? `<nav class="nav">
     <h6>Configuration</h6>
     <a href="/config?tab=case-types">${ICONS.caseTypes}Case types</a>
     <a href="/config?tab=requirements">${ICONS.checklists}Checklists</a>
     <a href="/config?tab=rules">${ICONS.rules}Rules</a>
     <a href="/config?tab=replies">${ICONS.templates}Templates</a>
-  </nav>
+  </nav>` : ""}
   ${isAdmin ? `<nav class="nav">
     <h6>Institution</h6>
     <a href="/staff">${ICONS.people}People &amp; access</a>
@@ -318,12 +318,12 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
     const ownerName = a.assigned_to ? staffById.get(a.assigned_to) : null;
     const days = (now - new Date(a.created_at).getTime()) / 864e5;
 
-    return `<tr class="${late ? "late " : ""}${done ? "done" : ""}" data-href="/case/${a.id}" tabindex="0">
+    return `<tr class="${late ? "late " : ""}${done ? "done" : ""}" data-href="/case/${a.id}">
       <td class="c-case">
         <div class="who">
           <div class="mono ${toneClass(a.full_name ?? a.ref_number)}">${esc(initials(a.full_name ?? a.ref_number))}</div>
           <div>
-            <div class="name">${esc(a.full_name ?? "Not recorded")}</div>
+            <div class="name"><a class="case-link" href="/case/${a.id}">${esc(a.full_name ?? "Not recorded")}</a></div>
             <div class="sub">${esc(a.ref_number)}<i>·</i><em>${esc(a.email_address)}</em></div>
           </div>
         </div>
@@ -380,7 +380,9 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
     : `<div class="banner" role="status">
         ${ICONS.warn}
         <span><b>Mail isn't connected.</b> Replies are saved as drafts in the Outbox — nothing is being sent.</span>
-        <a href="/settings/gmail/connect">Connect Gmail</a>
+        ${c.user.role === "admin"
+          ? `<a href="/settings/gmail/connect">Connect Gmail</a>`
+          : `<span class="small">Ask your workspace administrator to connect Gmail.</span>`}
       </div>`;
 
   const body = `
@@ -410,8 +412,8 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
             <p>${stageCounts.total} case${stageCounts.total === 1 ? "" : "s"} · every case on one line, ordered by what needs you first.</p>
           </div>
           <div class="actions">
-            <a class="btn" href="/export/applicants.csv">${ICONS.download}Export CSV</a>
-            ${c.user.role === "admin" ? `<a class="btn pri" href="/intake/test">${ICONS.plus}New case</a>` : ""}
+            ${c.user.role === "admin" ? `<a class="btn" href="/export/applicants.csv">${ICONS.download}Export CSV</a>
+            <a class="btn pri" href="/intake/test">${ICONS.plus}New case</a>` : ""}
           </div>
         </div>
 
@@ -510,9 +512,6 @@ const REGISTER_JS = `
       window.location.href = tr.getAttribute('data-href');
     };
     tr.addEventListener('click', go);
-    tr.addEventListener('keydown', function(e){
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(e); }
-    });
   });
   var q = document.getElementById('q');
   if (q) {

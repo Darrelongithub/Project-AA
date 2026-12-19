@@ -40,7 +40,7 @@ afterEach(() => {
   server?.close();
 });
 
-const ROW = /onclick="location\.href=/g;
+const ROW = /<a class="mail-thread-link" href="\/mail\/thread\//g;
 function rows(html: string): number {
   return html.match(ROW)?.length ?? 0;
 }

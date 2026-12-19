@@ -238,6 +238,9 @@ html.reg-shell, body.reg-shell{
   font-weight:600; font-size:15px; letter-spacing:-.01em; white-space:nowrap;
   overflow:hidden; text-overflow:ellipsis;
 }
+.regapp .case-link{ display:block; color:inherit; text-decoration:none; overflow:hidden; text-overflow:ellipsis; }
+.regapp .case-link:hover{ text-decoration:underline; }
+.regapp .case-link:focus-visible{ outline:2px solid var(--primary); outline-offset:3px; border-radius:3px; }
 .regapp .sub{
   font-family:var(--mono); font-size:11.5px; color:var(--ink-3); white-space:nowrap;
   overflow:hidden; text-overflow:ellipsis; margin-top:2px;
