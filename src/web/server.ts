@@ -17,6 +17,8 @@ import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { workspaceCreditUsage } from "./credit-usage";
 import { mountBillingRoutes } from "./billing-routes";
+import { mountArsRoutes } from "./ars-routes";
+import { ArsRepo } from "../db/ars-repo";
 import type { PipelineContext } from "../pipeline/adapters";
 import { buildAdapters, senderDeliversFor } from "../pipeline/adapters";
 import { loadConfig } from "../config";
@@ -1189,7 +1191,43 @@ export function createApp(deps: WebDeps): Express {
   app.get("/case/:id", requireLogin, (req, res) => {
     const a = repo.getApplicant(Number(req.params.id));
     if (!a || !sameRealm(req, a)) return res.status(404).send("Case not found.");
-    res.send(casePage(c(req), a, req.query.msg ? String(req.query.msg) : undefined));
+    const orgId = organizationId(req);
+    const arsRepo = new ArsRepo(repo);
+    const depts = arsRepo.listDepartments(orgId);
+    const currentDept = (a as unknown as { department_id?: number | null }).department_id ?? null;
+    const analysis = repo.db.prepare(
+      `SELECT language, intent_confidence, spam_score, is_spam, is_duplicate, duplicate_of_email_id, sensitive_flags_json, missing_info FROM email_analysis WHERE organization_id = ? AND applicant_id = ? ORDER BY id DESC LIMIT 1`
+    ).get(orgId, a.id) as { language: string; intent_confidence: number; spam_score: number; is_spam: number; is_duplicate: number; duplicate_of_email_id: number | null; sensitive_flags_json: string; missing_info: number } | undefined;
+    const escHtml = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]!));
+    const badges: string[] = [];
+    if (analysis) {
+      let sensitiveCount = 0;
+      try { const parsed = JSON.parse(analysis.sensitive_flags_json || "[]"); sensitiveCount = Array.isArray(parsed) ? parsed.length : 0; } catch { sensitiveCount = 0; }
+      badges.push(`<span class="badge b-gray">lang: ${escHtml(analysis.language)}</span>`);
+      badges.push(`<span class="badge b-gray">conf: ${Math.round(analysis.intent_confidence * 100)}%</span>`);
+      if (sensitiveCount > 0) badges.push(`<span class="badge b-red">sensitive PII</span>`);
+      if (analysis.is_spam) badges.push(`<span class="badge b-orange">spam score ${Math.round(analysis.spam_score * 100)}%</span>`);
+      if (analysis.is_duplicate || analysis.duplicate_of_email_id) badges.push(`<span class="badge b-orange">possible duplicate</span>`);
+      if (analysis.missing_info) badges.push(`<span class="badge b-orange">KB gap logged</span>`);
+    }
+    const arsPanel = (depts.length || analysis) ? `
+      <section class="card" style="margin-top:16px" aria-label="Department routing and analysis">
+        <div class="card-head"><h2>Routing &amp; Inbound Analysis</h2><div style="display:flex;gap:6px;flex-wrap:wrap">${badges.join("") || `<span class="small muted">no analysis yet</span>`}</div></div>
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+          <form method="post" action="/case/${a.id}/department" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input type="hidden" name="_csrf" value="${escHtml(req.csrfToken ?? "")}">
+            <label class="small muted" for="case-dept">Department</label>
+            <select id="case-dept" name="department_id" style="width:auto">
+              <option value="">Unassigned</option>
+              ${depts.map((d) => `<option value="${d.id}"${currentDept === d.id ? " selected" : ""}>${escHtml(d.name)}</option>`).join("")}
+            </select>
+            <button class="btn small ghost" type="submit">Reassign</button>
+          </form>
+          <a class="btn small ghost" href="/mail/history?email=${encodeURIComponent(a.email_address)}">Sender history</a>
+        </div>
+      </section>` : "";
+    const html = casePage(c(req), a, req.query.msg ? String(req.query.msg) : undefined);
+    res.send(arsPanel ? html.replace("</main>", `${arsPanel}\n  </main>`) : html);
   });
 
   app.get("/inbound-attachments/:id", requireLogin, (req, res) => {
@@ -1702,25 +1740,61 @@ export function createApp(deps: WebDeps): Express {
   // Every conversation (received AND sent), grouped by thread, newest first.
   // Incoming mail arrives unread; opening a conversation reads it. Scoped by
   // case-type scope and demo realm exactly like every other case surface.
-  const MAIL_FOLDERS = new Set(["inbox", "unread", "starred", "important", "sent", "all", "spam", "bin"]);
+  const MAIL_FOLDERS = new Set(["inbox", "unread", "starred", "important", "sent", "archive", "all", "spam", "bin"]);
   /** Only local /mail… paths ever go into the `back` round-trip — open-redirect guard. */
   const mailBack = (raw: unknown, fallback: string): string =>
     typeof raw === "string" && raw.startsWith("/mail") ? raw : fallback;
 
   app.get("/mail", requireLogin, (req, res) => {
+    const orgId = organizationId(req);
+    const arsRepo = new ArsRepo(repo);
     const q = req.query.q !== undefined ? String(req.query.q).trim() : undefined;
     const f = String(req.query.f ?? "inbox");
     const folder = MAIL_FOLDERS.has(f) && f !== "unread" ? f : "inbox";
     const unreadOnly = f === "unread";
-    // Round 9: All Mail is paginated (newest first) — the whole history,
-    // not just the new. Invalid/missing page numbers clamp to page one.
+    const filters = {
+      category: String(req.query.category ?? "").trim() || undefined,
+      status: String(req.query.status ?? "").trim() || undefined,
+      priority: String(req.query.priority ?? "").trim() || undefined,
+      departmentId: String(req.query.department_id ?? "").trim() || undefined,
+      assignedTo: String(req.query.assigned_to ?? "").trim() || undefined,
+      sender: String(req.query.sender ?? "").trim() || undefined,
+      dateFrom: String(req.query.date_from ?? "").trim() || undefined,
+      dateTo: String(req.query.date_to ?? "").trim() || undefined,
+      hasAttachments: req.query.has_attachments === "1" || undefined,
+    };
     const pageRaw = Number(req.query.page ?? 1);
     const page = Number.isInteger(pageRaw) && pageRaw >= 1 ? pageRaw : 1;
     const baseOpts = { caseTypes: repo.caseScopeFor(req.staff!), demo: req.staff!.demo };
-    const threads = repo.mailThreads({ ...baseOpts, q: q || undefined, unreadOnly, folder, page });
+    const threads = repo.mailThreads({
+      ...baseOpts, q: q || undefined, unreadOnly, folder, page,
+      category: filters.category,
+      status: filters.status,
+      priority: filters.priority,
+      departmentId: filters.departmentId ? Number(filters.departmentId) || undefined : undefined,
+      assignedTo: filters.assignedTo ? Number(filters.assignedTo) || undefined : undefined,
+      sender: filters.sender,
+      dateFrom: filters.dateFrom,
+      dateTo: filters.dateTo,
+      hasAttachments: filters.hasAttachments,
+    });
     const counts = repo.mailFolderCounts(baseOpts);
-    const backUrl = `/mail?f=${unreadOnly ? "unread" : folder}${q ? `&q=${encodeURIComponent(q)}` : ""}`;
-    res.send(mailPage(c(req), { threads, q, folder, unreadOnly, counts, backUrl, page, hasMore: threads.length === Repo.MAIL_PAGE_SIZE }));
+    const sp = new URLSearchParams({ f: unreadOnly ? "unread" : folder });
+    if (q) sp.set("q", q);
+    for (const [k, v] of [["category", filters.category], ["status", filters.status], ["priority", filters.priority], ["department_id", filters.departmentId], ["assigned_to", filters.assignedTo], ["sender", filters.sender], ["date_from", filters.dateFrom], ["date_to", filters.dateTo]] as const) {
+      if (v) sp.set(k, v);
+    }
+    if (filters.hasAttachments) sp.set("has_attachments", "1");
+    const backUrl = `/mail?${sp.toString()}`;
+    res.send(mailPage(c(req), {
+      threads, q, folder, unreadOnly, counts, backUrl, page,
+      hasMore: threads.length === Repo.MAIL_PAGE_SIZE,
+      filters,
+      departments: arsRepo.listDepartments(orgId),
+      staffList: repo.listStaff(orgId),
+      categories: repo.listEmailCategories(orgId).map((cat) => ({ key: cat.key, label: cat.label || cat.key })),
+      savedViews: arsRepo.listSavedViews(orgId, req.staff!.id),
+    }));
   });
 
   app.get("/mail/thread/:tkey", requireLogin, (req, res) => {
@@ -1750,7 +1824,7 @@ export function createApp(deps: WebDeps): Express {
     }
     repo.markThreadRead(tkey, orgId);
     const labels = repo.threadLabelState(tkey, orgId);
-    const backUrl = mailBack(req.query.back, labels.bin ? "/mail?f=bin" : labels.spam ? "/mail?f=spam" : "/mail");
+    const backUrl = mailBack(req.query.back, labels.bin ? "/mail?f=bin" : labels.spam ? "/mail?f=spam" : labels.archived ? "/mail?f=archive" : "/mail");
     res.send(mailThreadPage(c(req), { applicant: a, emails, tkey, labels, backUrl }));
   });
 
@@ -1764,6 +1838,8 @@ export function createApp(deps: WebDeps): Express {
     spam: { label: "spam", on: true },
     notspam: { label: "spam", on: false },
     bin: { label: "bin", on: true },
+    archive: { label: "archived", on: true },
+    unarchive: { label: "archived", on: false },
     restore: { label: "restore", on: true },
     unread: { unread: true },
   };
@@ -4779,7 +4855,18 @@ export function createApp(deps: WebDeps): Express {
   /** Command-palette search API (v4). Realm-scoped like every other list. */
   app.get("/api/search", requireLogin, (req, res) => {
     const q = String(req.query.q ?? "").trim();
-    if (!q) return res.json({ applicants: [] });
+    if (!q) return res.json({ applicants: [], contacts: [], knowledge: [] });
+    const orgId = organizationId(req);
+    const arsRepo = new ArsRepo(repo);
+    const ql = q.toLowerCase();
+    const contacts = arsRepo.listContacts(orgId, { q, limit: 5 }).map((ct) => ({
+      id: ct.id, email: ct.email, name: ct.full_name, category: ct.category, href: `/contacts/${ct.id}`,
+    }));
+    const staffDept = req.staff!.role === "admin" ? undefined : ((req.staff as unknown as { department_id?: number | null }).department_id ?? null);
+    const knowledge = arsRepo.listKnowledgeDocs(orgId, staffDept)
+      .filter((d) => d.active === 1 && (d.title.toLowerCase().includes(ql) || d.content_text.toLowerCase().includes(ql)))
+      .slice(0, 5)
+      .map((d) => ({ id: d.id, title: d.title, category: d.category, href: `/knowledge/${d.id}/versions` }));
     res.json({
       applicants: repo.searchApplicants({ q, limit: 8, demo: req.staff!.demo, caseTypes: repo.caseScopeFor(req.staff!) }).map((a) => ({
         id: a.id,
@@ -4789,8 +4876,16 @@ export function createApp(deps: WebDeps): Express {
         lifecycle: a.lifecycle,
         avatar: avatar(a.full_name ?? a.ref_number, 26),
       })),
+      contacts,
+      knowledge,
     });
   });
+
+  // Mount full ARS feature suite routes (scheduled emails, follow-ups,
+  // departments, routing, contacts, bulk campaigns, KB, workflows, analytics,
+  // compliance/ODPC, optional education pack, integrations, status, notifications,
+  // help/support tickets, saved mail views, sender history, REST API v1).
+  mountArsRoutes(app, { repo, buildCtx: c, organizationId });
 
   // Branded 404 instead of Express's raw "Cannot GET …" page.
   app.use((req, res) => {

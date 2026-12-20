@@ -2144,10 +2144,11 @@ export class Repo {
   static MAIL_PAGE_SIZE = 50;
 
   static MAIL_FOLDER_WHERE: Record<string, string> = {
-    inbox: "agg.in_n > 0 AND agg.spam_n = 0 AND agg.bin_n = 0",
+    inbox: "agg.in_n > 0 AND agg.arch_n = 0 AND agg.spam_n = 0 AND agg.bin_n = 0",
     starred: "agg.star_n > 0 AND agg.spam_n = 0 AND agg.bin_n = 0",
     important: "agg.imp_n > 0 AND agg.spam_n = 0 AND agg.bin_n = 0",
     sent: "agg.out_n > 0 AND agg.spam_n = 0 AND agg.bin_n = 0",
+    archive: "agg.arch_n > 0 AND agg.spam_n = 0 AND agg.bin_n = 0",
     all: "agg.spam_n = 0 AND agg.bin_n = 0",
     spam: "agg.spam_n > 0 AND agg.bin_n = 0",
     bin: "agg.bin_n > 0",
@@ -2155,7 +2156,9 @@ export class Repo {
 
   mailThreads(opts: {
     caseTypes?: string[] | null; demo?: number; q?: string; unreadOnly?: boolean; page?: number; folder?: string;
-  }): Array<EmailRecord & { tkey: string; thread_n: number; unread_n: number; star_n: number; imp_n: number; a_name: string | null; a_email: string | null; ref_number: string | null; case_type_code: string | null; lifecycle: string | null }> {
+    category?: string; status?: string; priority?: string; departmentId?: number; assignedTo?: number;
+    sender?: string; dateFrom?: string; dateTo?: string; hasAttachments?: boolean;
+  }): Array<EmailRecord & { tkey: string; thread_n: number; unread_n: number; star_n: number; imp_n: number; arch_n: number; a_name: string | null; a_email: string | null; ref_number: string | null; case_type_code: string | null; lifecycle: string | null }> {
     // Parked case-less mail has no case type to match. It must not bypass
     // an explicitly empty staff scope and become a data leak in All Mail.
     if (isNoAccess(opts.caseTypes)) return [];
@@ -2182,6 +2185,43 @@ export class Repo {
       where.push(`(e.subject LIKE ? ESCAPE '\\' OR e.body LIKE ? ESCAPE '\\' OR a.full_name LIKE ? ESCAPE '\\' OR a.email_address LIKE ? ESCAPE '\\' OR a.ref_number LIKE ? ESCAPE '\\')`);
       params.push(like, like, like, like, like);
     }
+    if (opts.sender) {
+      const escaped = opts.sender.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const like = `%${escaped}%`;
+      where.push(`(e.from_addr LIKE ? ESCAPE '\\' OR a.email_address LIKE ? ESCAPE '\\' OR a.full_name LIKE ? ESCAPE '\\')`);
+      params.push(like, like, like);
+    }
+    if (opts.category) {
+      where.push(`(e.category = ? OR a.category = ?)`);
+      params.push(opts.category, opts.category);
+    }
+    if (opts.status) {
+      where.push(`a.lifecycle = ?`);
+      params.push(opts.status);
+    }
+    if (opts.priority) {
+      where.push(`a.priority = ?`);
+      params.push(opts.priority);
+    }
+    if (opts.departmentId) {
+      where.push(`(e.department_id = ? OR a.department_id = ?)`);
+      params.push(opts.departmentId, opts.departmentId);
+    }
+    if (opts.assignedTo) {
+      where.push(`a.assigned_to = ?`);
+      params.push(opts.assignedTo);
+    }
+    if (opts.dateFrom) {
+      where.push(`replace(substr(e.at, 1, 10), 'T', ' ') >= ?`);
+      params.push(opts.dateFrom.slice(0, 10));
+    }
+    if (opts.dateTo) {
+      where.push(`replace(substr(e.at, 1, 10), 'T', ' ') <= ?`);
+      params.push(opts.dateTo.slice(0, 10));
+    }
+    if (opts.hasAttachments) {
+      where.push(`e.attachments <> '' AND e.attachments <> '[]'`);
+    }
     const whereSql = where.length ? "WHERE " + where.join(" AND ") : "";
     const folder = Repo.MAIL_FOLDER_WHERE[opts.folder ?? "inbox"] ?? Repo.MAIL_FOLDER_WHERE.inbox;
     const unreadOnly = opts.unreadOnly ? " AND agg.unread_n > 0" : "";
@@ -2200,11 +2240,12 @@ export class Repo {
                SUM(CASE WHEN direction = 'in' AND read = 0 THEN 1 ELSE 0 END) AS unread_n,
                SUM(CASE WHEN labels LIKE '%"starred"%' THEN 1 ELSE 0 END) AS star_n,
                SUM(CASE WHEN labels LIKE '%"important"%' THEN 1 ELSE 0 END) AS imp_n,
+               SUM(CASE WHEN labels LIKE '%"archived"%' THEN 1 ELSE 0 END) AS arch_n,
                SUM(CASE WHEN labels LIKE '%"spam"%' THEN 1 ELSE 0 END) AS spam_n,
                SUM(CASE WHEN labels LIKE '%"bin"%' THEN 1 ELSE 0 END) AS bin_n
         FROM keyed GROUP BY tkey
       )
-      SELECT k.*, agg.n AS thread_n, agg.unread_n AS unread_n, agg.star_n AS star_n, agg.imp_n AS imp_n
+      SELECT k.*, agg.n AS thread_n, agg.unread_n AS unread_n, agg.star_n AS star_n, agg.imp_n AS imp_n, agg.arch_n AS arch_n
       FROM agg JOIN keyed k ON k.id = agg.last_id
       WHERE ${folder}${unreadOnly}
       ORDER BY agg.last_at DESC, k.id DESC
@@ -2269,27 +2310,29 @@ export class Repo {
                SUM(CASE WHEN direction = 'in' AND read = 0 THEN 1 ELSE 0 END) AS unread_n,
                SUM(CASE WHEN labels LIKE '%"starred"%' THEN 1 ELSE 0 END) AS star_n,
                SUM(CASE WHEN labels LIKE '%"important"%' THEN 1 ELSE 0 END) AS imp_n,
+               SUM(CASE WHEN labels LIKE '%"archived"%' THEN 1 ELSE 0 END) AS arch_n,
                SUM(CASE WHEN labels LIKE '%"spam"%' THEN 1 ELSE 0 END) AS spam_n,
                SUM(CASE WHEN labels LIKE '%"bin"%' THEN 1 ELSE 0 END) AS bin_n
         FROM keyed GROUP BY tkey
       )
       SELECT
-        SUM(CASE WHEN in_n > 0 AND spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS inbox,
-        SUM(CASE WHEN in_n > 0 AND spam_n = 0 AND bin_n = 0 AND unread_n > 0 THEN 1 ELSE 0 END) AS unread,
+        SUM(CASE WHEN in_n > 0 AND arch_n = 0 AND spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS inbox,
+        SUM(CASE WHEN in_n > 0 AND arch_n = 0 AND spam_n = 0 AND bin_n = 0 AND unread_n > 0 THEN 1 ELSE 0 END) AS unread,
         SUM(CASE WHEN star_n > 0 AND spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS starred,
         SUM(CASE WHEN imp_n > 0 AND spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS important,
         SUM(CASE WHEN out_n > 0 AND spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS sent,
+        SUM(CASE WHEN arch_n > 0 AND spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS archive,
         SUM(CASE WHEN spam_n = 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS all_mail,
         SUM(CASE WHEN spam_n > 0 AND bin_n = 0 THEN 1 ELSE 0 END) AS spam,
         SUM(CASE WHEN bin_n > 0 THEN 1 ELSE 0 END) AS bin
       FROM agg`).get(...params) as Record<string, number>;
-    return { inbox: row.inbox ?? 0, unread: row.unread ?? 0, starred: row.starred ?? 0, important: row.important ?? 0, sent: row.sent ?? 0, all: row.all_mail ?? 0, spam: row.spam ?? 0, bin: row.bin ?? 0 };
+    return { inbox: row.inbox ?? 0, unread: row.unread ?? 0, starred: row.starred ?? 0, important: row.important ?? 0, sent: row.sent ?? 0, archive: row.archive ?? 0, all: row.all_mail ?? 0, spam: row.spam ?? 0, bin: row.bin ?? 0 };
   }
 
   /**
    * Apply/remove a label on every message of a conversation (gmail semantics:
-   * labels live on the conversation). Restore = strip bin AND spam so the
-   * conversation lands back in Inbox/Sent exactly where it came from.
+   * labels live on the conversation). Restore = strip bin, spam AND archived
+   * so the conversation lands back in Inbox/Sent exactly where it came from.
    */
   setThreadLabel(tkey: string, label: string, on: boolean, organizationId = this.primaryOrganizationId()): void {
     const rows = this.emailsForThread(tkey, organizationId);
@@ -2298,7 +2341,7 @@ export class Repo {
       let arr: string[] = [];
       try { arr = JSON.parse(e.labels || "[]") as string[]; } catch { arr = []; }
       const set = new Set(arr.filter((x) => typeof x === "string"));
-      if (label === "restore") { set.delete("bin"); set.delete("spam"); }
+      if (label === "restore") { set.delete("bin"); set.delete("spam"); set.delete("archived"); }
       else if (on) set.add(label);
       else set.delete(label);
       update.run(JSON.stringify([...set].sort()), e.id);
@@ -2306,10 +2349,24 @@ export class Repo {
   }
 
   /** Aggregate label state of a conversation (any message labelled = labelled). */
-  threadLabelState(tkey: string, organizationId = this.primaryOrganizationId()): { starred: boolean; important: boolean; spam: boolean; bin: boolean } {
+  threadLabelState(tkey: string, organizationId = this.primaryOrganizationId()): { starred: boolean; important: boolean; archived: boolean; spam: boolean; bin: boolean } {
     const rows = this.emailsForThread(tkey, organizationId);
     const has = (l: string) => rows.some((e) => (e.labels || "").includes(`"${l}"`));
-    return { starred: has("starred"), important: has("important"), spam: has("spam"), bin: has("bin") };
+    return { starred: has("starred"), important: has("important"), archived: has("archived"), spam: has("spam"), bin: has("bin") };
+  }
+
+  /** Revoke every active session for a staff account within an organization. */
+  revokeAllSessionsForStaff(staffId: number, organizationId: number): number {
+    return this.db.prepare(
+      `DELETE FROM sessions WHERE staff_id IN (SELECT id FROM staff_users WHERE id = ? AND COALESCE(organization_id, 1) = ?)`
+    ).run(staffId, organizationId).changes;
+  }
+
+  /** Revoke every active session for a username within an organization (safe for admin UI without exposing tokens). */
+  revokeSessionsByUsername(username: string, organizationId: number): number {
+    return this.db.prepare(
+      `DELETE FROM sessions WHERE staff_id IN (SELECT id FROM staff_users WHERE lower(username) = lower(?) AND COALESCE(organization_id, 1) = ?)`
+    ).run(username, organizationId).changes;
   }
 
   // ── Staff users & sessions (features 31, 32) ─────────────────────────────

@@ -12,6 +12,7 @@
  * tenant switcher.
  */
 import type { Repo } from "../db/repo";
+import { ArsRepo } from "../db/ars-repo";
 import type { StaffUser } from "../types";
 import { layout, fmtDate, type Theme } from "./views";
 import { platformUsagePanel } from "./platform-usage";
@@ -235,6 +236,26 @@ export function platformPage(opts: PlatformPageOptions): string {
           <div class="small muted">Granted accounts can provision and suspend every institution. Tenant admins cannot grant this.</div>
         </dd></div>
       </dl>
+    </section>
+
+    <section class="card nopad" id="support-tickets">
+      <div class="card-head"><h2>Support tickets</h2><span class="muted small">Tenant help requests</span></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>ID</th><th>Org</th><th>Subject</th><th>Priority</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>${new ArsRepo(repo).listSupportTickets(undefined).slice(0, 25).map((t) => `<tr>
+            <td class="mono small">#${t.id}</td>
+            <td class="small">#${t.organization_id}</td>
+            <td><b>${esc(t.subject)}</b><div class="small muted">${esc(t.submitted_by)} · ${esc(t.category)}</div></td>
+            <td class="small">${esc(t.priority)}</td>
+            <td>${badge(t.status, t.status === "resolved" || t.status === "closed" ? "b-green" : "b-orange")}</td>
+            <td><form method="post" action="/platform/tickets/${t.id}/update" class="inline">${csrfField(csrf)}
+              <select name="status" style="width:auto"><option value="in_progress"${t.status === "in_progress" ? " selected" : ""}>in_progress</option><option value="resolved"${t.status === "resolved" ? " selected" : ""}>resolved</option><option value="closed"${t.status === "closed" ? " selected" : ""}>closed</option></select>
+              <button class="btn ghost small" type="submit">Update</button>
+            </form></td>
+          </tr>`).join("") || `<tr><td colspan="6" class="muted">No support tickets.</td></tr>`}</tbody>
+        </table>
+      </div>
     </section>
 
     <section class="card">

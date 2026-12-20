@@ -57,6 +57,8 @@ import { senderDeliversFor, type PipelineContext } from "./adapters";
 import { deliverWithLedger } from "../delivery/ledger";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
+import { ArsRepo } from "../db/ars-repo";
+import { analyzeAndRouteInboundEmail } from "../sweeps/ars-sweeps";
 
 import { admitProcessing } from "../billing/processing";
 import { assertPlanCapacity, enforcePlanLimits } from "../billing/usage";
@@ -537,7 +539,7 @@ async function processEmailInner(
   log(`pipeline: email ${email.id} from ${logField(email.from)} → ${applicant.ref_number} (${category})`);
 
   // ── Store incoming email in the case history (feature 4) ────────────────
-  repo.insertEmail({
+  const storedEmailId = repo.insertEmail({
     applicant_id: applicant.id,
     organization_id: intakeOrganizationId,
     message_id: email.id,
@@ -555,6 +557,26 @@ async function processEmailInner(
   });
   repo.audit(applicant.id, "system", "email_received", `"${email.subject}" [${category}] via ${email.channel ?? "email"}`);
   if (categoryLabelDetail) repo.audit(applicant.id, "system", "email_labelled", categoryLabelDetail);
+
+  // Additive ARS intelligence layer: language, sensitive/PII flags, spam,
+  // duplicate detection, KB gap logging, department routing & visual workflows.
+  try {
+    analyzeAndRouteInboundEmail(repo, new ArsRepo(repo), {
+      organizationId: intakeOrganizationId,
+      emailId: storedEmailId,
+      applicantId: applicant.id,
+      messageId: email.id,
+      fromAddress: email.from,
+      subject: email.subject,
+      body: email.body,
+      category,
+      confidence: Number(categoryLabelDetail?.match(/confidence=([0-9.]+)/)?.[1] ?? 0.5),
+      priority: applicant.priority,
+      hasAttachments: (email.attachments ?? []).length > 0,
+    });
+  } catch (err) {
+    log(`pipeline: ARS analysis skipped (${logField(err instanceof Error ? err.message : String(err))})`, "warn");
+  }
 
   // Priority from category (feature 27): complaints jump to high.
   const catPriority = priorityForCategory(category);
