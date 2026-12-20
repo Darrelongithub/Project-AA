@@ -19,6 +19,8 @@
     "archive:migrate": "tsx src/cli/archiveMigrate.ts",
     "archive:decrypt": "tsx src/cli/archiveDecrypt.ts",
     "backup": "tsx src/cli/backup.ts",
+    "backup:alert-auth": "tsx src/cli/gmailAlertAuth.ts",
+    "backup:alert-email": "tsx src/cli/backupFailureEmail.ts",
     "backup:restore": "tsx src/cli/restore.ts",
     "ai:credits": "tsx src/cli/aiCredits.ts",
     "bench:workload": "tsx src/cli/workloadBench.ts",

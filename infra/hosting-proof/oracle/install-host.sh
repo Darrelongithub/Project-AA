@@ -86,7 +86,7 @@ runuser -u "$USER_NAME" -- env HOME="$BASE/runtime" PATH="$BASE/node/bin:$PATH" 
   bash -c 'cd "$1" && npm ci --no-audit --no-fund && npm run build && node -e "require(\"canvas\"); require(\"better-sqlite3\"); require(\"sharp\")"' _ "$REPO_DIR"
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-for file in ars.service ars-backup.service ars-backup.timer ars-retain.service ars-retain.timer; do
+for file in ars.service ars-backup.service ars-backup-failure-email.service ars-backup.timer ars-retain.service ars-retain.timer; do
   install -m 0644 -o root -g root "$HERE/$file" "/etc/systemd/system/$file"
 done
 if [[ ! -e /etc/ars/ars.env ]]; then
@@ -101,5 +101,5 @@ for file in /etc/ars/ars.env /etc/ars/rclone.conf; do
   chmod 0640 "$file"
 done
 systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/ars.service /etc/systemd/system/ars-backup.service /etc/systemd/system/ars-backup.timer /etc/systemd/system/ars-retain.service /etc/systemd/system/ars-retain.timer
+systemd-analyze verify /etc/systemd/system/ars.service /etc/systemd/system/ars-backup.service /etc/systemd/system/ars-backup-failure-email.service /etc/systemd/system/ars-backup.timer /etc/systemd/system/ars-retain.service /etc/systemd/system/ars-retain.timer
 printf '%s\n' 'Prepared only. No service was started or enabled; no firewall rule or public endpoint was created.'

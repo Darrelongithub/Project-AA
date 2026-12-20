@@ -1,6 +1,7 @@
 [Unit]
 Description=ARS encrypted SQLite backup and optional rclone copy
 After=network-online.target
+OnFailure=ars-backup-failure-email.service
 
 [Service]
 Type=oneshot

@@ -68,7 +68,9 @@ sudo cat /opt/ars/backups/last-success.json
 
 The backup marker must show `encrypted: true`, `offsite_copied: true` and `retention_ok: true`; the command must exit 0. Confirm both ciphertext and manifest are actually present remotely. The local synthetic proof did **not** test rclone, IAM or OCI Object Storage.
 
-5. Restore only to an isolated database path (never over a live target). The CLI authenticates the ciphertext/manifest, checks SQLite integrity and refuses an active database. Preserve any existing target; `--force-active-database` is for an intentional, reviewed recovery after writers are stopped, not to skip safety checks. Example after the owner has stored the matching keys in `/etc/ars/ars.env`:
+5. Owner-only Gmail failure alert (optional, after the Azure/owner deployment gates): `ars-backup.service` triggers `ars-backup-failure-email.service` through systemd `OnFailure=`, including failures before Node starts. Authorize a separate Desktop OAuth client with only `gmail.send` from Fedora, copy its credential file to `/etc/ars/backup-alert-gmail.json` as `root:ars 0640`, and follow `docs/backup-failure-gmail-alerts.md`. The installer writes no credential and sends no email.
+
+6. Restore only to an isolated database path (never over a live target). The CLI authenticates the ciphertext/manifest, checks SQLite integrity and refuses an active database. Preserve any existing target; `--force-active-database` is for an intentional, reviewed recovery after writers are stopped, not to skip safety checks. Example after the owner has stored the matching keys in `/etc/ars/ars.env`:
 
 ```sh
 # Optional: download a specific remote generation and its manifest first.

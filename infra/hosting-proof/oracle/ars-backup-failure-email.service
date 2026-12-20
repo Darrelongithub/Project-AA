@@ -1,0 +1,23 @@
+[Unit]
+Description=Email owner after an ARS backup failure
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ars
+Group=ars
+WorkingDirectory=/opt/ars/app
+Environment=BACKUP_ALERT_GMAIL_CREDENTIALS_FILE=/etc/ars/backup-alert-gmail.json
+Environment=BACKUP_ALERT_GMAIL_STATE_FILE=/opt/ars/runtime/backup-alert-email-state.json
+Environment=BACKUP_ALERT_SERVICE_UNIT=ars-backup.service
+ExecStart=/opt/ars/node/bin/node /opt/ars/app/dist/src/cli/backupFailureEmail.js
+TimeoutStartSec=45s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ars/runtime
+StandardOutput=journal
+StandardError=journal

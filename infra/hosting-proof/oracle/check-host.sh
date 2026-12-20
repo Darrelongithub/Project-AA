@@ -13,5 +13,5 @@ uname -m
 nproc
 free -h
 df -h "$BASE" /tmp
-systemd-analyze verify /etc/systemd/system/ars.service /etc/systemd/system/ars-backup.service /etc/systemd/system/ars-backup.timer /etc/systemd/system/ars-retain.service /etc/systemd/system/ars-retain.timer
+systemd-analyze verify /etc/systemd/system/ars.service /etc/systemd/system/ars-backup.service /etc/systemd/system/ars-backup-failure-email.service /etc/systemd/system/ars-backup.timer /etc/systemd/system/ars-retain.service /etc/systemd/system/ars-retain.timer
 "$BASE/node/bin/node" infra/hosting-proof/proof.cjs all
