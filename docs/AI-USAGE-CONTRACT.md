@@ -378,3 +378,16 @@ the journal tables: they are the audit record. If a full schema rollback is ever
 required, restore from the pre-deployment backup after reconciling open holds and
 orders; document any credits granted during the window. No production migration
 has been run.
+
+**Keep live AI disabled across any rollback to a pre-PR-#73 binary.** Older
+binaries are unsafe for live AI in two ways this branch fixes: they will use
+legacy plaintext AI credential rows (no fail-closed refusal, no ciphertext-only
+requirement), and they do not enforce the workspace opt-in gate
+(`ai_enabled` + current extra-cost acceptance are ignored, so a
+customer-disabled workspace can dispatch if the deployment policy and
+credits allow). Therefore, before and during any rollback: keep the deployment
+AI policy disabled (no approved `AI_RUNTIME_POLICY_JSON` with `enabled: true`),
+save no provider credentials, and leave top-up sales off. Only re-enable live
+AI after returning to a binary containing the fail-closed credential handling
+and the workspace opt-in gate, and re-verifying every workspace's
+`ai_enabled`/acceptance settings and the operator `ai_paused` state.
