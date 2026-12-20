@@ -90,6 +90,20 @@ export interface AiUsagePageData {
     actualCostMinor: number | null; costCurrency: string | null; creditsReserved: number; creditsSettled: number; errorCode: string | null;
   }>;
   queue: Array<{ id: number; task: string; status: string; reasonCode: string; inputBytes: number; createdAt: string }>;
+  /** Workspace enablement: customer-enabled is an explicit, default-off opt-in
+   *  by a workspace administrator after accepting the current extra-cost
+   *  disclosure. `ai_paused` (platform operator) is a separate control. */
+  workspaceAi: {
+    customerEnabled: boolean;
+    operatorPaused: boolean;
+    dispatchAllowed: boolean;
+    blockedReason: string | null;
+    acceptance: { version: string; username: string; acceptedAt: string } | null;
+    acceptanceCurrent: boolean;
+    disclosureVersion: string;
+    disclosureText: string;
+    disclosureSha256: string;
+  };
 }
 
 /** The one warning every page carries while mail cannot leave the building. */
@@ -1980,6 +1994,54 @@ ${msgs}`);
 
 // ── AI usage & spending safeguards ─────────────────────────────────────────
 
+/**
+ * Workspace AI enablement control. Disabled by default for every workspace;
+ * only a home-workspace administrator can enable it, and only after
+ * server-validating acceptance of the CURRENT extra-cost disclosure
+ * (actor + timestamp recorded). The platform operator pause is shown but
+ * never modified here — and platform Resume can never override this
+ * customer-disabled state. Provider/data-sharing disclosure is tracked
+ * separately and intentionally absent here.
+ */
+function workspaceAiPanel(data: AiUsagePageData, c: Ctx): string {
+  const state = data.workspaceAi;
+  const reason = state.blockedReason === "suspended" ? "This workspace is suspended by the platform operator."
+    : state.blockedReason === "operator_paused" ? "AI is paused by the platform operator. Contact your provider to resume it; resuming the operator pause does not by itself enable workspace AI."
+    : state.blockedReason === "customer_disabled" ? "AI is disabled for this workspace. Only a workspace administrator can enable it after accepting the extra-cost disclosure below."
+    : state.blockedReason === "acceptance_missing" ? "Workspace AI is enabled in settings but no extra-cost acceptance is recorded, so AI stays disabled until an administrator accepts the disclosure below."
+    : state.blockedReason === "acceptance_stale" ? "The recorded extra-cost acceptance is for an older disclosure version. Re-accept the current disclosure below to keep AI enabled."
+    : "Enabled. Provider calls still require the deployment policy, a configured provider and a prepaid credit balance.";
+  const acceptanceLine = state.acceptance
+    ? `<p class="small muted">Recorded acceptance: disclosure ${esc(state.acceptance.version)} by ${esc(state.acceptance.username)} at ${esc(fmtDate(state.acceptance.acceptedAt))} (${state.acceptanceCurrent ? "current" : "superseded"}).</p>`
+    : "";
+  const operatorLine = state.operatorPaused
+    ? `<p class="small"><span class="badge b-orange">AI paused by platform operator</span></p>` : "";
+  const enableForm = state.customerEnabled && state.acceptanceCurrent ? "" : `
+  <form method="post" action="/ai-usage/enable">
+    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
+    <input type="hidden" name="disclosure_version" value="${esc(state.disclosureVersion)}">
+    <input type="hidden" name="disclosure_sha256" value="${esc(state.disclosureSha256)}">
+    <h3>Extra-cost disclosure ${esc(state.disclosureVersion)} (SHA-256 checked server-side)</h3>
+    <p class="small">${esc(state.disclosureText)}</p>
+    <label class="small"><input type="checkbox" name="accept" value="1" required> I accept this extra-cost disclosure and enable AI for this workspace. My name and the time are recorded.</label>
+    <button class="btn" style="margin-top:8px">Accept &amp; enable workspace AI</button>
+  </form>`;
+  const disableForm = state.customerEnabled ? `
+  <form method="post" action="/ai-usage/disable">
+    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
+    <button class="btn ghost" style="margin-top:8px">Disable workspace AI</button>
+  </form>` : "";
+  return `<div class="card">
+  <h2>Workspace AI ${state.dispatchAllowed ? "enabled" : "disabled"}</h2>
+  <p>${esc(reason)}</p>
+  ${operatorLine}
+  ${acceptanceLine}
+  <p class="small muted">AI is not included in the subscription and there is no automatic top-up. Enabling is limited to administrators of this workspace. Provider and data-sharing terms are disclosed separately and are not part of this acceptance.</p>
+  ${enableForm}
+  ${disableForm}
+</div>`;
+}
+
 /** Shown instead of a bare 403 when AI usage is requested outside the account's own organization (switched viewing context, or a demo account). */
 export function aiUsageUnavailablePage(c: Ctx): string {
   return head(c, "AI usage", "ai-usage", `
@@ -2014,7 +2076,7 @@ export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
   return head(c, "AI usage", "ai-usage", `
 <h1>AI usage &amp; credits</h1>
 <div class="sub">Workspace-only metering and safety status. Inputs and message contents are not shown or stored in the task queue.</div>
-<p><a class="btn small ghost" href="/ai-workflows">Workflow drafts &amp; local preview</a></p>
+${workspaceAiPanel(data, c)}
 <div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
   <h2>${data.enabled ? "AI runtime enabled by deployment policy" : "AI calls are disabled"}</h2>
   <p>${esc(reason)}</p>

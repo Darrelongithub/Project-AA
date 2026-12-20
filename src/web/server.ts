@@ -16,6 +16,11 @@ import { transitionMailboxConnection, type MailboxVerifyResult } from "../ingest
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { workspaceCreditUsage } from "./credit-usage";
+import { sha256 } from "../billing/credit-terms";
+import {
+  AI_COST_DISCLOSURE_TEXT, AI_COST_DISCLOSURE_VERSION,
+  acceptWorkspaceAiCostDisclosure, disableWorkspaceAi, workspaceAiState,
+} from "../ai/workspace-ai";
 import { mountBillingRoutes } from "./billing-routes";
 import type { PipelineContext } from "../pipeline/adapters";
 import { buildAdapters, resolveGeminiCredentials, senderDeliversFor } from "../pipeline/adapters";
@@ -2660,8 +2665,60 @@ export function createApp(deps: WebDeps): Express {
       queue: runtime?.gateway.queuedTasks(orgId, 100).map((row) => ({
         id: row.id, task: row.task, status: row.status, reasonCode: row.reason_code, inputBytes: row.input_bytes, createdAt: row.created_at,
       })) ?? [],
+      workspaceAi: (() => {
+        const state = workspaceAiState(repo, orgId);
+        return {
+          customerEnabled: state.customerEnabled,
+          operatorPaused: state.operatorPaused,
+          dispatchAllowed: state.dispatchAllowed,
+          blockedReason: state.blockedReason,
+          acceptance: state.acceptance
+            ? { version: state.acceptance.version, username: state.acceptance.username, acceptedAt: state.acceptance.acceptedAt }
+            : null,
+          acceptanceCurrent: state.acceptanceCurrent,
+          disclosureVersion: AI_COST_DISCLOSURE_VERSION,
+          disclosureText: AI_COST_DISCLOSURE_TEXT,
+          disclosureSha256: sha256(AI_COST_DISCLOSURE_TEXT),
+        };
+      })(),
     };
     res.send(aiUsagePage(c(req), data));
+  });
+
+  // Workspace AI enable/disable: home-workspace administrators only (the same
+  // guard as /ai-usage). The platform operator pause is never modified here,
+  // and this control never clears it — both gates must be open.
+  app.post("/ai-usage/enable", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const orgId = req.staff!.organization_id;
+    if (!orgId || req.staff!.demo || repo.getStaff(req.staff!.id)?.organization_id !== orgId) {
+      return res.status(403).send("403 — workspace AI can be enabled only by an administrator of this workspace.");
+    }
+    const version = typeof req.body.disclosure_version === "string" ? req.body.disclosure_version : "";
+    const digest = typeof req.body.disclosure_sha256 === "string" ? req.body.disclosure_sha256 : "";
+    if (digest !== sha256(AI_COST_DISCLOSURE_TEXT)) {
+      return res.redirect("/ai-usage?msg=" + encodeURIComponent("The extra-cost disclosure shown here does not match the server copy. Reload AI usage and accept the current disclosure."));
+    }
+    try {
+      acceptWorkspaceAiCostDisclosure(repo, orgId,
+        { staffId: req.staff!.id, username: req.staff!.username },
+        version, req.body.accept === "1");
+      res.redirect("/ai-usage?msg=" + encodeURIComponent("Workspace AI enabled after recording extra-cost acceptance. Provider calls still require an approved deployment policy and a prepaid balance."));
+    } catch (error) {
+      res.redirect("/ai-usage?msg=" + encodeURIComponent(error instanceof Error ? error.message : "Workspace AI could not be enabled."));
+    }
+  });
+
+  app.post("/ai-usage/disable", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const orgId = req.staff!.organization_id;
+    if (!orgId || req.staff!.demo || repo.getStaff(req.staff!.id)?.organization_id !== orgId) {
+      return res.status(403).send("403 — workspace AI can be disabled only by an administrator of this workspace.");
+    }
+    try {
+      disableWorkspaceAi(repo, orgId, { staffId: req.staff!.id, username: req.staff!.username });
+      res.redirect("/ai-usage?msg=" + encodeURIComponent("Workspace AI disabled for this workspace. Local processing continues without AI credits."));
+    } catch (error) {
+      res.redirect("/ai-usage?msg=" + encodeURIComponent(error instanceof Error ? error.message : "Workspace AI could not be disabled."));
+    }
   });
 
   const aiWorkflowPageData = (req: Request, message?: string, preview?: { version: number; result: WorkflowPreview }) => {

@@ -279,6 +279,11 @@ export class AiGateway {
     private readonly options: AiGatewayOptions = {},
   ) {}
 
+  /** The configured workspace-pause callback (also used by tests/deferred). */
+  workspacePaused(organizationId: number): boolean {
+    return this.isWorkspacePaused(organizationId);
+  }
+
   /** The effective server-owned enablement gate used by requests and queue views. */
   isEnabled(): boolean {
     return (this.options.isEnabled?.() ?? true) && this.policy.enabled &&

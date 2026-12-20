@@ -256,6 +256,26 @@ legacy plaintext AI rows are never used), are filed under the single resolved
 platform-secret owner (the named `primary_organization_id` tenant), and a
 workspace's `ai_paused` switch is set from the platform console.
 
+**Workspace enablement (customer opt-in).** AI is disabled by default for
+every workspace. A home-workspace administrator enables it from AI usage
+(`/ai-usage`) only after accepting the current versioned extra-cost
+disclosure (`ai-extra-cost-v1` in `src/ai/workspace-ai.ts`): the server
+recomputes the disclosure SHA-256 and validates the version and explicit
+acceptance, then records actor and timestamp in organization settings and
+writes a `workspace_ai_cost_disclosure_accepted` audit row. Dispatch
+requires every gate open at once — customer-enabled with *current*
+acceptance, not operator-paused (`ai_paused`), not suspended — on top of
+the deployment policy, trusted provider, budget and prepaid-credit gates,
+for foreground and deferred-replay work alike. The platform Resume action
+only clears `ai_paused`; it cannot enable a customer-disabled workspace or
+substitute for a missing/stale acceptance. Credits cannot be bought for a
+disabled workspace (checkout eligibility uses the same gate). AI remains
+extra-cost only: `monthlyAiCalls` is 0, there is no automatic top-up and
+no automatic overage. The provider/data-sharing disclosure and consent are
+tracked separately and are **not** implemented by this acceptance — do not
+treat enablement as data-sharing consent. Verified in
+`test/workspace-ai-enablement.test.ts` (15 tests, counting fake providers).
+
 ## 7. Operator resolution (never inferred)
 
 Unknown provider costs and aged holds are resolved only by an explicit

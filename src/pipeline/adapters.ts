@@ -14,6 +14,7 @@ import { GeminiProviderExecutor } from "../ai/providers/gemini";
 import { GroqProviderExecutor } from "../ai/providers/groq";
 import { providerPolicyApproved } from "../ai/provider-policy";
 import { GatewayVisionAdapter, makeGatewayCategoryLabeler } from "../ai/adapters";
+import { workspaceAiDispatchBlocked } from "../ai/workspace-ai";
 import type { SendResult } from "../ingestion/gmailClient";
 
 export { MockVisionAdapter };
@@ -171,7 +172,14 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
     db: repo.db,
     config: deployment,
     providers: providerRegistry,
-    isWorkspacePaused: (organizationId) => repo.isOrganizationSuspended(organizationId) || repo.getOrganizationSetting(organizationId, "ai_paused", "0") === "1",
+    // The gateway callback is the dispatch authority for foreground AND
+    // deferred-replay work: every workspace-level gate must be open —
+    // customer-enabled with current extra-cost acceptance, not
+    // operator-paused (`ai_paused`), not suspended. (src/ai/deferred.ts
+    // additionally uses `ai_paused` only as a claim-scheduling filter;
+    // replay still passes through gateway.run, so a customer-disabled
+    // workspace can never dispatch.)
+    isWorkspacePaused: (organizationId) => workspaceAiDispatchBlocked(repo, organizationId),
   }) : undefined;
   const canCall = (provider?: string): boolean => Boolean(aiRuntime && deployment.enabled && provider && providerRegistry.has(provider));
   const visionPolicy = deployment.policy.tasks.extract_unresolved_fields;

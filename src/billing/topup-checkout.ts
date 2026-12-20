@@ -6,6 +6,7 @@ import { AiCreditLedger, CreditLedgerError } from "../ai/credits";
 import { AiTopupService, type AiCreditProduct } from "./ai-topups";
 import { approvedTerms, hasCreditAccess, pinCreditTerms, sha256, type CreditTerms } from "./credit-terms";
 import { PaystackClient, PaystackError } from "./paystack";
+import { workspaceAiDispatchBlocked } from "../ai/workspace-ai";
 
 export type TopupContext = {
   terms: CreditTerms;
@@ -40,7 +41,10 @@ export function isBillingOwner(db: Database.Database, terms: CreditTerms, org: n
 export function eligibleForCheckout(repo: Repo, org: number, staff: number, context: TopupContext, now: Date): boolean {
   if (!context.sales || !isBillingOwner(repo.db, context.terms, org, staff) || !hasCreditAccess(repo.db, org, context.terms, now)) return false;
   const balance = context.ledger.balance(org, now);
-  if (balance.paymentHold || balance.reversalDebt || repo.getOrganizationSetting(org, "ai_paused", "0") === "1") return false;
+  // Buying credits must not outrun the workspace gate: a customer-disabled
+  // workspace (or one without current extra-cost acceptance) cannot check
+  // out. This subsumes the operator-pause check inside the gate.
+  if (balance.paymentHold || balance.reversalDebt || workspaceAiDispatchBlocked(repo, org)) return false;
   if (context.environment === "live") {
     const tasks = Object.values(loadAiDeploymentConfig().policy.tasks);
     if (!repo.hasUsablePlatformSecret("gemini_api_key") || !tasks.some(t => t?.provider === "gemini" && !t.fallback)) return false;

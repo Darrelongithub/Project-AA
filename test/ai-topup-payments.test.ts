@@ -12,6 +12,7 @@ import { createApp } from "../src/web/server";
 import { MockSender, MockVisionAdapter } from "../src/pipeline/adapters";
 import { makeHeuristicWatcher } from "../src/watcher";
 import { usageHealth } from "../src/ops/credit-health";
+import { acceptWorkspaceAiCostDisclosure, AI_COST_DISCLOSURE_VERSION } from "../src/ai/workspace-ai";
 
 let repo: Repo;
 let org: number;
@@ -37,6 +38,9 @@ beforeEach(() => {
   repo = freshRepo();
   org = repo.onlyOrganizationId()!;
   staffId = repo.createStaffAndReturn("owner", "Owner", "not-a-password", "admin", org).id;
+  // The workspace has opted in: the billing owner accepted the current
+  // extra-cost disclosure, which also enables workspace AI for checkout.
+  acceptWorkspaceAiCostDisclosure(repo, org, { staffId, username: "owner" }, AI_COST_DISCLOSURE_VERSION, true);
   fixtureSubscription(repo, org);
   for (const [k, v] of Object.entries(testCreditEnv(org, staffId))) vi.stubEnv(k, v);
   productId = fixtureProduct(repo, org, staffId).id;
