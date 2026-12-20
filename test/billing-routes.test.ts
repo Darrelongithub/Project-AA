@@ -35,6 +35,7 @@ async function boot(mode: "off" | "observe" | "enforce") {
   app.use(authMiddleware(repo));
   mountBillingRoutes(app, repo);
   app.get("/product", (_req, res) => res.send("product data"));
+  app.post("/product", (_req, res) => res.send("product mutation"));
   server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => server!.once("listening", resolve));
   const port = (server.address() as { port: number }).port;
@@ -42,9 +43,14 @@ async function boot(mode: "off" | "observe" | "enforce") {
 }
 
 describe("billing recovery and access routes", () => {
-  it("keeps recovery available when product routes are locked", async () => {
+  it("keeps recovery available while pre-trial browsing stays read-only", async () => {
     const { base, cookie } = await boot("enforce");
-    const locked = await fetch(`${base}/product`, { headers: { cookie }, redirect: "manual" });
+    // Pre-trial (card_required, never started): GETs browse the workspace —
+    // the trial clock has not started and nothing is charged.
+    const browsing = await fetch(`${base}/product`, { headers: { cookie }, redirect: "manual" });
+    expect(browsing.status).toBe(200);
+    // State changes stay locked to billing until the trial actually starts.
+    const locked = await fetch(`${base}/product`, { method: "POST", headers: { cookie }, redirect: "manual" });
     expect(locked.status).toBe(303);
     expect(locked.headers.get("location")).toBe("/billing");
     const recovery = await fetch(`${base}/billing`, { headers: { cookie } });
@@ -127,7 +133,14 @@ describe("billing recovery and access routes", () => {
 
   it("does not expose billing reasons in enforcement responses to regular staff", async () => {
     const { base, staffCookie } = await boot("enforce");
+    // Pre-trial regular staff browse read-only (no billing reason disclosed);
+    // only the write is refused, with the same generic message as before.
+    const browsing = await fetch(`${base}/product`, {
+      headers: { cookie: staffCookie, accept: "application/json" },
+    });
+    expect(browsing.status).toBe(200);
     const blocked = await fetch(`${base}/product`, {
+      method: "POST",
       headers: { cookie: staffCookie, accept: "application/json" },
     });
     expect(blocked.status).toBe(403);

@@ -1,7 +1,7 @@
 /** Organization-scoped persistence for subscriptions and provider payment events. */
 import type { Database } from "better-sqlite3";
 import { billingAccess } from "../billing/policy";
-import { cardVerificationLabel, cardVerificationMinor, minorAmountLabel, monthlyChargeForTerms } from "../billing/plans";
+import { SUBSCRIPTION_PLAN, cardVerificationLabel, cardVerificationMinor, discountedMonthlyAmountMinor, minorAmountLabel, monthlyChargeForTerms } from "../billing/plans";
 import type { BillingPaymentStatus, BillingSubscription, BillingSubscriptionStatus } from "../billing/types";
 
 interface BillingRow extends Omit<BillingSubscription, "cancel_at_period_end" | "current_period_verified" | "card_auth_reusable"> {
@@ -20,6 +20,9 @@ export interface BillingCheckoutAttempt {
   billing_email: string;
   consent_version: string;
   consented_at: string;
+  /** Agreed monthly charge snapshot from consent time; NULL on legacy rows. */
+  monthly_amount_minor: number | null;
+  monthly_currency: string | null;
   status: "initialized" | "paid" | "refund_required" | "refund_pending" | "refund_needs_attention" | "refund_failed" | "completed" | "failed" | "expired";
   failure_code: string | null;
   expires_at: string;
@@ -47,7 +50,8 @@ const SELECT_SUBSCRIPTION = `
          card_verified_at, provider_authorization_ciphertext, card_auth_reusable,
          trial_started_at, trial_ends_at, current_period_start, current_period_end,
          current_period_verified, cancel_at_period_end, cancelled_at,
-         consent_version, consented_at, last_payment_status,
+         consent_version, consented_at, monthly_amount_minor, monthly_currency,
+         last_payment_status,
          last_payment_reference, last_failure_code, entitlement_revoked_at,
          created_at, updated_at
     FROM billing_subscriptions`;
@@ -107,6 +111,48 @@ export class BillingRepository {
     return fromRow(this.db.prepare(`${SELECT_SUBSCRIPTION} WHERE organization_id = ?`).get(organizationId) as BillingRow | undefined);
   }
 
+  /**
+   * Operator-granted discount percent for this workspace's current USD plan
+   * price, or null when none is set. Anything stored outside integer 1–90
+   * (legacy/corrupt) reads as no discount — never a wider one.
+   */
+  getOrganizationDiscountPercent(organizationId: number): number | null {
+    const row = this.db.prepare("SELECT plan_discount_percent FROM organizations WHERE id = ?")
+      .get(organizationId) as { plan_discount_percent: number | null } | undefined;
+    const value = row?.plan_discount_percent;
+    return Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= 90 ? (value as number) : null;
+  }
+
+  /**
+   * Set or clear the operator discount for a workspace. Clearing (null)
+   * restores list pricing. The agreed-charge snapshot on a USD-terms
+   * subscription is updated in the same transaction so FUTURE charges use
+   * the new price; already-recorded payments/attempts are never rewritten,
+   * and grandfathered KES subscriptions keep their consented KES amount.
+   * Returns false when the organization does not exist.
+   */
+  setOrganizationDiscountPercent(organizationId: number, percent: number | null): boolean {
+    if (percent !== null && (!Number.isSafeInteger(percent) || percent < 1 || percent > 90)) {
+      throw new Error("Discount percent must be an integer between 1 and 90, or null to clear");
+    }
+    return this.db.transaction(() => {
+      const org = this.db.prepare("SELECT id FROM organizations WHERE id = ?").get(organizationId) as { id: number } | undefined;
+      if (!org) return false;
+      this.db.prepare("UPDATE organizations SET plan_discount_percent = ? WHERE id = ?").run(percent, organizationId);
+      if (percent === null) {
+        this.db.prepare(`UPDATE billing_subscriptions SET monthly_amount_minor = NULL, monthly_currency = NULL,
+          updated_at = datetime('now') WHERE organization_id = ? AND consent_version LIKE 'usd155-%'`)
+          .run(organizationId);
+      } else {
+        const discounted = discountedMonthlyAmountMinor(SUBSCRIPTION_PLAN.monthlyPriceMinor, percent);
+        this.db.prepare(`UPDATE billing_subscriptions SET monthly_amount_minor = ?, monthly_currency = ?,
+          updated_at = datetime('now') WHERE organization_id = ? AND consent_version LIKE 'usd155-%'`)
+          .run(discounted, SUBSCRIPTION_PLAN.currency, organizationId);
+      }
+      return true;
+    })();
+  }
+
   /** Create a non-entitled billing row for a new/legacy organization. */
   ensure(organizationId: number): BillingSubscription {
     if (!Number.isSafeInteger(organizationId) || organizationId < 1) throw new Error("Invalid organization ID");
@@ -129,6 +175,15 @@ export class BillingRepository {
     consentVersion: string;
     consentedAt: string;
     expiresAt: string;
+    /**
+     * Agreed MONTHLY charge snapshot from consent time (e.g. after an
+     * operator discount). Persisted on the attempt so verification and the
+     * subscription snapshot charge exactly what was consented, even if the
+     * operator later changes the discount. Omit on legacy paths: the amount
+     * then derives from consent_version as before.
+     */
+    monthlyAmountMinor?: number | null;
+    monthlyCurrency?: string | null;
   }): BillingCheckoutAttempt {
     const email = input.billingEmail.trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("A valid billing email is required");
@@ -137,7 +192,10 @@ export class BillingRepository {
     // recorded: new usd155-* consents record the current USD plan price, while
     // grandfathered kes7500-*/kes20000-* consents keep their KES amounts.
     const terms = monthlyChargeForTerms(input.consentVersion);
-    const amount = input.purpose === "card_setup" ? cardVerificationMinor(terms.currency) : terms.amountMinor;
+    const agreed = Number.isSafeInteger(input.monthlyAmountMinor) && (input.monthlyCurrency === "USD" || input.monthlyCurrency === "KES")
+      ? { amountMinor: input.monthlyAmountMinor as number, currency: input.monthlyCurrency as typeof terms.currency }
+      : null;
+    const amount = input.purpose === "card_setup" ? cardVerificationMinor(terms.currency) : (agreed?.amountMinor ?? terms.amountMinor);
     const result = this.db.transaction(() => {
       const subscription = this.get(input.organizationId);
       if (!subscription) throw new Error("Billing record not found");
@@ -160,10 +218,10 @@ export class BillingRepository {
         .get(input.organizationId, input.purpose, consentedAt);
       if (activeAttempt) throw new Error("A checkout for this billing action is already in progress");
       this.db.prepare(`INSERT INTO billing_checkout_attempts
-        (organization_id, provider, provider_reference, purpose, billing_email, consent_version, consented_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        (organization_id, provider, provider_reference, purpose, billing_email, consent_version, consented_at, expires_at, monthly_amount_minor, monthly_currency)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(input.organizationId, input.provider, input.reference, input.purpose, email,
-          input.consentVersion.slice(0, 80), consentedAt, expiresAt);
+          input.consentVersion.slice(0, 80), consentedAt, expiresAt, agreed?.amountMinor ?? null, agreed?.currency ?? null);
       this.db.prepare(`INSERT INTO billing_payments
         (organization_id, provider, provider_reference, idempotency_key, kind, amount_minor, currency, status)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`)
@@ -226,10 +284,13 @@ export class BillingRepository {
         provider = ?, provider_customer_ref = ?, provider_authorization_ciphertext = ?,
         card_auth_reusable = 1, card_brand = ?, card_last4 = ?, card_verified_at = ?,
         billing_email = ?, trial_started_at = ?, trial_ends_at = ?, last_failure_code = NULL,
+        monthly_amount_minor = COALESCE(?, monthly_amount_minor),
+        monthly_currency = COALESCE(?, monthly_currency),
         updated_at = datetime('now') WHERE organization_id = ?`)
         .run(startTrial ? 1 : 0, input.provider, input.customerReference, input.encryptedAuthorization,
           input.cardBrand?.slice(0, 40) ?? null, input.cardLast4 && /^\d{4}$/.test(input.cardLast4) ? input.cardLast4 : null,
-          paidAt, attempt.billing_email, startedAt, trialEnd, attempt.organization_id);
+          paidAt, attempt.billing_email, startedAt, trialEnd,
+          attempt.monthly_amount_minor ?? null, attempt.monthly_currency ?? null, attempt.organization_id);
       this.db.prepare(`UPDATE billing_checkout_attempts SET status = 'refund_required', updated_at = datetime('now')
         WHERE id = ?`).run(attempt.id);
       const verificationLabel = cardVerificationLabel(monthlyChargeForTerms(attempt.consent_version).currency);
@@ -433,8 +494,14 @@ export class BillingRepository {
       if (!Number.isFinite(dueAt) || dueAt < Date.parse(periodStart)) return null;
       // Recurring charges are terms-bound: grandfathered kes7500-*/kes20000-*
       // consent keeps its KES amount and currency; usd155-* consent renews in
-      // USD at the current plan price. Unknown consent fails closed.
-      const terms = monthlyChargeForTerms(sub.consent_version ?? "");
+      // USD at the current plan price. Unknown consent fails closed. A
+      // subscription-level agreed-charge snapshot (operator discount baked
+      // in at consent) wins over the terms-derived list price.
+      const snapshot = Number.isSafeInteger(sub.monthly_amount_minor)
+        && (sub.monthly_currency === "USD" || sub.monthly_currency === "KES")
+        ? { amountMinor: sub.monthly_amount_minor as number, currency: sub.monthly_currency as "USD" | "KES" }
+        : null;
+      const terms = snapshot ?? monthlyChargeForTerms(sub.consent_version ?? "");
       const idempotencyKey = `renewal:${input.organizationId}:${periodStart}`;
       const existing = this.db.prepare("SELECT provider_reference, status FROM billing_payments WHERE provider = ? AND idempotency_key = ?")
         .get(sub.provider, idempotencyKey) as { provider_reference: string; status: string } | undefined;
@@ -656,9 +723,11 @@ export class BillingRepository {
            SET status = ?, provider = ?, current_period_start = ?, current_period_end = ?,
                current_period_verified = 1, last_payment_status = 'paid',
                last_payment_reference = ?, last_failure_code = NULL,
+               monthly_amount_minor = ?, monthly_currency = ?,
                updated_at = datetime('now')
          WHERE organization_id = ?
-      `).run(state, input.provider, effectiveStartIso, new Date(end).toISOString(), input.providerReference, input.organizationId);
+      `).run(state, input.provider, effectiveStartIso, new Date(end).toISOString(), input.providerReference,
+        input.amountMinor, input.currency, input.organizationId);
       if (input.completeCheckoutAttempt) {
         this.markCheckoutCompleted(input.provider, input.providerReference);
       }

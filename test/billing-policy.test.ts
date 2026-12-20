@@ -26,6 +26,8 @@ function subscription(patch: Partial<BillingSubscription> = {}): BillingSubscrip
     cancel_at_period_end: false,
     cancelled_at: null,
     consent_version: null,
+    monthly_amount_minor: null,
+    monthly_currency: null,
     consented_at: null,
     last_payment_status: null,
     last_payment_reference: null,

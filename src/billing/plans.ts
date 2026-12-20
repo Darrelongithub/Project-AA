@@ -106,6 +106,30 @@ export type MonthlyTermsCharge = { amountMinor: number; currency: MonthlyTermsCu
  * Unknown versions fail closed (throw) so a stray/legacy string can never be
  * silently repriced or charged in the wrong currency.
  */
+/**
+ * Operator-granted discount on the current USD plan price.
+ *
+ * `discountPercent` is the installation operator's per-workspace setting
+ * (stored on the organization row; null/0 = no discount). Only integer
+ * percents 1–90 have any effect — anything else (including values read back
+ * from a legacy/corrupt row) discounts nothing, so a bad value can never
+ * widen a discount. Grandfathered KES terms are never discounted: the
+ * discount applies exclusively to the current USD-denominated terms, whose
+ * persisted consent already binds amount+currency per workspace (see the
+ * monthly amount snapshot on billing_subscriptions/checkout attempts).
+ */
+export function discountedMonthlyAmountMinor(listMinor: number, discountPercent: number | null | undefined): number {
+  if (!Number.isSafeInteger(discountPercent) || (discountPercent as number) <= 0) return listMinor;
+  const percent = Math.min(90, discountPercent as number);
+  return Math.max(1, Math.round((listMinor * (100 - percent)) / 100));
+}
+
+export function monthlyChargeWithDiscount(termsVersion: string, discountPercent: number | null | undefined): MonthlyTermsCharge {
+  const base = monthlyChargeForTerms(termsVersion);
+  if (base.currency !== SUBSCRIPTION_PLAN.currency) return base;
+  return { amountMinor: discountedMonthlyAmountMinor(base.amountMinor, discountPercent), currency: base.currency };
+}
+
 export function monthlyChargeForTerms(termsVersion: string): MonthlyTermsCharge {
   if ((LEGACY_BILLING_TERMS_VERSIONS as readonly string[]).includes(termsVersion)) {
     return { amountMinor: LEGACY_MONTHLY_PRICE_MINOR, currency: "KES" };

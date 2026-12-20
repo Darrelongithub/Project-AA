@@ -125,7 +125,26 @@ Remaining gate items belong to the owner; this PR performs none of them.
   international card charges are also 3.8%. No fee is computed or recorded by
   this codebase.
 
-## 5. What this PR does NOT do
+## 5. Operator discounts & pre-trial browsing (2026-12-20)
+
+- **Pre-trial browsing:** a workspace that has never started a trial
+  (`card_required`, no trial timestamp) may look around its own workspace
+  read-only under billing enforcement — the 7-day trial clock still starts
+  only at card verification, writes and `/api/*` stay gated, and processing
+  still requires full access. The billing page offers the explicit choice
+  ("Continue browsing" vs add-card-to-start). Trial-expired and
+  payment-failed workspaces remain locked to billing recovery.
+- **Operator discounts:** a platform admin can set a whole-percent discount
+  (1–90%) on a workspace's USD plan price from the platform console
+  (`organizations.plan_discount_percent`). The agreed charge is snapshotted
+  onto the checkout attempt/subscription at consent
+  (`monthly_amount_minor`/`monthly_currency`), so verification and renewals
+  charge exactly what was consented; changing/clearing the discount updates
+  the snapshot for future USD charges only. Grandfathered KES terms are
+  never discounted or repriced, and the platform console shows each
+  workspace's effective charge plus month-to-date processed-email usage.
+
+## 6. What this PR does NOT do
 
 - No live Paystack calls, no Paystack dashboard/account actions, no secrets.
 - No enablement flag flips; `BILLING_ENFORCEMENT` and AI top-up flags untouched.

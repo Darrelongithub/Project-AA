@@ -2504,6 +2504,33 @@ export function createApp(deps: WebDeps): Express {
     return res.redirect(`/platform?msg=${encodeURIComponent(`${organization.name} is active again.`)}`);
   });
 
+  // Operator discount on the current USD plan price. Setting one updates the
+  // agreed-charge snapshot on any USD-terms subscription in the same
+  // transaction, so FUTURE charges (renewals/recovery) use the discounted
+  // price; amounts already paid and in-flight checkout snapshots are never
+  // rewritten. An empty/0 percent clears the discount back to list price.
+  app.post("/platform/organizations/discount", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const id = Number(req.body.organization_id);
+    const organization = Number.isSafeInteger(id) ? repo.getOrganization(id) : undefined;
+    if (!organization) return res.status(404).send(platformView(req, "Unknown institution."));
+    const raw = String(req.body.discount_percent ?? "").trim();
+    let percent: number | null = null;
+    if (raw !== "" && raw !== "0") {
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 90) {
+        return res.status(400).send(platformView(req, "Discount must be a whole percent between 1 and 90 (or empty to remove it)."));
+      }
+      percent = parsed;
+    }
+    new BillingRepository(repo.db).setOrganizationDiscountPercent(id, percent);
+    repo.audit(null, req.staff!.username, percent === null ? "platform_discount_removed" : "platform_discount_set",
+      `${organization.name} (#${id})${percent === null ? "" : `: ${percent}% off the USD plan price`}`);
+    const msg = percent === null
+      ? `Discount removed for ${organization.name} — future charges return to list price.`
+      : `${percent}% operator discount set for ${organization.name} — future charges use the discounted price.`;
+    return res.redirect(`/platform?msg=${encodeURIComponent(msg)}#institutions`);
+  });
+
   app.post("/platform/admins/grant", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
     const username = normalizeUsername(String(req.body.username ?? ""));
     const member = username ? repo.getStaffByUsername(username) : undefined;

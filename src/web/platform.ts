@@ -16,6 +16,7 @@ import type { StaffUser } from "../types";
 import { layout, fmtDate, type Theme } from "./views";
 import { platformUsagePanel } from "./platform-usage";
 import { billingEnforcementMode } from "../billing/policy";
+import { PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, minorAmountLabel } from "../billing/plans";
 
 const esc = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -77,6 +78,17 @@ export function platformPage(opts: PlatformPageOptions): string {
     const billingTone = ["active", "trialing"].includes(org.billingStatus) ? "b-green"
       : ["payment_failed", "expired"].includes(org.billingStatus) ? "b-red"
         : org.billingStatus === "cancel_at_period_end" ? "b-orange" : "b-gray";
+    const chargeLabel = org.agreedAmountMinor !== null && org.agreedCurrency
+      ? `${minorAmountLabel(org.agreedCurrency, org.agreedAmountMinor)} / month`
+      : PLAN_PRICE_MONTHLY_LABEL;
+    const discountBadge = org.planDiscountPercent
+      ? ` <span class="badge b-purple">−${org.planDiscountPercent}% operator discount</span>`
+      : "";
+    const usageLimit = SUBSCRIPTION_PLAN.limits.monthlyCases;
+    const usageBadge = org.processedThisMonth >= usageLimit
+      ? ` <span class="badge b-red">limit reached</span>`
+      : org.processedThisMonth >= Math.ceil(usageLimit * 0.8)
+        ? ` <span class="badge b-orange">80% warning</span>` : "";
     return `<tr${suspended ? ' style="opacity:.72"' : ""}>
       <td>
         <b>${esc(org.name)}</b><br>
@@ -88,6 +100,8 @@ export function platformPage(opts: PlatformPageOptions): string {
       <td class="small">${esc(relative(org.lastEmailAt))}<br><span class="muted mono">${esc(org.inboundAddress || "no inbound address")}</span></td>
       <td>${badge(org.billingStatus.replaceAll("_", " "), billingTone)}<br>
         <span class="small muted">${org.periodEnd ? `paid to ${esc(fmtDate(org.periodEnd))}` : org.trialEndsAt ? `trial ends ${esc(fmtDate(org.trialEndsAt))}` : "—"}</span>
+        <br><span class="small">${esc(chargeLabel)}${discountBadge}</span>
+        <br><span class="small muted">Processed this month: ${org.processedThisMonth} / ${usageLimit}${usageBadge}</span>
         ${org.lastFailureCode ? `<br><span class="small" style="color:var(--danger,#b42318)">${esc(org.lastFailureCode)}</span>` : ""}
       </td>
       <td class="small">
@@ -95,6 +109,8 @@ export function platformPage(opts: PlatformPageOptions): string {
       ? `<form method="post" action="/platform/organizations/reactivate" class="inline">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><button class="btn ghost" type="submit">Reactivate</button></form>`
       : `<form method="post" action="/platform/organizations/suspend" class="inline" onsubmit="return confirm('Suspend ${esc(org.name)}? Its staff will be signed out of the product immediately. Data is kept.')">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="text" name="reason" placeholder="Reason" maxlength="200" style="width:110px"><button class="btn ghost danger" type="submit">Suspend</button></form>`}
         <form method="post" action="/platform/reset-code" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><button class="btn ghost" type="submit">Admin reset code</button></form>
+        <form method="post" action="/platform/organizations/discount" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="number" name="discount_percent" placeholder="Discount %" min="1" max="90" step="1" aria-label="Discount percent for ${esc(org.name)}" style="width:92px"><button class="btn ghost" type="submit">Set discount</button></form>
+        ${org.planDiscountPercent ? `<form method="post" action="/platform/organizations/discount" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="hidden" name="discount_percent" value=""><button class="btn ghost" type="submit">Remove discount</button></form>` : ""}
       </td>
     </tr>`;
   }).join("");
@@ -116,7 +132,7 @@ export function platformPage(opts: PlatformPageOptions): string {
     </div>` : ""}
 
     ${platformUsagePanel(repo.db)}
-    <section class="card nopad">
+    <section class="card nopad" id="institutions">
       <div class="card-head"><h2>Institutions</h2><span class="muted small">${organizations.length} registered</span></div>
       <div style="overflow-x:auto">
         <table>
