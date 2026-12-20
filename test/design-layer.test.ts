@@ -134,6 +134,28 @@ describe("desktop design layer", () => {
     expect(DESIGN_CSS).toContain("::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }");
   });
 
+  it("keeps gauge rings inside their tiles at any width (no clipped captions)", () => {
+    const html = loggedInLayout();
+    // The ring box must match the SVG viewBox ratio and never exceed the tile:
+    // a fixed 180x150 box clipped the 153px-tall render and the caption text.
+    expect(html).toContain("aspect-ratio: 200 / 170");
+    expect(html).toContain("width: min(180px, 100%)");
+    expect(html).not.toContain("width: 180px; height: 150px");
+  });
+
+  it("collapses the templates editor/preview split on narrow screens", () => {
+    const html = loggedInLayout();
+    expect(html).toContain(".tpl-split { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr); gap: 22px; }");
+    expect(html).toContain("@media (max-width: 900px) { .tpl-split { grid-template-columns: 1fr; } }");
+  });
+
+  it("stacks form fields full-width on small screens instead of clipping them", () => {
+    expect(DESIGN_CSS).toContain("@media (max-width: 700px) {");
+    expect(DESIGN_CSS).toContain(".formrow > div { min-width: 0; flex-basis: 100% !important; }");
+    expect(DESIGN_CSS).toContain(".field { min-width: 0 !important; }");
+    expect(DESIGN_CSS).toContain("input, select, textarea { min-width: 0; }");
+  });
+
   it("does not remove accessible navigation descriptions from screen-reader text", () => {
     const html = loggedInLayout();
     expect(html).toContain("Review matters in progress");

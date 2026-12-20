@@ -461,6 +461,8 @@ h2 .small { font-family: var(--font-body); font-weight: 600; text-transform: non
 .cols3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 28px; align-items: start; }
 @media (max-width: 1000px) { .cols3 { grid-template-columns: 1fr; } }
 @media (max-width: 1000px) { .cols, .cols.wide { grid-template-columns: 1fr; } }
+.tpl-split { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr); gap: 22px; }
+@media (max-width: 900px) { .tpl-split { grid-template-columns: 1fr; } }
 
 /* Key|value rows: the quiet replacement for stat-card grids. */
 .kv { display: grid; gap: 0; font-size: 13.5px; }
@@ -576,8 +578,8 @@ input[type="checkbox"] { width: auto; }
   transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
 }
 .gauge:hover { transform: translateY(-2px); border-color: var(--plum-outline); box-shadow: var(--sh2); text-decoration: none; }
-.g-ring { position: relative; display: inline-flex; width: 180px; height: 150px; }
-.g-ring .gsvg { display:block; width:100%; height:auto; overflow:visible; }
+.g-ring { position: relative; display: block; width: min(180px, 100%); margin-inline: auto; aspect-ratio: 200 / 170; }
+.g-ring .gsvg { display:block; width:100%; height:100%; overflow:visible; }
 .gauge .g-l { font-size: 12px; font-weight: 700; letter-spacing: .02em; color: var(--ink2); margin-top: 0; }
 .gauge .g-c { font-size: 11px; color: var(--ink3); }
 .gauge.g-purple .g-l { color: var(--plum-mid); }
@@ -1562,6 +1564,9 @@ export function layout(opts: {
   /** DEMO: organizations the signed-in admin can switch between. */
   organizations?: Array<{ id: number; name: string }>;
   activeOrganizationId?: number;
+  /** False while viewing another organization: AI usage is scoped to the
+   *  account's own organization, so nav and the command palette omit it. */
+  aiUsageAvailable?: boolean;
   /** Persistent, non-dismissable operating warning shown above every page. */
   notice?: string;
 }): string {
@@ -1591,7 +1596,7 @@ export function layout(opts: {
         { label: "Configuration", hint: "workspace setup", href: "/config", keys: "courses requirements gmail templates intakes" },
         { label: "Security Console", hint: "security", href: "/admin/security", keys: "security audit logins sessions errors pipeline provenance tampering gmail gemini health" },
         { label: "Settings", hint: "workspace preferences", href: "/settings", keys: "settings automation targets retention" },
-        { label: "AI usage", hint: "credits, provider budgets and task history", href: "/ai-usage", keys: "AI usage credits tokens provider budgets metering costs queue" },
+        ...(opts.aiUsageAvailable === false ? [] : [{ label: "AI usage", hint: "credits, provider budgets and task history", href: "/ai-usage", keys: "AI usage credits tokens provider budgets metering costs queue" }]),
         { label: "AI workflow drafts", hint: "versioned proposals and local preview", href: "/ai-workflows", keys: "AI workflows draft proposal rules preview versioning" }
       );
     }
@@ -1620,7 +1625,7 @@ export function layout(opts: {
       ...(role === "admin"
         ? [
             { href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" },
-            { href: "/ai-usage", label: "AI usage", active: "ai-usage", description: "Credits, provider budgets and task history" },
+            ...(opts.aiUsageAvailable === false ? [] : [{ href: "/ai-usage", label: "AI usage", active: "ai-usage", description: "Credits, provider budgets and task history" }]),
             { href: "/ai-workflows", label: "AI workflow drafts", active: "ai-workflows", description: "Versioned proposals with local preview" },
             { href: "/onboarding", label: "Getting Started", active: "onboarding", description: "Seven-step setup and readiness" },
           ]

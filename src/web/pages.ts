@@ -105,6 +105,11 @@ function deliveryNotice(c: Ctx): string | undefined {
 }
 
 function head(c: Ctx, title: string, active: string, content: string): string {
+  // AI usage/credits are scoped to the account's own organization: while a
+  // platform admin is viewing another organization the /ai-usage route
+  // refuses, so the sidebar must not keep advertising it.
+  const homeOrganizationId = c.user.can_switch_org ? c.repo.getStaff(c.user.id)?.organization_id : undefined;
+  const aiUsageAvailable = !(homeOrganizationId !== undefined && (c.user.organization_id ?? 1) !== homeOrganizationId);
   return layout({
     title, content, user: c.user, unread: c.unread, active, csrf: c.csrf, theme: c.theme,
     institution: c.institution, brand: c.brand, notice: deliveryNotice(c),
@@ -112,6 +117,7 @@ function head(c: Ctx, title: string, active: string, content: string): string {
     // actually run an generic-module profile.
     organizations: c.user.role === "admin" && c.user.can_switch_org ? c.repo.listOrganizations().map((o) => ({ id: o.id, name: organizationName(c.repo, o.id) })) : undefined,
     activeOrganizationId: c.user.organization_id ?? 1,
+    aiUsageAvailable,
   });
 }
 
@@ -1973,6 +1979,19 @@ ${msgs}`);
 
 
 // ── AI usage & spending safeguards ─────────────────────────────────────────
+
+/** Shown instead of a bare 403 when AI usage is requested outside the account's own organization (switched viewing context, or a demo account). */
+export function aiUsageUnavailablePage(c: Ctx): string {
+  return head(c, "AI usage", "ai-usage", `
+<h1>AI usage &amp; credits</h1>
+<div class="sub">Credits and usage are scoped to your own organization.</div>
+<section class="card">
+  <h2>Available only in your own organization</h2>
+  <p class="small">This page shows prepaid AI credits, provider budgets and task history for your home organization only, so it cannot be shown while you are viewing another organization — or from a demo account. No other workspace's figures have been exposed.</p>
+  <p class="small">Use the organization switcher in the sidebar to return to your own organization, then open <b>AI usage</b> again.</p>
+  <p style="margin-top:14px"><a class="btn" href="/">Return to your workspace</a></p>
+</section>`);
+}
 
 export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
   const number = (value: number) => new Intl.NumberFormat("en-KE", { maximumFractionDigits: 0 }).format(value);
@@ -4416,7 +4435,7 @@ ${templates.length === 0 ? `<section class="card" id="templates-empty">
     <p class="small muted" style="margin-top:6px"><b>Who sends this:</b> ${esc(usage)}</p>
     ${unknown.length ? `<div class="flash err" style="position:static;margin:10px 0">Unknown placeholder${unknown.length === 1 ? "" : "s"} in this template: ${unknown.map(esc).join(", ")} — contacts will see it as literal text.</div>` : ""}
     ${partialProblems.length ? `<div class="flash err" style="position:static;margin:10px 0">Invalid partial include${partialProblems.length === 1 ? "" : "s"}: ${partialProblems.map(esc).join(", ")} — preview is disabled and the template must be corrected before it can be saved.</div>` : ""}
-    <div style="display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:22px">
+    <div class="tpl-split">
       <div>${editor}</div>
       <div>
         <h3 style="margin:0 0 6px;font-size:13px">Preview (sample contact)</h3>

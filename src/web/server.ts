@@ -37,7 +37,7 @@ import { getPlanUsage, enforcePlanLimits, assertPlanCapacity, assertMailboxConne
 
 import {
   accountPage, applicantsPage, casePage, composePage, composeWindowPage, configPage, dashboardPage, loginPage, mailPage, mailThreadPage, resetPasswordPage, setupPage,
-  replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage, onboardingPage, aiUsagePage, aiWorkflowPage,
+  replayPage, securityConsolePage, settingsPage, staffPage, templatesPage, intakeTestPage, onboardingPage, aiUsagePage, aiUsageUnavailablePage, aiWorkflowPage,
 } from "./pages";
 import { registerPage } from "./register-page";
 import { buildOnboardingChecklist, chooseWebForm, markTemplatesReviewed, recordSampleQueue, templateReviewDigest } from "../onboarding/progress";
@@ -2585,7 +2585,9 @@ export function createApp(deps: WebDeps): Express {
   app.get("/ai-usage", requireLogin, requireRole("admin"), (req, res) => {
     setNoStore(res);
     const orgId = req.staff!.organization_id;
-    if (!orgId || req.staff!.demo || repo.getStaff(req.staff!.id)?.organization_id !== orgId) return res.sendStatus(403);
+    if (!orgId || req.staff!.demo || repo.getStaff(req.staff!.id)?.organization_id !== orgId) {
+      return res.status(403).send(aiUsageUnavailablePage(c(req)));
+    }
     const runtime = ctx.adapters.aiRuntime;
     const balance = runtime?.credits.balance(orgId) ?? {
       currency: "XXX", available: 0, reserved: 0, used: 0, includedRemaining: 0, purchasedRemaining: 0,

@@ -100,6 +100,15 @@ th { font-size: 12px; font-weight: 600; }
 .workspacebar .kbd { background: var(--card2); border-color: var(--line); color: var(--muted); }
 @media (max-width: 700px) { .sidebar .head-in { overflow: visible; height: auto; } .sitehead.sidebar { overflow: visible; } .sidebar .head-nav { overflow-x: auto; overflow-y: visible; flex-direction: row; } .sidebar-footer { display: flex; } }
 
+/* ── Small screens: fields stack full-width instead of clipping ───────── */
+@media (max-width: 700px) {
+  .workspace.preferences > .wrap { padding: 20px 16px 64px; }
+  .workspace.preferences .card, .workspace.preferences .case-main > .card, .workspace.preferences .case-side .card { padding: 18px 16px; }
+  .formrow > div { min-width: 0; flex-basis: 100% !important; }
+  .field { min-width: 0 !important; }
+  input, select, textarea { min-width: 0; }
+}
+
 /* ── Surfaces: flat, hairline, no lift on hover ───────────────────────── */
 .card, .card-v3, .case-head, .stepper-band, .emailcard { border-radius: var(--radius-lg); box-shadow: none; border-color: var(--line); }
 .workspace.preferences .card, .workspace.preferences .case-main > .card, .workspace.preferences .case-side .card { padding: 22px 24px; margin-bottom: 20px; border-radius: var(--radius-lg); }
