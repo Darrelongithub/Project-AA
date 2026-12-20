@@ -26,6 +26,7 @@ import { organizationName, organizationSender, emailBanner } from "../branding";
 import { BillingRepository } from "../db/billing";
 import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { deliverWithLedger } from "../delivery/ledger";
+import { isAutomationPaused } from "../ops/automation-controls";
 
 const nowIso = () => new Date().toISOString();
 
@@ -51,6 +52,10 @@ export async function runFollowUpSweep(repo: Repo, ctx: PipelineContext): Promis
     // workspace is active again.
     if (repo.isOrganizationSuspended(organizationId)) {
       log(`followups: ${a.ref_number} skipped — organization #${organizationId} is suspended`, "warn");
+      continue;
+    }
+    if (isAutomationPaused(repo, organizationId)) {
+      log(`followups: ${a.ref_number} paused — automation is paused for organization #${organizationId}`, "warn");
       continue;
     }
     // The reminder ladder is the ORGANIZATION's own cadence: one customer

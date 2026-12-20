@@ -292,12 +292,39 @@ async function main(): Promise<void> {
 
   // Follow-up ladder sweep every 2 minutes (v3 feature 13).
   const { runFollowUpSweep } = await import("../followups");
+  const { ArsRepo } = await import("../db/ars-repo");
+  const {
+    runScheduledEmailSweep, runAutomatedFollowupSweep, runBulkCampaignSweep,
+    runStaleMailboxMonitorSweep, runJobQueueSweep,
+  } = await import("../sweeps/ars-sweeps");
+  const arsRepo = new ArsRepo(repo);
   if (!restoreDrill) {
     setInterval(() => {
       runFollowUpSweep(repo, ctx).catch((e) =>
         log(`followup sweep failed: ${logField((e as Error).message)}`, "error")
       );
     }, 2 * 60_000);
+
+    const arsSendSweep = onceAtATime(async () => {
+      await runScheduledEmailSweep(repo, arsRepo, ctx);
+      await runBulkCampaignSweep(repo, arsRepo, ctx);
+      await runJobQueueSweep(repo, arsRepo);
+    });
+    setInterval(() => {
+      arsSendSweep().catch((e) => log(`ARS send sweep failed: ${logField((e as Error).message)}`, "error"));
+    }, 60_000);
+
+    const arsFollowupSweep = onceAtATime(async () => {
+      await runAutomatedFollowupSweep(repo, arsRepo, ctx);
+    });
+    setInterval(() => {
+      arsFollowupSweep().catch((e) => log(`ARS followup sweep failed: ${logField((e as Error).message)}`, "error"));
+    }, 5 * 60_000);
+
+    setInterval(() => {
+      try { runStaleMailboxMonitorSweep(repo, 24 * 60); }
+      catch (e) { log(`stale mailbox monitor failed: ${logField((e as Error).message)}`, "error"); }
+    }, 15 * 60_000);
   }
 
   // Paystack renewals and card-verification refunds are reconciled every minute.

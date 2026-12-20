@@ -1589,8 +1589,25 @@ export function layout(opts: {
     paletteLinks.push({ label: "Overview", hint: "home", href: "/", keys: "dashboard home overview" });
     paletteLinks.push({ label: "Cases", hint: "case progression", href: "/cases", keys: "intake applications pipeline levels received checked review completed" });
     paletteLinks.push({ label: "Queues", hint: "case queues", href: "/applicants", keys: "case queues cases review waiting documents human decision enquiries applicants" });
+    paletteLinks.push(
+      { label: "Scheduled Mail", hint: "scheduled & recurring sends", href: "/scheduled", keys: "scheduled recurring queue calendar ics drafts" },
+      { label: "Follow-ups", hint: "automated reminders", href: "/followups", keys: "followups reminders payment deadlines sequences" },
+      { label: "Contacts", hint: "directory & groups", href: "/contacts", keys: "contacts recipients groups csv import duplicates consent" },
+      { label: "Campaigns", hint: "bulk email", href: "/campaigns", keys: "bulk campaigns newsletters unsubscribe segment" },
+      { label: "Knowledge Base", hint: "docs, FAQs & gaps", href: "/knowledge", keys: "knowledge base documents faq upload versions gaps" },
+      { label: "Analytics", hint: "metrics & exports", href: "/analytics", keys: "analytics reports csv pdf response time performance" },
+      { label: "Departments", hint: "teams & shared inbox", href: "/departments", keys: "departments teams supervisor shared inbox" },
+      { label: "Routing Rules", hint: "categorisation & spam", href: "/routing", keys: "routing rules spam duplicate priority escalation" },
+      { label: "Workflows", hint: "visual automation builder", href: "/workflows", keys: "workflow builder automation trigger conditions" },
+      { label: "Optional Packs", hint: "opt-in comms module", href: "/education", keys: "optional pack extension communication module" },
+      { label: "System Status", hint: "pause, queue & rate limits", href: "/ops-status", keys: "status pause automation rate limits queue dead letter" },
+      { label: "Notifications", hint: "centre & widgets", href: "/notifications/centre", keys: "notifications alerts widgets dashboard preferences" },
+      { label: "Help & Support", hint: "guides & tickets", href: "/help", keys: "help guide support tickets" },
+    );
     if (opts.user.role === "admin") {
       paletteLinks.push(
+        { label: "Compliance & ODPC", hint: "retention, DSAR & incidents", href: "/compliance", keys: "compliance odpc dpa retention dsar erasure breach" },
+        { label: "Integrations & API", hint: "webhooks, keys & connectors", href: "/integrations", keys: "integrations webhooks api keys outlook drive whatsapp" },
         { label: "Getting Started", hint: "workspace onboarding checklist", href: "/onboarding", keys: "onboarding readiness setup checklist sample queue" },
         { label: "Staff Configuration", hint: "team", href: "/staff", keys: "staff team accounts performance courses ownership" },
         { label: "Configuration", hint: "workspace setup", href: "/config", keys: "courses requirements gmail templates intakes" },
@@ -1622,8 +1639,23 @@ export function layout(opts: {
       { href: "/applicants", label: "Queues", active: "applicants", description: "Work awaiting your attention" },
       { href: "/mail", label: "Mail", active: "mail", description: "Correspondence received" },
       { href: "/compose", label: "Compose", active: "compose", description: "Prepare a considered response" },
+      { href: "/scheduled", label: "Scheduled", active: "scheduled", description: "Queued and recurring emails" },
+      { href: "/followups", label: "Follow-ups", active: "followups", description: "Reminders and sequences" },
+      { href: "/contacts", label: "Contacts", active: "contacts", description: "Directory, groups and consent" },
+      { href: "/campaigns", label: "Campaigns", active: "campaigns", description: "Bulk communication and opt-outs" },
+      { href: "/knowledge", label: "Knowledge Base", active: "knowledge", description: "Policies, FAQs and gap log" },
+      { href: "/analytics", label: "Analytics", active: "analytics", description: "Reports, CSV and PDF exports" },
+      { href: "/departments", label: "Departments", active: "departments", description: "Teams and inbox routing" },
+      { href: "/routing", label: "Routing", active: "routing", description: "Rules, spam and duplicates" },
+      { href: "/workflows", label: "Workflows", active: "workflows", description: "No-code automation builder" },
+      { href: "/education", label: "Optional Packs", active: "education", description: "Opt-in communication pack" },
+      { href: "/ops-status", label: "System Status", active: "status", description: "Pause, limits and job queue" },
+      { href: "/notifications/centre", label: "Notifications", active: "notifications", description: "Alerts and dashboard widgets" },
+      { href: "/help", label: "Help", active: "help", description: "Guides and support tickets" },
       ...(role === "admin"
         ? [
+            { href: "/compliance", label: "Compliance", active: "compliance", description: "DPA, ODPC, DSAR and retention" },
+            { href: "/integrations", label: "Integrations", active: "integrations", description: "Webhooks, API keys and connectors" },
             { href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" },
             ...(opts.aiUsageAvailable === false ? [] : [{ href: "/ai-usage", label: "AI usage", active: "ai-usage", description: "Credits, provider budgets and task history" }]),
             { href: "/ai-workflows", label: "AI workflow drafts", active: "ai-workflows", description: "Versioned proposals with local preview" },
@@ -1646,7 +1678,11 @@ export function layout(opts: {
     ];
     const navIcons: Record<string, keyof typeof ICONS> = {
       "Overview": "grid", "Cases": "chart", "Queues": "inbox", "Mail": "archive",
-      "Compose": "send", "Billing": "card", "AI usage": "chart", "AI workflow drafts": "gear", "Getting Started": "grid", "Staff Configuration": "users", "Configuration": "gear",
+      "Compose": "send", "Scheduled": "send", "Follow-ups": "bell", "Contacts": "users",
+      "Campaigns": "flag", "Knowledge Base": "clip", "Analytics": "chart", "Departments": "users",
+      "Routing": "flag", "Workflows": "gear", "Education Pack": "clip", "System Status": "alert",
+      "Notifications": "bell", "Help": "search", "Compliance": "shield", "Integrations": "gear",
+      "Billing": "card", "AI usage": "chart", "AI workflow drafts": "gear", "Getting Started": "grid", "Staff Configuration": "users", "Configuration": "gear",
       "Templates": "clip", "Security Console": "shield", "Settings": "gear", "Account": "users",
       "Platform": "shield",
     };

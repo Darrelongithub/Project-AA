@@ -25,7 +25,7 @@ import {
   icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
 } from "./views";
 
-interface Ctx {
+export interface Ctx {
   repo: Repo;
   user: StaffUser;
   unread: number;
@@ -104,7 +104,7 @@ function deliveryNotice(c: Ctx): string | undefined {
   return `<b>Mail is not connected.</b> Automated replies are held as queued drafts and <b>not sent</b> — ${guidance}.`;
 }
 
-function head(c: Ctx, title: string, active: string, content: string): string {
+export function head(c: Ctx, title: string, active: string, content: string): string {
   // AI usage/credits are scoped to the account's own organization: while a
   // platform admin is viewing another organization the /ai-usage route
   // refuses, so the sidebar must not keep advertising it.
@@ -1805,6 +1805,11 @@ export function mailPage(
     backUrl: string;
     page?: number;
     hasMore?: boolean;
+    filters?: { category?: string; status?: string; priority?: string; departmentId?: string; assignedTo?: string; sender?: string; dateFrom?: string; dateTo?: string; hasAttachments?: boolean };
+    departments?: Array<{ id: number; name: string }>;
+    staffList?: Array<{ id: number; display_name: string }>;
+    categories?: Array<{ key: string; label: string }>;
+    savedViews?: Array<{ id: number; name: string; query_json: string; is_shared: number }>;
   }
 ): string {
   const folderDefs: Array<{ key: string; href: string; label: string; ic: string; count: number; unread?: boolean }> = [
@@ -1813,7 +1818,8 @@ export function mailPage(
     { key: "starred", href: "/mail?f=starred", label: "Starred", ic: "star-o", count: opts.counts.starred ?? 0 },
     { key: "important", href: "/mail?f=important", label: "Important", ic: "flag", count: opts.counts.important ?? 0 },
     { key: "sent", href: "/mail?f=sent", label: "Sent", ic: "send", count: opts.counts.sent ?? 0 },
-    { key: "all", href: "/mail?f=all", label: "All Mail", ic: "archive", count: opts.counts.all ?? 0 },
+    { key: "archive", href: "/mail?f=archive", label: "Archive", ic: "archive", count: opts.counts.archive ?? 0 },
+    { key: "all", href: "/mail?f=all", label: "All Mail", ic: "inbox", count: opts.counts.all ?? 0 },
     { key: "spam", href: "/mail?f=spam", label: "Spam", ic: "alert", count: opts.counts.spam ?? 0 },
     { key: "bin", href: "/mail?f=bin", label: "Bin", ic: "trash", count: opts.counts.bin ?? 0 },
   ];
@@ -1865,10 +1871,22 @@ export function mailPage(
     starred: "No starred conversations.",
     important: "Nothing marked important.",
     sent: "Nothing sent yet.",
+    archive: "No archived conversations.",
     all: "No mail yet — conversations appear here as they happen.",
     spam: "Spam is empty — that's how it should be.",
     bin: "Bin is empty.",
   };
+  const F = opts.filters ?? {};
+  const hasFilters = Boolean(F.category || F.status || F.priority || F.departmentId || F.assignedTo || F.sender || F.dateFrom || F.dateTo || F.hasAttachments);
+  const savedViewsHtml = (opts.savedViews ?? []).map((v) => {
+    let qs = "";
+    try {
+      const obj = JSON.parse(v.query_json || "{}") as Record<string, string>;
+      const sp = new URLSearchParams(Object.entries(obj).filter(([, val]) => val));
+      qs = sp.toString();
+    } catch { qs = ""; }
+    return `<span class="badge" style="display:inline-flex;align-items:center;gap:6px"><a href="/mail${qs ? `?${esc(qs)}` : ""}" style="color:inherit;text-decoration:none">${esc(v.name)}</a><form method="post" action="/mail/views/delete" style="display:inline;margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="id" value="${v.id}"><button type="submit" aria-label="Delete view" style="background:none;border:0;color:inherit;cursor:pointer;padding:0">×</button></form></span>`;
+  }).join(" ");
 
   return head(c, "Mail", "mail", `
 <div class="hero">
@@ -1887,11 +1905,46 @@ export function mailPage(
   </aside>
   <div class="mail-content" style="flex:1;min-width:0">
     <div class="card" style="padding:14px 20px;margin-bottom:16px">
-      <form method="get" action="/mail" class="formrow" style="align-items:end;margin:0">
+      <form method="get" action="/mail" class="formrow" style="align-items:end;margin:0;flex-wrap:wrap">
         ${opts.unreadOnly || opts.folder !== "inbox" ? `<input type="hidden" name="f" value="${activeKey}">` : ""}
-        <div style="flex:1"><input type="text" name="q" value="${esc(opts.q ?? "")}" placeholder="Search mail — subject, message, name, email or reference…"></div>
-        <div style="flex:0"><button class="btn">Search</button>${opts.q ? ` <a class="btn ghost" href="/mail?f=${activeKey}">Clear</a>` : ""}</div>
+        <div style="flex:2;min-width:190px"><input type="text" name="q" value="${esc(opts.q ?? "")}" placeholder="Search mail — subject, message, name, email or reference…"></div>
+        <div style="flex:0"><button class="btn">Search</button>${opts.q || hasFilters ? ` <a class="btn ghost" href="/mail?f=${activeKey}">Clear</a>` : ""}</div>
       </form>
+      <details${hasFilters ? " open" : ""} style="margin-top:10px">
+        <summary class="small muted" style="cursor:pointer">Filters &amp; saved views${hasFilters ? " (active)" : ""}</summary>
+        <form method="get" action="/mail" class="formrow" style="flex-wrap:wrap;gap:8px;margin-top:10px;align-items:end">
+          <input type="hidden" name="f" value="${activeKey}">
+          ${opts.q ? `<input type="hidden" name="q" value="${esc(opts.q)}">` : ""}
+          <div style="min-width:130px"><label class="small muted">Sender</label><input type="text" name="sender" value="${esc(F.sender ?? "")}" placeholder="sender@domain"></div>
+          <div style="min-width:120px"><label class="small muted">Category</label><select name="category"><option value="">Any</option>${(opts.categories ?? []).map((cat) => `<option value="${esc(cat.key)}"${F.category === cat.key ? " selected" : ""}>${esc(cat.label)}</option>`).join("")}</select></div>
+          <div style="min-width:120px"><label class="small muted">Status</label><select name="status"><option value="">Any</option>${["application_received","documents_received","documents_checked","awaiting_review","verification","completed"].map((st) => `<option value="${st}"${F.status === st ? " selected" : ""}>${esc(st.replace(/_/g, " "))}</option>`).join("")}</select></div>
+          <div style="min-width:100px"><label class="small muted">Priority</label><select name="priority"><option value="">Any</option><option value="normal"${F.priority === "normal" ? " selected" : ""}>Normal</option><option value="high"${F.priority === "high" ? " selected" : ""}>High</option></select></div>
+          <div style="min-width:130px"><label class="small muted">Department</label><select name="department_id"><option value="">Any</option>${(opts.departments ?? []).map((d) => `<option value="${d.id}"${F.departmentId === String(d.id) ? " selected" : ""}>${esc(d.name)}</option>`).join("")}</select></div>
+          <div style="min-width:125px"><label class="small muted">Assigned to</label><select name="assigned_to"><option value="">Any</option>${(opts.staffList ?? []).map((s) => `<option value="${s.id}"${F.assignedTo === String(s.id) ? " selected" : ""}>${esc(s.display_name)}</option>`).join("")}</select></div>
+          <div style="min-width:120px"><label class="small muted">From</label><input type="date" name="date_from" value="${esc(F.dateFrom ?? "")}"></div>
+          <div style="min-width:120px"><label class="small muted">To</label><input type="date" name="date_to" value="${esc(F.dateTo ?? "")}"></div>
+          <label class="small" style="display:flex;gap:4px;align-items:center"><input type="checkbox" name="has_attachments" value="1"${F.hasAttachments ? " checked" : ""}> Has attachments</label>
+          <button class="btn small">Apply filters</button>
+        </form>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+          <span class="small muted">Saved views:</span> ${savedViewsHtml || `<span class="small muted">none yet</span>`}
+          <form method="post" action="/mail/views/save" style="display:flex;gap:6px;margin-left:auto">
+            <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
+            <input type="hidden" name="f" value="${activeKey}">
+            <input type="hidden" name="q" value="${esc(opts.q ?? "")}">
+            <input type="hidden" name="category" value="${esc(F.category ?? "")}">
+            <input type="hidden" name="status" value="${esc(F.status ?? "")}">
+            <input type="hidden" name="priority" value="${esc(F.priority ?? "")}">
+            <input type="hidden" name="department_id" value="${esc(F.departmentId ?? "")}">
+            <input type="hidden" name="assigned_to" value="${esc(F.assignedTo ?? "")}">
+            <input type="hidden" name="sender" value="${esc(F.sender ?? "")}">
+            <input type="hidden" name="date_from" value="${esc(F.dateFrom ?? "")}">
+            <input type="hidden" name="date_to" value="${esc(F.dateTo ?? "")}">
+            <input type="text" name="name" placeholder="Save current view…" required maxlength="60" style="width:155px">
+            <button class="btn small ghost">Save view</button>
+          </form>
+        </div>
+      </details>
     </div>
     <div class="card nopad">
       ${rows ? `<table>
@@ -1910,7 +1963,7 @@ export function mailPage(
 /** One conversation, both directions, oldest first — with the gmail action bar. */
 export function mailThreadPage(
   c: Ctx,
-  opts: { applicant: ApplicantRow | null; emails: EmailRecord[]; tkey: string; labels: { starred: boolean; important: boolean; spam: boolean; bin: boolean }; backUrl: string }
+  opts: { applicant: ApplicantRow | null; emails: EmailRecord[]; tkey: string; labels: { starred: boolean; important: boolean; archived?: boolean; spam: boolean; bin: boolean }; backUrl: string }
 ): string {
   const a = opts.applicant;
   const prog = a && a.case_type_code ? c.repo.programmeByCode(a.case_type_code) : undefined;
@@ -1924,14 +1977,17 @@ export function mailThreadPage(
     </form>`;
   const L = opts.labels;
   const binOrSpam = L.bin || L.spam;
+  const senderEmail = (a?.email_address || opts.emails[0]?.from_addr || "").replace(/^.*<([^>]+)>.*$/, "$1").trim();
   const actionBar = `<div class="card" style="padding:12px 16px;margin-bottom:16px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
     <a class="btn small ghost" href="${esc(opts.backUrl)}">← Back</a>
     ${actionForm(L.starred ? "unstar" : "star", L.starred ? "Unstar" : "Star", L.starred ? "star" : "star-o")}
     ${actionForm(L.important ? "unimportant" : "important", L.important ? "Remove important" : "Mark important", "flag")}
     ${actionForm("unread", "Mark unread", "inbox", "/mail")}
+    ${L.archived ? actionForm("unarchive", "Move to Inbox", "inbox", "/mail?f=archive") : actionForm("archive", "Archive", "archive", "/mail")}
     ${L.spam ? actionForm("notspam", "Not spam", "alert") : actionForm("spam", "Report spam", "alert")}
     ${L.bin ? actionForm("restore", "Move back to Inbox", "archive", "/mail?f=bin") : actionForm("bin", "Move to Bin", "trash")}
-    ${binOrSpam ? `<span class="small muted" style="margin-left:auto">${L.bin ? "This conversation is in the Bin." : "This conversation is in Spam."}</span>` : ""}
+    ${senderEmail ? `<a class="btn small ghost" href="/mail/history?email=${encodeURIComponent(senderEmail)}">Sender history</a>` : ""}
+    ${binOrSpam ? `<span class="small muted" style="margin-left:auto">${L.bin ? "This conversation is in the Bin." : "This conversation is in Spam."}</span>` : L.archived ? `<span class="small muted" style="margin-left:auto">This conversation is archived.</span>` : ""}
   </div>`;
   const msgs = opts.emails.map((e) => {
     const out = e.direction === "out";
@@ -4706,6 +4762,7 @@ export function securityConsolePage(c: Ctx): string {
   const sessionRows = snapshot.activeSessions.map((row) => `<tr>
     <td><b>${esc(row.display_name)}</b><br><span class="muted small">@${esc(row.username)} · ${esc(row.role)}</span></td>
     <td>${esc(fmtDate(row.created_at))}</td><td>${esc(fmtDate(row.expires_at))}</td>
+    <td><form method="post" action="/admin/security/sessions/revoke" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="username" value="${esc(row.username)}"><button class="btn small ghost danger" type="submit">Sign out</button></form></td>
   </tr>`).join("");
   const runRows = snapshot.pipelineRuns.map((row) => `<tr>
     <td><a href="/case/${row.applicant_id}"><b>${esc(row.ref_number)}</b></a><br><span class="muted small">${esc(row.case_type_code ?? "Unprofiled case")}</span></td>
@@ -4785,8 +4842,8 @@ export function securityConsolePage(c: Ctx): string {
   </section>
 
   <section class="card nopad">
-    <div class="card-head"><h2>Active staff sessions</h2></div>
-    ${sessionRows ? `<div class="table-scroll"><table><tr><th>Member of staff</th><th>Started</th><th>Expires</th></tr>${sessionRows}</table></div>` : `<div class="empty"><p>No active staff sessions are recorded.</p></div>`}
+    <div class="card-head"><h2>Active staff sessions</h2><a class="small" href="/compliance">Compliance &amp; ODPC →</a></div>
+    ${sessionRows ? `<div class="table-scroll"><table><tr><th>Member of staff</th><th>Started</th><th>Expires</th><th>Action</th></tr>${sessionRows}</table></div>` : `<div class="empty"><p>No active staff sessions are recorded.</p></div>`}
     <p class="small muted" style="padding:0 24px 18px;margin:0">Session tokens and CSRF values are never displayed.</p>
   </section>
 

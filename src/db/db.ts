@@ -9,6 +9,7 @@ import {
   AI_SCHEMA_TABLES, AI_SCHEMA_INDEXES_AND_TRIGGERS,
   AI_RUNTIME_V2_TABLES, AI_RUNTIME_V2_ADDITIONS, AI_RUNTIME_V2_INDEXES,
 } from "./ai-schema";
+import { ARS_SCHEMA_TABLES, ARS_SCHEMA_INDEXES, ARS_ADDITIONS } from "./ars-schema";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS applicants (
@@ -1244,7 +1245,9 @@ function migrate(db: Database.Database): void {
   // created in the same forward-only transaction, after their tenant parents.
   db.exec(AI_SCHEMA_TABLES);
   db.exec(AI_RUNTIME_V2_TABLES);
+  db.exec(ARS_SCHEMA_TABLES);
   for (const [table, name, definition] of AI_RUNTIME_V2_ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
+  for (const [table, name, definition] of ARS_ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
   for (const [table, name, definition] of ADDITIONS) if (!columns(db, table).has(name)) db.exec(`ALTER TABLE "${table}" ADD COLUMN "${name}" ${definition}`);
   // SQLite requires constant defaults when adding a column to an existing
   // table. Fill legacy organization settings with a timestamp after adding the
@@ -1306,6 +1309,7 @@ function migrate(db: Database.Database): void {
   db.exec(SCHEMA_INDEXES);
   db.exec(AI_SCHEMA_INDEXES_AND_TRIGGERS);
   db.exec(AI_RUNTIME_V2_INDEXES);
+  db.exec(ARS_SCHEMA_INDEXES);
   db.exec("UPDATE emails SET organization_id = (SELECT COALESCE(organization_id,1) FROM applicants WHERE id = emails.applicant_id) WHERE applicant_id IS NOT NULL");
   // Older releases keyed the vision cache globally by file hash. Those entries
   // are un-attributable to a tenant and may contain extracted personal data, so
