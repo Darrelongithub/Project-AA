@@ -240,6 +240,42 @@ does not depend on the subscription sweep or on Paystack being configured.
 `npm run ai:credits -- sweep --apply` runs the same local maintenance;
 `npm run ai:credits -- resolve <file> --apply` records an operator decision.
 
+**Pilot/test grants.** `npm run ai:credits -- grant <file> --apply` records a
+controlled manual grant from a JSON file with `organizationId`,
+`approvedByStaffId` (an active platform administrator), `credits`, `currency`
+(must equal the configured AI credit currency), `reason`, `businessKey`
+(idempotency key) and optional `expiresAt`. The entry is a `manual` ledger
+grant with `amount_minor = 0` — no payment is claimed — and replaying the same
+business key with the same facts is a no-op; reusing it with different facts
+is refused. The grant is audited (`ai_pilot_credits_granted`). Credits never
+bypass the owner-approved deployment policy, provider data policies, trusted
+adapters, spend/rate budgets, or a workspace AI pause: the gateway re-checks
+all of them before any dispatch. Installation AI credentials likewise require
+working `SECRETS_ENCRYPTION_KEY` encryption (saves are refused without it, and
+legacy plaintext AI rows are never used), are filed under the single resolved
+platform-secret owner (the named `primary_organization_id` tenant), and a
+workspace's `ai_paused` switch is set from the platform console.
+
+**Workspace enablement (customer opt-in).** AI is disabled by default for
+every workspace. A home-workspace administrator enables it from AI usage
+(`/ai-usage`) only after accepting the current versioned extra-cost
+disclosure (`ai-extra-cost-v1` in `src/ai/workspace-ai.ts`): the server
+recomputes the disclosure SHA-256 and validates the version and explicit
+acceptance, then records actor and timestamp in organization settings and
+writes a `workspace_ai_cost_disclosure_accepted` audit row. Dispatch
+requires every gate open at once — customer-enabled with *current*
+acceptance, not operator-paused (`ai_paused`), not suspended — on top of
+the deployment policy, trusted provider, budget and prepaid-credit gates,
+for foreground and deferred-replay work alike. The platform Resume action
+only clears `ai_paused`; it cannot enable a customer-disabled workspace or
+substitute for a missing/stale acceptance. Credits cannot be bought for a
+disabled workspace (checkout eligibility uses the same gate). AI remains
+extra-cost only: `monthlyAiCalls` is 0, there is no automatic top-up and
+no automatic overage. The provider/data-sharing disclosure and consent are
+tracked separately and are **not** implemented by this acceptance — do not
+treat enablement as data-sharing consent. Verified in
+`test/workspace-ai-enablement.test.ts` (15 tests, counting fake providers).
+
 ## 7. Operator resolution (never inferred)
 
 Unknown provider costs and aged holds are resolved only by an explicit
@@ -342,3 +378,16 @@ the journal tables: they are the audit record. If a full schema rollback is ever
 required, restore from the pre-deployment backup after reconciling open holds and
 orders; document any credits granted during the window. No production migration
 has been run.
+
+**Keep live AI disabled across any rollback to a pre-PR-#73 binary.** Older
+binaries are unsafe for live AI in two ways this branch fixes: they will use
+legacy plaintext AI credential rows (no fail-closed refusal, no ciphertext-only
+requirement), and they do not enforce the workspace opt-in gate
+(`ai_enabled` + current extra-cost acceptance are ignored, so a
+customer-disabled workspace can dispatch if the deployment policy and
+credits allow). Therefore, before and during any rollback: keep the deployment
+AI policy disabled (no approved `AI_RUNTIME_POLICY_JSON` with `enabled: true`),
+save no provider credentials, and leave top-up sales off. Only re-enable live
+AI after returning to a binary containing the fail-closed credential handling
+and the workspace opt-in gate, and re-verifying every workspace's
+`ai_enabled`/acceptance settings and the operator `ai_paused` state.

@@ -14,6 +14,7 @@ import { GeminiProviderExecutor } from "../ai/providers/gemini";
 import { GroqProviderExecutor } from "../ai/providers/groq";
 import { providerPolicyApproved } from "../ai/provider-policy";
 import { GatewayVisionAdapter, makeGatewayCategoryLabeler } from "../ai/adapters";
+import { workspaceAiDispatchBlocked } from "../ai/workspace-ai";
 import type { SendResult } from "../ingestion/gmailClient";
 
 export { MockVisionAdapter };
@@ -133,14 +134,26 @@ export interface Adapters {
  *  (the platform console); environment variables never supply the API key.
  *  The task model comes from the approved deployment policy, not this secret. */
 export function resolveGeminiCredentials(repo?: Repo): { apiKey: string } | null {
-  const apiKey = repo?.getSecret("gemini_api_key", 1).trim() || "";
-  return apiKey ? { apiKey } : null;
+  if (!repo) return null;
+  try {
+    const apiKey = repo.getPlatformSecret("gemini_api_key").trim();
+    return apiKey ? { apiKey } : null;
+  } catch {
+    // P1: an undecryptable / wrong-key AI credential is never used. The
+    // platform console surfaces the stored state; dispatch stays disabled.
+    return null;
+  }
 }
 
 /** Platform-managed Groq credential; environment variables are never read. */
 export function resolveGroqCredentials(repo?: Repo): { apiKey: string } | null {
-  const apiKey = repo?.getSecret("groq_api_key", 1).trim() || "";
-  return apiKey ? { apiKey } : null;
+  if (!repo) return null;
+  try {
+    const apiKey = repo.getPlatformSecret("groq_api_key").trim();
+    return apiKey ? { apiKey } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo): Adapters {
@@ -159,7 +172,14 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
     db: repo.db,
     config: deployment,
     providers: providerRegistry,
-    isWorkspacePaused: (organizationId) => repo.isOrganizationSuspended(organizationId) || repo.getOrganizationSetting(organizationId, "ai_paused", "0") === "1",
+    // The gateway callback is the dispatch authority for foreground AND
+    // deferred-replay work: every workspace-level gate must be open —
+    // customer-enabled with current extra-cost acceptance, not
+    // operator-paused (`ai_paused`), not suspended. (src/ai/deferred.ts
+    // additionally uses `ai_paused` only as a claim-scheduling filter;
+    // replay still passes through gateway.run, so a customer-disabled
+    // workspace can never dispatch.)
+    isWorkspacePaused: (organizationId) => workspaceAiDispatchBlocked(repo, organizationId),
   }) : undefined;
   const canCall = (provider?: string): boolean => Boolean(aiRuntime && deployment.enabled && provider && providerRegistry.has(provider));
   const visionPolicy = deployment.policy.tasks.extract_unresolved_fields;

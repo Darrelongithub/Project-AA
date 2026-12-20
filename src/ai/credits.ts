@@ -690,8 +690,21 @@ export class AiCreditLedger {
           : input.creditsDelta === 0;
     if (!validSign || input.creditsAmount < 0 || !Number.isSafeInteger(input.creditsAmount)) throw new CreditLedgerError("Ledger entry does not match its declared semantics", "invalid_ledger_semantics");
     const actor = this.checkedActor(input.actor);
-    if (actor.kind === "staff" && !this.db.prepare("SELECT 1 FROM staff_users WHERE id=? AND organization_id=?").get(actor.staffId, input.organizationId)) {
-      throw new CreditLedgerError("Credit actor belongs to another workspace", "invalid_actor");
+    if (actor.kind === "staff") {
+      const staff = this.db.prepare(
+        `SELECT organization_id, role, active, demo, is_platform_admin FROM staff_users WHERE id=?`,
+      ).get(actor.staffId) as {
+        organization_id: number | null; role: string; active: number; demo: number; is_platform_admin: number;
+      } | undefined;
+      const sameWorkspace = staff?.organization_id === input.organizationId;
+      // A platform operator (active, non-demo platform admin) may attribute a
+      // cross-workspace operator action — e.g. a pilot grant — to themselves.
+      // Ordinary staff can never write into another workspace's ledger.
+      const platformOperator = staff?.is_platform_admin === 1 && staff.role === "admin"
+        && staff.active === 1 && staff.demo === 0;
+      if (!staff || (!sameWorkspace && !platformOperator)) {
+        throw new CreditLedgerError("Credit actor belongs to another workspace", "invalid_actor");
+      }
     }
     if (this.db.prepare("SELECT 1 FROM ai_credit_ledger WHERE organization_id=? AND currency<>? LIMIT 1").get(input.organizationId, input.currency)) {
       throw new CreditLedgerError("Workspace ledger currency cannot change", "currency_mismatch");

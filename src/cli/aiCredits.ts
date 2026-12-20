@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { loadConfig } from "../config";
 import { openDb } from "../db/db";
 import { usageHealth } from "../ops/credit-health";
-import { requireOperator, resolveCreditHold, runCreditSweep } from "../billing/credit-maintenance";
+import { grantPilotCredits, requireOperator, resolveCreditHold, runCreditSweep } from "../billing/credit-maintenance";
 import { topupContext } from "../billing/topup-checkout";
 import { pinCreditTerms } from "../billing/credit-terms";
 
@@ -23,6 +23,7 @@ async function main() {
     if (command === "sweep" && path === "--apply") return await runCreditSweep(db);
     if (!path || apply !== "--apply") throw new Error("explicit apply required");
     const input = JSON.parse(readFileSync(path, "utf8"));
+    if (command === "grant") return grantPilotCredits(db, input);
     if (command === "resolve") return { applied: resolveCreditHold(db, input) };
     if (command === "product") {
       const context = topupContext(db);

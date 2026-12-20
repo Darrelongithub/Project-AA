@@ -346,8 +346,13 @@ export class AiDeferredWorker {
 
   private blockedBeforeDispatch(organizationId: number): "ai_disabled" | "workspace_ai_paused" | null {
     if (!this.runtime.config.enabled || !this.gateway.isEnabled()) return "ai_disabled";
-    if (this.repo.isOrganizationSuspended(organizationId) ||
-        this.repo.getOrganizationSetting(organizationId, "ai_paused", "0") === "1") return "workspace_ai_paused";
+    // The gateway pause callback is the dispatch authority for every
+    // workspace-level gate (customer-enabled + current extra-cost
+    // acceptance + not operator-paused + not suspended). Replay reaches the
+    // provider only through gateway.run, which re-checks that callback — so
+    // a customer-disabled workspace never dispatches, even though the
+    // claim-scheduling filters below key on `ai_paused` alone.
+    if (this.gateway.workspacePaused(organizationId)) return "workspace_ai_paused";
     return null;
   }
 

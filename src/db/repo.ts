@@ -3127,6 +3127,14 @@ export class Repo {
    */
   setSecret(key: string, value: string, organizationId: number): void {
     if (!SECRET_KEYS.includes(key)) throw new Error(`Unknown secret key: ${key}`);
+    // P1: installation AI credentials never fall back to plaintext. Other
+    // legacy secret rows keep their existing behaviour untouched.
+    if (value !== "" && PLATFORM_SECRET_KEYS.includes(key) && !secretsEncryptionAvailable()) {
+      throw new Error(
+        "Refusing to save an installation AI credential without working secret encryption. " +
+        "Set a valid SECRETS_ENCRYPTION_KEY (32 bytes) outside the database, then save the credential again.",
+      );
+    }
     const owner = this.requireOrganizationId(organizationId, `setSecret(${key})`);
     let stored = value;
     if (value !== "") {
@@ -3166,6 +3174,88 @@ export class Repo {
       this.requireOrganizationId(organizationId, `hasSecret(${key})`);
     }
     return this.db.prepare("SELECT 1 FROM secrets WHERE organization_id = ? AND key = ? AND value <> ''").get(Number(organizationId), key) !== undefined;
+  }
+
+  /**
+   * P5: the ONE resolution rule for installation-wide AI credentials.
+   *
+   * The named platform-owner tenant (`primary_organization_id`) is the owner
+   * when it exists. On legacy installations that never named one, the sole
+   * tenant — or organization 1 / the first tenant — preserves the historical
+   * filing. Every reader and writer of `PLATFORM_SECRET_KEYS` goes through
+   * this method (via the helpers below); no caller hardcodes an organization.
+   * A key filed under any other tenant is invisible here, never a fallback.
+   */
+  platformSecretOwnerOrganizationId(): number | null {
+    const namedRaw = this.getSetting("primary_organization_id", "").trim();
+    const organizations = this.listOrganizations();
+    if (organizations.length === 0) return null;
+    if (namedRaw) {
+      const named = Number(namedRaw);
+      if (!Number.isSafeInteger(named) || named < 1) throw new Error("Invalid primary organization setting");
+      return named;
+    }
+    if (organizations.length === 1) return organizations[0].id;
+    return organizations.find((organization) => organization.id === 1)?.id ?? organizations[0].id;
+  }
+
+  private requirePlatformSecretKey(key: string): void {
+    if (!PLATFORM_SECRET_KEYS.includes(key)) throw new Error(`Not a platform secret key: ${key}`);
+  }
+
+  /** Presence (any non-empty stored value) under the resolved owner. */
+  hasPlatformSecret(key: string): boolean {
+    this.requirePlatformSecretKey(key);
+    const owner = this.platformSecretOwnerOrganizationId();
+    if (owner === null || !this.getOrganization(owner)) return false;
+    return this.hasSecret(key, owner);
+  }
+
+  /**
+   * The usable platform credential, or "" when there is none that may be
+   * used: no owner yet, nothing stored, a legacy plaintext row, or no working
+   * `SECRETS_ENCRYPTION_KEY`. A tampered / wrong-key encrypted row still
+   * throws from `getSecret` so the failure stays loud at save/rebuild time;
+   * adapter resolution converts that to "no credential" (see adapters.ts).
+   */
+  getPlatformSecret(key: string): string {
+    this.requirePlatformSecretKey(key);
+    const owner = this.platformSecretOwnerOrganizationId();
+    if (owner === null || !this.getOrganization(owner)) return "";
+    if (!this.hasSecret(key, owner)) return "";
+    if (!this.secretIsEncrypted(key, owner) || !secretsEncryptionAvailable()) return "";
+    return this.getSecret(key, owner);
+  }
+
+  /** True only when `getPlatformSecret` would return a real key right now. */
+  hasUsablePlatformSecret(key: string): boolean {
+    try {
+      return this.getPlatformSecret(key).trim() !== "";
+    } catch {
+      return false;
+    }
+  }
+
+  setPlatformSecret(key: string, value: string): void {
+    this.requirePlatformSecretKey(key);
+    const owner = this.platformSecretOwnerOrganizationId();
+    if (owner === null) {
+      throw new Error("Cannot save an installation AI credential before the platform-owner organization exists.");
+    }
+    if (value !== "" && !secretsEncryptionAvailable()) {
+      throw new Error(
+        "Refusing to save an installation AI credential without working secret encryption. " +
+        "Set a valid SECRETS_ENCRYPTION_KEY (32 bytes) outside the database, then save the credential again.",
+      );
+    }
+    this.setSecret(key, value, owner);
+  }
+
+  deletePlatformSecret(key: string): void {
+    this.requirePlatformSecretKey(key);
+    const owner = this.platformSecretOwnerOrganizationId();
+    if (owner === null) return;
+    this.deleteSecret(key, owner);
   }
 
   // ── Webhook ingest (Phase 18) ────────────────────────────────────────────

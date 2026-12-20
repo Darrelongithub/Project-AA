@@ -14,6 +14,7 @@ import { openDb } from "../src/db/db";
 import { Repo } from "../src/db/repo";
 import { seedDefaults } from "../src/db/seed";
 import { AiCreditLedger } from "../src/ai/credits";
+import { acceptWorkspaceAiCostDisclosure, AI_COST_DISCLOSURE_VERSION } from "../src/ai/workspace-ai";
 import { hashPassword } from "../src/util/password";
 import { createApp } from "../src/web/server";
 import { loadConfig } from "../src/config";
@@ -153,6 +154,11 @@ async function createAuthenticatedSettingsApp(): Promise<void> {
   repo.createStaff("proof-admin", "Proof Admin", hashPassword("proof-admin-pass-1"), "admin");
   // The model key is installation-wide and platform-only now.
   repo.setPlatformAdmin(repo.getStaffByUsername("proof-admin")!.id, true);
+  // Workspace AI is opt-in: the proof workspace's admin has accepted the
+  // current extra-cost disclosure, so the gateway may dispatch for org 1.
+  acceptWorkspaceAiCostDisclosure(repo, 1,
+    { staffId: repo.getStaffByUsername("proof-admin")!.id, username: "proof-admin" },
+    AI_COST_DISCLOSURE_VERSION, true);
   ctx = {
     repo,
     adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender: new MockSender() },
@@ -355,6 +361,10 @@ async function gatewayVision(): Promise<VisionAdapter> {
   seedDefaults(proofRepo);
   const { organizationId } = configureTestOrganization(proofRepo);
   proofRepo.setSecret("gemini_api_key", TEST_GEMINI_KEY, 1);
+  // Opted-in workspace (see createAuthenticatedSettingsApp).
+  const proofStaff = proofRepo.createStaffAndReturn("proof-vision-admin", "Proof Vision Admin", hashPassword("proof-vision-pass-1"), "admin", organizationId);
+  acceptWorkspaceAiCostDisclosure(proofRepo, organizationId,
+    { staffId: proofStaff.id, username: "proof-vision-admin" }, AI_COST_DISCLOSURE_VERSION, true);
   new AiCreditLedger(proofRepo.db, {
     approved: true, allocationOrder: "expiry_then_included_then_purchased", currency: "KES",
   }).grant({
