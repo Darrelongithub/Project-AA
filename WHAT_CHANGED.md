@@ -1,3 +1,67 @@
+# UI REDESIGN PASS (desktop) - changes and bugs found
+
+## What changed
+- NEW `src/web/design.ts`: one design layer, loaded after the base stylesheet and before the tenant brand variables (organization colours still drive every accent). `src/web/views.ts`: loads it, adds nav tooltips, sentence-case "Workspace", moves org-switcher inline styles to CSS.
+- Look: neutral paper and ink, hairline rules, flat cards (no hover lift), sentence-case labels instead of tracked all-caps, Geist Mono (already bundled) for references and figures, ledger-style tables, quieter badges, single control height/radius.
+- Dashboard tiles and stage gauges became ruled cells instead of cards inside cards; their wrapper cards lost their frame.
+- Motion: cross-page View Transition (sidebar stays put), animated sidebar active marker, command palette and toast transitions, animated `<details>`, button progress state while a form submits. Nothing loops. `prefers-reduced-motion` disables all of it.
+
+## Bugs found and fixed (each verified in the browser or by a test)
+1. Sidebar was ~470px taller than a 900px window: Settings, Security, Account, user chip and Sign out were below the fold. Now fits; footer is pinned.
+2. Brand subtitle ("CASE OPERATIONS WORKSPACE") was clipped.
+3. Queue/case rows turned fully orange (background and text): `.case-row` reuses the `b-orange` badge class. Fixed.
+4. Queue table: "Open" button was cut off the right edge and refs wrapped onto three lines.
+5. Every card lifted on hover and focused inputs shifted 1px, moving controls under the cursor while editing. Removed.
+6. Page and sidebar entrance animations replayed on every navigation; logo had an infinite hover animation. Removed.
+7. Case page action column stuck 84px from the top with a hidden inner scroll; offsets corrected.
+8. My own regression, caught by `test/responsive.test.ts` and the audit: overflow on case and platform pages. Fixed before shipping.
+
+## Found, not changed
+- `/ai-usage` returns a bare 403 when an admin has switched to another organization (tenant protection, by design); the sidebar still lists the link.
+- Mobile layout was out of scope for this pass. Fields on `/templates` and `/settings` clip at 390px.
+- `/cases` has a 4-8px clipped `.sub` text inside its stage tiles.
+
+## Verification
+- `npm run typecheck` and `npm run build`: clean.
+- Full test suite, 8 shards: 1,389 tests, 0 failures.
+- Desktop audit of 17 pages at 1440px: no horizontal overflow, no console errors (except the deliberate /ai-usage 403).
+
+## Integration into main (2026-12-20)
+Integrated as a presentation layer only, onto the current main-line code (which
+also carries the pre-trial browsing, discount/usage and Gmail backup-alert work):
+- Adopted directly: `src/web/design.ts` (new) and the four corresponding hunks in
+  `src/web/views.ts`. The snapshot was diffed file-by-file against main first:
+  apart from these files, `WHAT_CHANGED.md` and a stray root `eng.traineddata`
+  (OCR data, already shipped gzipped under `tessdata/` — not integrated), the
+  snapshot was identical to main, so no backend, API, routing, auth, state or
+  database code changed and no dependency was added or altered.
+- The design layer loads after the base stylesheet and before the per-tenant
+  brand variables, so organization colours still drive every accent; nav
+  descriptions stay in the DOM (hidden visually, exposed as title tooltips).
+- Verified after integration: typecheck and production build clean; full suite
+  159 files / 1,425 passed / 4 skipped (known local Chromium skips; browser
+  tests execute in CI); new `test/design-layer.test.ts` (10 tests) pins CSS
+  order, the busy-state script and the case-row fix; live HTTP checks against a
+  mock-mode dev server: login, 16 key pages at 200, theme and staff-create form
+  submissions persist across sessions, Geist Mono asset serves.
+- Not verified in this sandbox (no browser binary): visual layout/overflow and
+  animation behaviour — covered by the CI browser tests, not by local evidence.
+
+### Follow-up fixes (2026-12-20, commit `b7b3547`)
+The three "found, not changed" items above are now fixed:
+- `/ai-usage` while switched to another organization renders an explanatory
+  page (still 403, tenant protection unchanged) instead of a bare `Forbidden`,
+  and the sidebar/palette no longer link to it in that context.
+- `/templates` editor/preview split is now a `.tpl-split` class collapsing to
+  one column below 900px; at ≤700px form fields stack full-width
+  (`.formrow`/`.field` min-widths dropped) — `/templates` and `/settings`
+  fields no longer clip at 390px.
+- `/cases` gauge captions: `.g-ring` now uses `aspect-ratio: 200/170` and
+  `width: min(180px, 100%)` instead of a fixed 180×150 box that clipped the
+  153px-tall SVG render.
+
+---
+
 # WHAT CHANGED
 
 Summary of work done on Project-AA in this redesign / simplification pass.

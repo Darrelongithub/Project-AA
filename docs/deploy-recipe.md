@@ -88,7 +88,7 @@ Platform capabilities are separate from the tenant `admin` role: provisioning, s
 ```
 
 - **Off-site:** the second half of the line copies the encrypted file to object storage with immutable (write-once) semantics and a retention rule. Never keep the only copy on the same host as the database.
-- **Failure alert:** a non-zero exit is visible to cron/monitoring; failures are also appended to `$BACKUP_DIR/backup-alerts.log` and POSTed to `BACKUP_ALERT_WEBHOOK` (https only) when it is set. Alert on *absence* of a fresh backup too — an unmonitored backup is not a backup.
+- **Failure alert:** a non-zero exit is visible to cron/monitoring; failures are also appended to `$BACKUP_DIR/backup-alerts.log` and POSTed to `BACKUP_ALERT_WEBHOOK` (https only) when it is set. Alert on *absence* of a fresh backup too — an unmonitored backup is not a backup. For systemd staging hosts, `ars-backup.service` also has an `OnFailure=` Gmail sender (`ars-backup-failure-email.service`) so failures before Node starts still alert the owner; see `docs/backup-failure-gmail-alerts.md` for the separate `gmail.send`-only OAuth flow, credential permissions, and revocation.
 - **Key custody:** `BACKUP_ENCRYPTION_KEY` lives in the secret manager / host environment, never in `/srv/backups`, the database, or the repository. Losing it loses the backups; losing the backups is worse.
 - **Retention:** keep enough generations to cover the recovery window you promised the owner (e.g. 7 daily + 4 weekly), and delete expired copies from the off-site store, not just the host.
 

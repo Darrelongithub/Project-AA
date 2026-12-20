@@ -495,6 +495,10 @@ CREATE TABLE IF NOT EXISTS organizations (
   -- received before it; an operator-explicit backfill ignores it. Org-scoped
   -- on purpose: it survives reconnect and is never lowered.
   reconnect_floor_at TEXT,
+  -- Operator-granted discount on the current USD plan price, as a whole
+  -- percent (1-90). NULL means no discount. The agreed charge itself is
+  -- snapshotted onto billing_subscriptions at consent time.
+  plan_discount_percent INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS case_types (
@@ -768,6 +772,11 @@ CREATE TABLE IF NOT EXISTS billing_subscriptions (
   last_payment_reference TEXT,
   last_failure_code TEXT,
   entitlement_revoked_at TEXT,
+  -- Agreed monthly charge snapshot (minor + currency) from consent time:
+  -- an operator discount is baked in here so renewals charge exactly what
+  -- was consented. NULL = derive from consent_version (legacy rows).
+  monthly_amount_minor INTEGER,
+  monthly_currency TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -813,6 +822,11 @@ CREATE TABLE IF NOT EXISTS billing_checkout_attempts (
   consent_version TEXT NOT NULL,
   consented_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'initialized' CHECK (status IN ('initialized','paid','refund_required','refund_pending','refund_needs_attention','refund_failed','completed','failed','expired')),
+  -- Agreed MONTHLY charge snapshot from consent time (minor + currency);
+  -- the card-setup verification debit is derived from its currency, never
+  -- from this amount. NULL = derive from consent_version (legacy rows).
+  monthly_amount_minor INTEGER,
+  monthly_currency TEXT,
   failure_code TEXT,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -893,6 +907,13 @@ const ADDITIONS: Array<[string, string, string]> = [["billing_payments", "refund
   ["oauth_transactions", "organization_id", "INTEGER REFERENCES organizations(id) ON DELETE CASCADE"],
   ["oauth_transactions", "session_hash", "TEXT"],
   ["oauth_transactions", "desktop_return", "INTEGER NOT NULL DEFAULT 0"],
+  // Operator discount (organizations) + agreed monthly-charge snapshots
+  // (subscriptions/attempts), added 2026-12-20: see the CREATE TABLE comments.
+  ["organizations", "plan_discount_percent", "INTEGER"],
+  ["billing_subscriptions", "monthly_amount_minor", "INTEGER"],
+  ["billing_subscriptions", "monthly_currency", "TEXT"],
+  ["billing_checkout_attempts", "monthly_amount_minor", "INTEGER"],
+  ["billing_checkout_attempts", "monthly_currency", "TEXT"],
   ["oauth_transactions", "desktop_challenge", "TEXT"],
   ["oauth_transactions", "desktop_origin", "TEXT"],
   ["desktop_handoff_codes", "state_hash", "TEXT"],

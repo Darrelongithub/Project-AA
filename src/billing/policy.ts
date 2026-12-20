@@ -65,6 +65,25 @@ export function billingAccess(
   return { decision: "billing_only", reason: "no_subscription" };
 }
 
+/**
+ * Pre-trial browsing: a workspace that has never started a trial
+ * (`card_required` with no trial timestamp, or no subscription row yet) may
+ * LOOK AROUND its own workspace read-only without starting the trial clock.
+ * The trial still starts only at card verification; browsing grants no
+ * entitlement to processing/sending (those paths check `full_access`
+ * themselves), and any state-changing request stays billing-gated. Trial
+ * expiry, payment failure, period expiry and revoked entitlement are NOT
+ * browsing — those stay locked to billing recovery.
+ */
+export function isPreTrialBrowsing(
+  access: BillingAccessResult,
+  subscription: BillingSubscription | null | undefined,
+): boolean {
+  if (access.decision === "full_access") return false;
+  if (subscription?.trial_started_at) return false;
+  return access.reason === "card_required" || access.reason === "no_subscription";
+}
+
 /** Existing local installs are unmetered until the owner opts into enforcement. */
 export function billingEnforcementMode(value: string | undefined): "off" | "observe" | "enforce" {
   if (value === "observe" || value === "enforce") return value;

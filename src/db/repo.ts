@@ -516,6 +516,9 @@ export class Repo {
     inboundAddress: string;
     billingStatus: string; trialEndsAt: string | null; periodEnd: string | null;
     billingEmail: string; lastPaymentStatus: string | null; lastFailureCode: string | null;
+    planDiscountPercent: number | null;
+    agreedAmountMinor: number | null; agreedCurrency: string | null;
+    processedThisMonth: number;
   }> {
     const rows = this.db.prepare(`
       SELECT o.id AS id, o.name AS name, o.ref_prefix AS refPrefix, o.created_at AS createdAt,
@@ -529,7 +532,11 @@ export class Repo {
              COALESCE(b.status, 'card_required') AS billingStatus,
              b.trial_ends_at AS trialEndsAt, b.current_period_end AS periodEnd,
              COALESCE(b.billing_email, '') AS billingEmail,
-             b.last_payment_status AS lastPaymentStatus, b.last_failure_code AS lastFailureCode
+             b.last_payment_status AS lastPaymentStatus, b.last_failure_code AS lastFailureCode,
+             o.plan_discount_percent AS planDiscountPercent,
+             b.monthly_amount_minor AS agreedAmountMinor, b.monthly_currency AS agreedCurrency,
+             (SELECT COUNT(*) FROM processed_emails p WHERE p.organization_id = o.id
+               AND datetime(p.processed_at) >= datetime('now', 'start of month')) AS processedThisMonth
       FROM organizations o
       LEFT JOIN billing_subscriptions b ON b.organization_id = o.id
       ORDER BY o.id
@@ -540,6 +547,9 @@ export class Repo {
       lastEmailAt: string | null; lastCaseAt: string | null;
       billingStatus: string; trialEndsAt: string | null; periodEnd: string | null;
       billingEmail: string; lastPaymentStatus: string | null; lastFailureCode: string | null;
+      planDiscountPercent: number | null;
+      agreedAmountMinor: number | null; agreedCurrency: string | null;
+      processedThisMonth: number;
     }>;
     return rows.map((row) => ({ ...row, inboundAddress: row.inboundAddress ?? "" }));
   }

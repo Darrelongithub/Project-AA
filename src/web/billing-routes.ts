@@ -2,8 +2,8 @@ import type { Express, Request, Response } from "express";
 import { mountTopupRoutes, topupHistory } from "./credit-usage";
 import { BillingRepository } from "../db/billing";
 import type { Repo } from "../db/repo";
-import { billingAccess, billingEnforcementMode } from "../billing/policy";
-import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, SUBSCRIPTION_PLAN, USD155_TAX_DISCLOSURE_TEXT, cardVerificationLabel, formatPlanLimit, minorAmountLabel, monthlyChargeForTerms, planUsageState, type MonthlyTermsCharge, type PlanLimitKey } from "../billing/plans";
+import { billingAccess, billingEnforcementMode, isPreTrialBrowsing } from "../billing/policy";
+import { PLAN_LIMIT_LABELS, PLAN_PRICE_LABEL, PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, USD155_TAX_DISCLOSURE_TEXT, cardVerificationLabel, discountedMonthlyAmountMinor, formatPlanLimit, minorAmountLabel, monthlyChargeForTerms, planUsageState, type MonthlyTermsCharge, type PlanLimitKey } from "../billing/plans";
 import { getPlanUsage } from "../billing/usage";
 import { configuredProcessingAllowanceTerms, processingUsage } from "../billing/processing";
 import { usageMonth } from "../billing/credit-terms";
@@ -24,7 +24,17 @@ function noStore(res: Response): void {
   res.setHeader("Pragma", "no-cache");
 }
 
-function monthlyTermsForBillingRow(row: { consent_version: string | null; status: string }): MonthlyTermsCharge | null {
+function monthlyTermsForBillingRow(
+  row: { consent_version: string | null; status: string; monthly_amount_minor?: number | null; monthly_currency?: string | null },
+  discountPercent?: number | null,
+): MonthlyTermsCharge | null {
+  // The agreed-charge snapshot wins over terms-derived list pricing: it is
+  // the amount this workspace actually consented to (operator discount
+  // included) and the amount renewals will charge.
+  if (Number.isSafeInteger(row.monthly_amount_minor)
+    && (row.monthly_currency === "USD" || row.monthly_currency === "KES")) {
+    return { amountMinor: row.monthly_amount_minor as number, currency: row.monthly_currency };
+  }
   if (row.consent_version) {
     try {
       return monthlyChargeForTerms(row.consent_version);
@@ -35,9 +45,10 @@ function monthlyTermsForBillingRow(row: { consent_version: string | null; status
     }
   }
   // A fresh card-required row has not consented yet; its first checkout uses
-  // the current plan. Other missing-version records have no safe price claim.
+  // the current plan (with any operator discount for this workspace).
+  // Other missing-version records have no safe price claim.
   return row.status === "card_required"
-    ? { amountMinor: SUBSCRIPTION_PLAN.monthlyPriceMinor, currency: SUBSCRIPTION_PLAN.currency }
+    ? { amountMinor: discountedMonthlyAmountMinor(SUBSCRIPTION_PLAN.monthlyPriceMinor, discountPercent), currency: SUBSCRIPTION_PLAN.currency }
     : null;
 }
 
@@ -182,6 +193,12 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       return next();
     }
     if (access.decision === "full_access") return next();
+    // Pre-trial browsing: until the user chooses to start their free trial
+    // (card verification), they may look around their own workspace
+    // read-only. State-changing requests stay gated below, and processing
+    // paths still require full_access — browsing starts no trial clock and
+    // grants no entitlement to sync/send.
+    if (isPreTrialBrowsing(access, row) && (req.method === "GET" || req.method === "HEAD") && !path.startsWith("/api/")) return next();
     noStore(res);
     const wantsHtml = !path.startsWith("/api/") && req.accepts(["html", "json"]) === "html";
     if (req.staff.role !== "admin") {
@@ -204,7 +221,8 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
       return res.status(403).type("html").send(render(req, "Administrator access required", content));
     }
     const row = billing.get(organizationId(req)) ?? billing.ensure(organizationId(req));
-    const monthlyTerms = monthlyTermsForBillingRow(row);
+    const discountPercent = billing.getOrganizationDiscountPercent(organizationId(req));
+    const monthlyTerms = monthlyTermsForBillingRow(row, discountPercent);
     const monthlyAmountLabel = monthlyTerms ? minorAmountLabel(monthlyTerms.currency, monthlyTerms.amountMinor) : null;
     const monthlyPriceLabel = monthlyAmountLabel ? `${monthlyAmountLabel} / month` : "Billing terms unavailable";
     const isUsd155Context = monthlyTerms?.currency === SUBSCRIPTION_PLAN.currency &&
@@ -229,6 +247,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const statusLabel = row.status.replaceAll("_", " ");
     const now = new Date();
     const access = billingAccess(row, now);
+    const browsing = isPreTrialBrowsing(access, row);
     const planUsage = getPlanUsage(repo.db, organizationId(req), now);
     const usageKeys: PlanLimitKey[] = ["staff", "mailboxConnections", "monthlyCases", "storageBytes", "monthlyAiCalls"];
     const usageRows = usageKeys.map((key) => {
@@ -291,12 +310,22 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const noticeHtml = notice ? `<div class="flash billing-flash ${notice.kind === "success" ? "billing-flash-success" : "billing-flash-warning"}" role="status">${escapeHtml(notice.text)}</div>` : "";
     const emailValue = escapeHtml(row.billing_email || "");
     const startingTrial = row.status === "card_required" && !row.trial_started_at;
-    const consent = escapeHtml(billingConsentText("card_setup", startingTrial));
+    const consent = escapeHtml(billingConsentText(
+      "card_setup", startingTrial, SUBSCRIPTION_PLAN.currency,
+      monthlyTerms?.currency === SUBSCRIPTION_PLAN.currency && monthlyAmountLabel ? monthlyAmountLabel : undefined,
+    ));
     const cardButtonLabel = startingTrial
       ? "Add card and start 7-day trial"
       : row.card_auth_reusable
         ? "Verify and update card"
         : "Verify and save reusable card";
+    const browsingPanel = browsing ? `<section class="card billing-form-card" role="status">
+      <div class="card-head"><h2>You're browsing — no trial has started</h2></div>
+      <div class="billing-card-body">
+        <p class="muted">Look around the workspace at your own pace: nothing is being processed, sent, or charged, and your 7-day free trial does not start until you verify a card below. When you're ready, add your card to start the trial — that's the moment the clock begins.</p>
+        <p><a class="btn ghost" href="/">Continue browsing the workspace</a></p>
+      </div>
+    </section>` : "";
     const cardForm = isAdmin ? `<section class="card billing-form-card">
       <div class="card-head"><h2>${row.card_auth_reusable ? "Update payment card" : "Add a card"}</h2></div>
       <div class="billing-card-body">
@@ -314,12 +343,12 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     const retryForm = canRetry ? `<section class="card billing-form-card">
       <div class="card-head"><h2>Restore access</h2></div>
       <div class="billing-card-body">
-        <p>Pay ${escapeHtml(PLAN_PRICE_LABEL)} now for one month of access. Only provider-verified payment restores product access. Monthly renewals remain scheduled at ${escapeHtml(PLAN_PRICE_LABEL)} until canceled.</p>
+        <p>Pay ${escapeHtml(monthlyAmountLabel ?? PLAN_PRICE_LABEL)} now for one month of access. Only provider-verified payment restores product access. Monthly renewals remain scheduled at ${escapeHtml(monthlyAmountLabel ?? PLAN_PRICE_LABEL)} until canceled.</p>
         <form method="post" action="/billing/retry" class="billing-form">
           <input type="hidden" name="_csrf" value="${escapeHtml(req.csrfToken)}">
           <label>Billing email<input type="email" name="billing_email" required maxlength="254" autocomplete="email" value="${emailValue}"></label>
-          <label class="billing-consent"><input type="checkbox" name="billing_consent" required><span>${escapeHtml(billingConsentText("manual_recovery", false))}</span></label>
-          <button class="btn" type="submit">${icon("card", 15)} Pay ${escapeHtml(PLAN_PRICE_LABEL)} securely</button>
+          <label class="billing-consent"><input type="checkbox" name="billing_consent" required><span>${escapeHtml(billingConsentText("manual_recovery", false, monthlyTerms?.currency ?? SUBSCRIPTION_PLAN.currency, monthlyAmountLabel ?? undefined))}</span></label>
+          <button class="btn" type="submit">${icon("card", 15)} Pay ${escapeHtml(monthlyAmountLabel ?? PLAN_PRICE_LABEL)} securely</button>
         </form>
       </div>
     </section>` : "";
@@ -342,9 +371,11 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
     </section>` : "";
     const accessText = access.decision === "full_access"
       ? "Workspace access is active"
-      : access.reason === "entitlement_revoked"
-        ? "Workspace access is restricted; operator review is required"
-        : "Billing recovery is available; workspace access is restricted";
+      : browsing
+        ? "You're browsing — your free trial hasn't started"
+        : access.reason === "entitlement_revoked"
+          ? "Workspace access is restricted; operator review is required"
+          : "Billing recovery is available; workspace access is restricted";
     const paidActive = access.decision === "full_access" && access.reason === "paid_period_active";
     const trialActive = access.decision === "full_access" && access.reason === "trial_active";
     const nextPayment = access.reason === "entitlement_revoked"
@@ -371,7 +402,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
         <div class="card-head"><h2>Subscription overview</h2><span class="badge ${access.decision === "full_access" ? "b-green" : "b-orange"}">${escapeHtml(accessText)}</span></div>
         <div class="billing-card-body">
           <div class="billing-summary-grid">
-            <div class="billing-plan-price"><span>Plan</span><b>${escapeHtml(monthlyPriceLabel)}</b>${usd155DisclosureHtml}</div>
+            <div class="billing-plan-price"><span>Plan</span><b>${escapeHtml(monthlyPriceLabel)}</b>${usd155DisclosureHtml}${monthlyTerms?.currency === SUBSCRIPTION_PLAN.currency && monthlyTerms.amountMinor < SUBSCRIPTION_PLAN.monthlyPriceMinor ? `<span class="small muted billing-discount-note">Operator discount applied — list price ${escapeHtml(PLAN_PRICE_MONTHLY_LABEL)}. You will not be charged more than the total you approve at checkout.</span>` : ""}</div>
             <div><span>Trial ends</span><b>${escapeHtml(trialEnd)}</b></div>
             <div><span>Paid through</span><b>${escapeHtml(paidThrough)}</b></div>
             <div><span>Next billing</span><b>${nextPayment}</b></div>
@@ -385,7 +416,7 @@ export function mountBillingRoutes(app: Express, repo: Repo): void {
           <p class="small muted" style="margin:12px 0 0">Support: <a href="mailto:darrelochimi@gmail.com">darrelochimi@gmail.com</a></p>
         </div>
       </section>
-      ${usagePanel}${cardForm}${retryForm}${paymentHistory}
+      ${usagePanel}${browsingPanel}${cardForm}${retryForm}${paymentHistory}
     </div>
     <style>
       .billing-page{max-width:1120px}.billing-heading{display:flex;align-items:center;justify-content:space-between;gap:20px;margin:0 0 22px}.billing-heading h1{margin:4px 0}.billing-heading .sub{margin:0;color:var(--muted)}.billing-heading .eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--muted)}

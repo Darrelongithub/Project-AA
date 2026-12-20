@@ -19,6 +19,7 @@ import {
   cardVerificationMinor,
   minorAmountLabel,
   monthlyChargeForTerms,
+  monthlyChargeWithDiscount,
   type MonthlyTermsCharge,
 } from "./plans";
 
@@ -46,13 +47,16 @@ export function billingConsentText(
   purpose: "card_setup" | "manual_recovery",
   startingTrial: boolean,
   currency: string = SUBSCRIPTION_PLAN.currency,
+  monthlyPriceLabel?: string,
 ): string {
   const verification = cardVerificationLabel(currency);
   // The monthly price shown in consent is the current plan price for the
-  // currency the new checkout will be issued under.
-  const price = currency === SUBSCRIPTION_PLAN.currency
+  // currency the new checkout will be issued under — or the caller-supplied
+  // agreed label when an operator discount applies to this workspace, so
+  // consent names the exact amount that will be charged.
+  const price = monthlyPriceLabel ?? (currency === SUBSCRIPTION_PLAN.currency
     ? PLAN_PRICE_LABEL
-    : minorAmountLabel(currency, KES20000_MONTHLY_PRICE_MINOR);
+    : minorAmountLabel(currency, KES20000_MONTHLY_PRICE_MINOR));
   if (purpose === "manual_recovery") return `I authorize an immediate ${price} payment for one month of access and recurring ${price} monthly charges thereafter until I cancel future renewals from Billing. Automatic renewal requires a reusable card authorization; if this card cannot be saved for renewals, I will need to add a reusable card before the next billing date.`;
   if (startingTrial) return `I agree that my card will be verified with a ${verification} transaction that will be refunded after verification. My 7-day free trial starts after card verification. Unless I cancel, I authorize ${price} monthly charges beginning when the trial ends. I can cancel future renewals from Billing.`;
   return `I agree that my card will be verified with a ${verification} transaction that will be refunded after verification. This does not restart or extend my existing trial or paid period. I authorize ${price} monthly renewals at the scheduled billing date until I cancel from Billing.`;
@@ -111,7 +115,11 @@ export async function beginBillingCheckout(input: {
   const startingTrial = input.purpose === "card_setup" && currentSubscription.status === "card_required" && !currentSubscription.trial_started_at;
   const termsVersion = consentVersion(input.purpose, startingTrial);
   // Amount AND currency are bound to the terms version this checkout issues.
+  // An operator discount for this workspace (current USD terms only) is
+  // baked into the agreed monthly snapshot persisted on the attempt, so
+  // verification and renewals charge exactly what was consented here.
   const terms = monthlyChargeForTerms(termsVersion);
+  const agreed = monthlyChargeWithDiscount(termsVersion, billing.getOrganizationDiscountPercent(input.organizationId));
   const attempt = billing.createCheckoutAttempt({
     organizationId: input.organizationId,
     provider: BILLING_PROVIDER,
@@ -121,11 +129,13 @@ export async function beginBillingCheckout(input: {
     consentVersion: termsVersion,
     consentedAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + 30 * 60_000).toISOString(),
+    monthlyAmountMinor: agreed.amountMinor,
+    monthlyCurrency: agreed.currency,
   });
   try {
     const checkout = await provider.initializeCardCheckout({
       email: attempt.billing_email,
-      amountMinor: input.purpose === "card_setup" ? cardVerificationMinor(terms.currency) : terms.amountMinor,
+      amountMinor: input.purpose === "card_setup" ? cardVerificationMinor(terms.currency) : agreed.amountMinor,
       currency: terms.currency,
       reference,
       callbackUrl: `${publicUrl}/billing/paystack/callback`,
@@ -227,14 +237,20 @@ async function processVerifiedTransaction(
   // kes7500-*/kes20000-* checkouts still expect the exact KES amount and
   // currency they consented to.
   const terms: MonthlyTermsCharge = monthlyChargeForTerms(attempt.consent_version);
+  // Recovery checkouts settle at the agreed monthly snapshot recorded at
+  // consent time (operator discount included); legacy attempts without a
+  // snapshot derive from the consent version as before.
+  const agreedCurrency = attempt.monthly_currency === "USD" || attempt.monthly_currency === "KES"
+    ? attempt.monthly_currency
+    : terms.currency;
   const expectedAmount = attempt.purpose === "card_setup"
     ? cardVerificationMinor(terms.currency)
-    : terms.amountMinor;
+    : (Number.isSafeInteger(attempt.monthly_amount_minor) ? (attempt.monthly_amount_minor as number) : terms.amountMinor);
   if (transaction.status !== "success") {
     if (["failed", "abandoned", "reversed"].includes(transaction.status)) billing.markCheckoutFailure(BILLING_PROVIDER, transaction.reference, `provider_${transaction.status}`);
     return { outcome: "pending", organizationId: attempt.organization_id };
   }
-  if (transaction.amount !== expectedAmount || transaction.currency !== terms.currency || transaction.channel !== "card") {
+  if (transaction.amount !== expectedAmount || transaction.currency !== agreedCurrency || transaction.channel !== "card") {
     throw new PaystackError("Verified payment amount, currency, or channel did not match the intent", "payment_mismatch");
   }
   if (!transaction.paid_at || !Number.isFinite(Date.parse(transaction.paid_at))) throw new PaystackError("Verified transaction has no valid paid timestamp", "invalid_paid_at");
@@ -323,7 +339,7 @@ async function processVerifiedTransaction(
     idempotencyKey,
     kind: "manual_recovery",
     amountMinor: expectedAmount,
-    currency: terms.currency,
+    currency: agreedCurrency,
     periodStart,
     periodEnd,
     paidAt: transaction.paid_at,

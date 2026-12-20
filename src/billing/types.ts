@@ -33,6 +33,14 @@ export interface BillingSubscription {
   cancelled_at: string | null;
   consent_version: string | null;
   consented_at: string | null;
+  /**
+   * Agreed monthly charge snapshot (minor units + currency), captured at
+   * consent/checkout time so an operator discount granted for this workspace
+   * is the amount actually charged and verified. NULL on legacy rows means
+   * "derive from consent_version" (see monthlyChargeForTerms).
+   */
+  monthly_amount_minor: number | null;
+  monthly_currency: string | null;
   last_payment_status: BillingPaymentStatus | null;
   last_payment_reference: string | null;
   last_failure_code: string | null;

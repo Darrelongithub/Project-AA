@@ -6,6 +6,7 @@
  * clean cards (no heavy bevel), refined spacing & hierarchy. Dark mode still available.
  */
 import { EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, type EmailCategory, type LifecycleStage, type Priority, type StaffUser } from "../types";
+import { DESIGN_CSS, DESIGN_JS } from "./design";
 
 export type Theme = "light" | "dark";
 
@@ -460,6 +461,8 @@ h2 .small { font-family: var(--font-body); font-weight: 600; text-transform: non
 .cols3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 28px; align-items: start; }
 @media (max-width: 1000px) { .cols3 { grid-template-columns: 1fr; } }
 @media (max-width: 1000px) { .cols, .cols.wide { grid-template-columns: 1fr; } }
+.tpl-split { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr); gap: 22px; }
+@media (max-width: 900px) { .tpl-split { grid-template-columns: 1fr; } }
 
 /* Key|value rows: the quiet replacement for stat-card grids. */
 .kv { display: grid; gap: 0; font-size: 13.5px; }
@@ -575,8 +578,8 @@ input[type="checkbox"] { width: auto; }
   transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
 }
 .gauge:hover { transform: translateY(-2px); border-color: var(--plum-outline); box-shadow: var(--sh2); text-decoration: none; }
-.g-ring { position: relative; display: inline-flex; width: 180px; height: 150px; }
-.g-ring .gsvg { display:block; width:100%; height:auto; overflow:visible; }
+.g-ring { position: relative; display: block; width: min(180px, 100%); margin-inline: auto; aspect-ratio: 200 / 170; }
+.g-ring .gsvg { display:block; width:100%; height:100%; overflow:visible; }
 .gauge .g-l { font-size: 12px; font-weight: 700; letter-spacing: .02em; color: var(--ink2); margin-top: 0; }
 .gauge .g-c { font-size: 11px; color: var(--ink3); }
 .gauge.g-purple .g-l { color: var(--plum-mid); }
@@ -1561,6 +1564,9 @@ export function layout(opts: {
   /** DEMO: organizations the signed-in admin can switch between. */
   organizations?: Array<{ id: number; name: string }>;
   activeOrganizationId?: number;
+  /** False while viewing another organization: AI usage is scoped to the
+   *  account's own organization, so nav and the command palette omit it. */
+  aiUsageAvailable?: boolean;
   /** Persistent, non-dismissable operating warning shown above every page. */
   notice?: string;
 }): string {
@@ -1590,7 +1596,7 @@ export function layout(opts: {
         { label: "Configuration", hint: "workspace setup", href: "/config", keys: "courses requirements gmail templates intakes" },
         { label: "Security Console", hint: "security", href: "/admin/security", keys: "security audit logins sessions errors pipeline provenance tampering gmail gemini health" },
         { label: "Settings", hint: "workspace preferences", href: "/settings", keys: "settings automation targets retention" },
-        { label: "AI usage", hint: "credits, provider budgets and task history", href: "/ai-usage", keys: "AI usage credits tokens provider budgets metering costs queue" },
+        ...(opts.aiUsageAvailable === false ? [] : [{ label: "AI usage", hint: "credits, provider budgets and task history", href: "/ai-usage", keys: "AI usage credits tokens provider budgets metering costs queue" }]),
         { label: "AI workflow drafts", hint: "versioned proposals and local preview", href: "/ai-workflows", keys: "AI workflows draft proposal rules preview versioning" }
       );
     }
@@ -1619,7 +1625,7 @@ export function layout(opts: {
       ...(role === "admin"
         ? [
             { href: "/billing", label: "Billing", active: "billing", description: "Subscription and payment recovery" },
-            { href: "/ai-usage", label: "AI usage", active: "ai-usage", description: "Credits, provider budgets and task history" },
+            ...(opts.aiUsageAvailable === false ? [] : [{ href: "/ai-usage", label: "AI usage", active: "ai-usage", description: "Credits, provider budgets and task history" }]),
             { href: "/ai-workflows", label: "AI workflow drafts", active: "ai-workflows", description: "Versioned proposals with local preview" },
             { href: "/onboarding", label: "Getting Started", active: "onboarding", description: "Seven-step setup and readiness" },
           ]
@@ -1649,9 +1655,9 @@ export function layout(opts: {
     const orgs = opts.organizations ?? [];
     const activeOrg = opts.activeOrganizationId ?? 1;
     const orgSwitcher = orgs.length > 1 && role === "admin"
-      ? `<form method="post" action="/org/switch" class="org-switcher" id="org-switcher" style="margin:0 0 10px">
+      ? `<form method="post" action="/org/switch" class="org-switcher" id="org-switcher">
           <input type="hidden" name="_csrf" value="${esc(opts.csrf)}">
-          <label for="org-switch-select" class="small muted" style="display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px">Organization</label>
+          <label for="org-switch-select" class="small muted" style="display:block;margin-bottom:4px">Organization</label>
           <div style="display:flex;gap:6px">
             <select id="org-switch-select" name="organization_id" aria-label="Choose organization" onchange="this.form.submit()" style="flex:1;min-width:0">
               ${orgs.map((o) => `<option value="${o.id}"${o.id === activeOrg ? " selected" : ""}>${esc(o.name)}</option>`).join("")}
@@ -1659,7 +1665,7 @@ export function layout(opts: {
             <noscript><button class="btn small">Go</button></noscript>
           </div>
         </form>`
-      : `<div class="small muted org-current" style="margin:0 0 10px">${esc(inst)}</div>`;
+      : `<div class="small muted org-current">${esc(inst)}</div>`;
     shell = `
 <div class="workspace preferences">
   <aside class="sitehead sidebar">
@@ -1667,7 +1673,7 @@ export function layout(opts: {
       <a class="head-brand" href="/">${crest(42, "auto", brand?.logo, inst)}<span class="brand-copy"><b>PROJECT <em>aᵃ</em></b><small>CASE OPERATIONS WORKSPACE</small></span><span class="sr-only">${esc(inst)} | case intake</span></a>
       <div class="nav-kicker">WORKSPACE</div>
       <nav class="head-nav" aria-label="Main navigation">
-        ${nav.map((n) => `<a href="${n.href}" class="${opts.active === n.active ? "active" : ""}" ${opts.active === n.active ? 'aria-current="page"' : ""}>${icon(navIcons[n.label] ?? "grid", 18)}<span class="nav-copy"><span class="nav-label">${n.label}</span><small class="nav-description">${n.description}</small></span></a>`).join("")}
+        ${nav.map((n) => `<a href="${n.href}" title="${esc(n.description)}" class="${opts.active === n.active ? "active" : ""}" ${opts.active === n.active ? 'aria-current="page"' : ""}>${icon(navIcons[n.label] ?? "grid", 18)}<span class="nav-copy"><span class="nav-label">${n.label}</span><small class="nav-description">${n.description}</small></span></a>`).join("")}
       </nav>
       <div class="sidebar-footer">
         ${orgSwitcher}
@@ -1684,7 +1690,7 @@ export function layout(opts: {
     </div>
   </aside>
   <main id="main-content" class="wrap">
-    <div class="workspacebar"><div><span class="workspace-eyebrow">${esc(inst)} <i>/</i> WORKSPACE</span><span class="workspace-caption">Private operations</span></div><button class="searchbtn" id="searchbtn" type="button" aria-label="Search the workspace">${icon("search", 16)}<span>Search the workspace</span><span class="kbd">⌘ K</span></button></div>
+    <div class="workspacebar"><div><span class="workspace-eyebrow">${esc(inst)} <i>/</i> Workspace</span><span class="workspace-caption">Private operations</span></div><button class="searchbtn" id="searchbtn" type="button" aria-label="Search the workspace">${icon("search", 16)}<span>Search the workspace</span><span class="kbd">⌘ K</span></button></div>
 ${opts.notice ? `<div class="flash" role="status" id="mail-notice" style="border-left:3px solid var(--orange);margin:0 0 14px">${opts.notice}</div>` : ""}
 ${opts.content}
   </main>
@@ -1717,13 +1723,13 @@ ${opts.content}
 <link rel="icon" type="image/svg+xml" href="/assets/favicon?v=5">
 ${opts.user ? `<meta name="csrf" content="${esc(opts.csrf ?? "")}">` : ""}
 <title>${esc(opts.title)}</title>
-<style>${CSS}</style>
+<style>${CSS}${DESIGN_CSS}</style>
 ${brandStyle}
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to main content</a>
 ${shell}
-<script>${paletteJs}${TOAST_JS}</script>
+<script>${paletteJs}${TOAST_JS}${DESIGN_JS}</script>
 </body>
 </html>`;
 }
