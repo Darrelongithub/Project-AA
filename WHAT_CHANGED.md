@@ -47,6 +47,19 @@ also carries the pre-trial browsing, discount/usage and Gmail backup-alert work)
 - Not verified in this sandbox (no browser binary): visual layout/overflow and
   animation behaviour — covered by the CI browser tests, not by local evidence.
 
+### Follow-up fixes (2026-12-20, commit `b7b3547`)
+The three "found, not changed" items above are now fixed:
+- `/ai-usage` while switched to another organization renders an explanatory
+  page (still 403, tenant protection unchanged) instead of a bare `Forbidden`,
+  and the sidebar/palette no longer link to it in that context.
+- `/templates` editor/preview split is now a `.tpl-split` class collapsing to
+  one column below 900px; at ≤700px form fields stack full-width
+  (`.formrow`/`.field` min-widths dropped) — `/templates` and `/settings`
+  fields no longer clip at 390px.
+- `/cases` gauge captions: `.g-ring` now uses `aspect-ratio: 200/170` and
+  `width: min(180px, 100%)` instead of a fixed 180×150 box that clipped the
+  153px-tall SVG render.
+
 ---
 
 # WHAT CHANGED
