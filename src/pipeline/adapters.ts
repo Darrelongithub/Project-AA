@@ -133,14 +133,26 @@ export interface Adapters {
  *  (the platform console); environment variables never supply the API key.
  *  The task model comes from the approved deployment policy, not this secret. */
 export function resolveGeminiCredentials(repo?: Repo): { apiKey: string } | null {
-  const apiKey = repo?.getSecret("gemini_api_key", 1).trim() || "";
-  return apiKey ? { apiKey } : null;
+  if (!repo) return null;
+  try {
+    const apiKey = repo.getPlatformSecret("gemini_api_key").trim();
+    return apiKey ? { apiKey } : null;
+  } catch {
+    // P1: an undecryptable / wrong-key AI credential is never used. The
+    // platform console surfaces the stored state; dispatch stays disabled.
+    return null;
+  }
 }
 
 /** Platform-managed Groq credential; environment variables are never read. */
 export function resolveGroqCredentials(repo?: Repo): { apiKey: string } | null {
-  const apiKey = repo?.getSecret("groq_api_key", 1).trim() || "";
-  return apiKey ? { apiKey } : null;
+  if (!repo) return null;
+  try {
+    const apiKey = repo.getPlatformSecret("groq_api_key").trim();
+    return apiKey ? { apiKey } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo): Adapters {

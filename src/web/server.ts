@@ -18,7 +18,7 @@ import { billingAccess, billingEnforcementMode } from "../billing/policy";
 import { workspaceCreditUsage } from "./credit-usage";
 import { mountBillingRoutes } from "./billing-routes";
 import type { PipelineContext } from "../pipeline/adapters";
-import { buildAdapters, senderDeliversFor } from "../pipeline/adapters";
+import { buildAdapters, resolveGeminiCredentials, senderDeliversFor } from "../pipeline/adapters";
 import { loadConfig } from "../config";
 import type { ApplicantRow, LifecycleStage, Permission } from "../types";
 import { EMAIL_CATEGORIES, EMAIL_CATEGORY_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, PERMISSIONS, PERMISSION_LABELS, type EmailCategory } from "../types";
@@ -2355,7 +2355,12 @@ export function createApp(deps: WebDeps): Express {
     setNoStore(res);
     const key = String(req.body.gemini_api_key ?? "").trim();
     if (!key) return res.send(platformView(req, undefined, undefined, "No key entered — the existing key was kept."));
-    repo.setSecret("gemini_api_key", key, repo.primaryOrganizationId());
+    try {
+      repo.setPlatformSecret("gemini_api_key", key);
+    } catch (error) {
+      return res.status(400).send(platformView(req, undefined, undefined,
+        `Credential not saved: ${(error as Error).message}`));
+    }
     rebuildAdapters();
     repo.audit(null, req.staff!.username, "platform_gemini_key_changed", "installation-wide document AI credential saved; no provider request was made");
     res.redirect("/platform?msg=" + encodeURIComponent("Document AI credential saved. Provider calls remain gated by the approved runtime policy.") + "#installation");
@@ -2366,7 +2371,12 @@ export function createApp(deps: WebDeps): Express {
     setNoStore(res);
     const key = String(req.body.groq_api_key ?? "").trim();
     if (!key) return res.send(platformView(req, undefined, undefined, "No key entered — the existing key was kept."));
-    repo.setSecret("groq_api_key", key, repo.primaryOrganizationId());
+    try {
+      repo.setPlatformSecret("groq_api_key", key);
+    } catch (error) {
+      return res.status(400).send(platformView(req, undefined, undefined,
+        `Credential not saved: ${(error as Error).message}`));
+    }
     rebuildAdapters();
     repo.audit(null, req.staff!.username, "platform_groq_key_changed", "installation-wide Groq credential saved; no provider request was made");
     res.redirect("/platform?msg=" + encodeURIComponent("Groq credential saved. Provider calls remain gated by the approved runtime policy.") + "#installation");
@@ -2502,6 +2512,28 @@ export function createApp(deps: WebDeps): Express {
     repo.setOrganizationSuspended(id, null);
     repo.audit(null, req.staff!.username, "platform_organization_reactivated", `${organization.name} (#${id})`);
     return res.redirect(`/platform?msg=${encodeURIComponent(`${organization.name} is active again.`)}`);
+  });
+
+  // P3: platform-owner AI pause/resume. This writes only the workspace's
+  // `ai_paused` setting — the gateway and deferred worker already enforce it
+  // before any new dispatch. In-flight provider calls finish and settle
+  // normally; queued work stays queued; existing credit/provider reservations
+  // are neither released nor rewritten.
+  app.post("/platform/organizations/ai-pause", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    const id = Number(req.body.organization_id);
+    const organization = Number.isSafeInteger(id) ? repo.getOrganization(id) : undefined;
+    if (!organization) return res.status(404).send(platformView(req, "Unknown institution."));
+    const rawPaused = String(req.body.ai_paused ?? "").trim();
+    if (rawPaused !== "1" && rawPaused !== "0") {
+      return res.status(400).send(platformView(req, "AI pause state must be 1 (pause) or 0 (resume)."));
+    }
+    const paused = rawPaused === "1";
+    repo.setOrganizationSetting(id, "ai_paused", paused ? "1" : "0");
+    repo.audit(null, req.staff!.username, paused ? "platform_organization_ai_paused" : "platform_organization_ai_resumed",
+      `${organization.name} (#${id}): ${paused ? "new AI dispatch paused by the platform operator; existing reservations retained" : "AI dispatch resumed by the platform operator"}`);
+    return res.redirect(`/platform?msg=${encodeURIComponent(paused
+      ? `${organization.name}: new AI dispatch is paused. Local processing and existing reservations are unaffected.`
+      : `${organization.name}: AI dispatch resumed.`)}#institutions`);
   });
 
   // Operator discount on the current USD plan price. Setting one updates the
@@ -3804,11 +3836,7 @@ export function createApp(deps: WebDeps): Express {
   /** Gemini's secret is managed only in the installation secret store;
    *  the approved task policy supplies the model and environment variables
    *  never supply or replace the key. */
-  const geminiCredentials = (): { apiKey: string } | null => {
-    // The installation-wide key lives in the platform-owner tenant.
-    const apiKey = repo.getSecret("gemini_api_key", 1).trim();
-    return apiKey ? { apiKey } : null;
-  };
+  const geminiCredentials = (): { apiKey: string } | null => resolveGeminiCredentials(repo);
   const rebuildAdapters = () => {
     try {
       // Credential storage alone never enables a provider call. buildAdapters
@@ -3829,21 +3857,26 @@ export function createApp(deps: WebDeps): Express {
   // believe their subscription bought it.
   app.post("/settings/gemini", requireLogin, requireRole("admin"), requirePlatformAdmin, csrfCheck, (req, res) => {
     const back = (m: string) => `/settings?msg=${encodeURIComponent(m)}#connections`;
-    // Installation-scoped secret: organization 1 (the platform-owner tenant)
-    // holds it, and only a platform owner may write it.
-    const SECRET_OWNER = 1;
+    // Installation-scoped secret: resolved through the one platform-secret
+    // owner rule, and only a platform admin may write it.
     const key = String(req.body.gemini_api_key ?? "").trim();
     if (req.body.clear !== undefined) {
-      repo.deleteSecret("gemini_api_key", SECRET_OWNER);
+      repo.deletePlatformSecret("gemini_api_key");
       repo.setSetting("gemini_last_error", "");
       rebuildAdapters();
       repo.audit(null, req.staff!.username, "gemini_disabled", "API key removed — back to text/OCR reading");
       return res.redirect(back("Gemini key removed. Document reading falls back to text/OCR only."));
     }
-    if (!key && !repo.hasSecret("gemini_api_key", SECRET_OWNER)) {
+    if (!key && !repo.hasPlatformSecret("gemini_api_key")) {
       return res.redirect(back("Paste a Gemini API key first (get one from your provider account)."));
     }
-    if (key) repo.setSecret("gemini_api_key", key, SECRET_OWNER);
+    if (key) {
+      try {
+        repo.setPlatformSecret("gemini_api_key", key);
+      } catch (error) {
+        return res.redirect(back(`Credential not saved: ${(error as Error).message}`));
+      }
+    }
     rebuildAdapters();
     repo.audit(null, req.staff!.username, "gemini_credential_saved", "installation Gemini credential saved; no provider request was made");
     return res.redirect(back("Gemini credential saved; no provider call was made. Task models and provider work require the separate approved runtime policy."));

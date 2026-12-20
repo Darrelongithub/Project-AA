@@ -66,8 +66,10 @@ export function platformPage(opts: PlatformPageOptions): string {
   // Open holds only: a released/discarded row is history, not an action item.
   const held = repo.listIntakeHolds(200).filter((row) => row.completedAt === null && row.discardedAt === null).slice(0, 50);
   const heldOpen = repo.countOpenIntakeHolds();
-  const geminiConnected = repo.hasSecret("gemini_api_key", repo.primaryOrganizationId());
-  const groqConnected = repo.hasSecret("groq_api_key", repo.primaryOrganizationId());
+  const geminiStored = repo.hasPlatformSecret("gemini_api_key");
+  const geminiUsable = repo.hasUsablePlatformSecret("gemini_api_key");
+  const groqStored = repo.hasPlatformSecret("groq_api_key");
+  const groqUsable = repo.hasUsablePlatformSecret("groq_api_key");
   const publicOrigin = repo.getSetting("gmail_public_base_url", "").trim();
   const platformAdmins = repo.listStaff().filter((s) => Boolean(s.is_platform_admin));
 
@@ -75,6 +77,7 @@ export function platformPage(opts: PlatformPageOptions): string {
 
   const rows = organizations.map((org) => {
     const suspended = Boolean(org.suspendedAt);
+    const aiPaused = repo.getOrganizationSetting(org.id, "ai_paused", "0") === "1";
     const billingTone = ["active", "trialing"].includes(org.billingStatus) ? "b-green"
       : ["payment_failed", "expired"].includes(org.billingStatus) ? "b-red"
         : org.billingStatus === "cancel_at_period_end" ? "b-orange" : "b-gray";
@@ -94,6 +97,7 @@ export function platformPage(opts: PlatformPageOptions): string {
         <b>${esc(org.name)}</b><br>
         <span class="muted small mono">#${org.id} · ${esc(org.refPrefix)}</span>
         ${suspended ? `<br>${badge("suspended", "b-red")} <span class="small muted">${esc(org.suspendedReason ?? "no reason recorded")}</span>` : ""}
+        ${aiPaused ? `<br>${badge("AI paused", "b-orange")} <span class="small muted">new AI dispatch blocked; local processing continues</span>` : ""}
       </td>
       <td class="small">${esc(fmtDate(org.createdAt))}<br><span class="muted">${org.activeStaff}/${org.staffTotal} active</span></td>
       <td class="small">${org.cases}<br><span class="muted">${esc(relative(org.lastCaseAt))}</span></td>
@@ -111,6 +115,9 @@ export function platformPage(opts: PlatformPageOptions): string {
         <form method="post" action="/platform/reset-code" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><button class="btn ghost" type="submit">Admin reset code</button></form>
         <form method="post" action="/platform/organizations/discount" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="number" name="discount_percent" placeholder="Discount %" min="1" max="90" step="1" aria-label="Discount percent for ${esc(org.name)}" style="width:92px"><button class="btn ghost" type="submit">Set discount</button></form>
         ${org.planDiscountPercent ? `<form method="post" action="/platform/organizations/discount" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="hidden" name="discount_percent" value=""><button class="btn ghost" type="submit">Remove discount</button></form>` : ""}
+        ${aiPaused
+      ? `<form method="post" action="/platform/organizations/ai-pause" class="inline" style="margin-top:6px">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="hidden" name="ai_paused" value="0"><button class="btn ghost" type="submit">Resume AI</button></form>`
+      : `<form method="post" action="/platform/organizations/ai-pause" class="inline" style="margin-top:6px" onsubmit="return confirm('Pause new AI dispatch for ${esc(org.name)}? Existing reservations are retained and local processing continues.')">${csrfField(csrf)}<input type="hidden" name="organization_id" value="${org.id}"><input type="hidden" name="ai_paused" value="1"><button class="btn ghost" type="submit">Pause AI</button></form>`}
       </td>
     </tr>`;
   }).join("");
@@ -199,7 +206,7 @@ export function platformPage(opts: PlatformPageOptions): string {
     <section class="card" id="installation">
       <div class="card-head"><h2>Installation settings</h2><span class="muted small">Platform capability only</span></div>
       <dl class="kv">
-        <div><dt>Document AI (Gemini)</dt><dd>${geminiConnected ? badge("credential saved", "b-gray") : badge("OCR only", "b-gray")}
+        <div><dt>Document AI (Gemini)</dt><dd>${geminiUsable ? badge("credential saved", "b-gray") : geminiStored ? badge("stored · encryption required — not usable", "b-orange") : badge("OCR only", "b-gray")}
           <div class="small muted">One credential serves every institution. Tenant admins cannot see or change it. Saving a credential never makes a provider probe call; AI traffic requires a separate approved, bounded runtime policy. Active models are pinned per task in server-owned <span class="mono">AI_RUNTIME_POLICY_JSON</span>; this credential form does not select or change them. See <span class="mono">docs/ai-runtime-contract.md</span> in the repository.</div>
           ${repo.getSetting("gemini_last_error", "").trim() ? `<div class="small" style="color:var(--danger,#b42318)">Last recorded provider error: ${esc(repo.getSetting("gemini_last_error", ""))}</div>` : ""}
           ${opts.geminiMessage ? `<div class="small">${esc(opts.geminiMessage)}</div>` : ""}
@@ -209,7 +216,7 @@ export function platformPage(opts: PlatformPageOptions): string {
             <button class="btn ghost" type="submit">Save credential</button>
           </form>
         </dd></div>
-        <div><dt>Groq API</dt><dd>${groqConnected ? badge("credential saved", "b-gray") : badge("not set", "b-gray")}
+        <div><dt>Groq API</dt><dd>${groqUsable ? badge("credential saved", "b-gray") : groqStored ? badge("stored · encryption required — not usable", "b-orange") : badge("not set", "b-gray")}
           <div class="small muted">One platform-managed credential. Saving it never probes Groq or authorizes spend. Only the server-owned <span class="mono">AI_RUNTIME_POLICY_JSON</span> can approve exact models, task routes, budgets and dated data-processing terms.</div>
           <form method="post" action="/platform/groq" class="inline" style="margin-top:8px">
             ${csrfField(csrf)}

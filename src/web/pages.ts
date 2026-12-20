@@ -556,7 +556,7 @@ ${triageTile(triage)}
   <h2>Workspace</h2>
   <div class="kv">
     <div><span>Gmail</span><b>${esc(connection ? mailbox.label : "not connected")}${mailbox.connected && lastSync ? ` · synced ${esc(fmtDate(lastSync))}` : ""} <a class="small" href="/settings#connections">manage</a></b></div>
-    <div><span>Document AI (Gemini)</span><b>${repo.hasSecret("gemini_api_key", 1) ? c.geminiVisionEnabled ? "approved by runtime policy" : "credential saved · AI disabled" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
+    <div><span>Document AI (Gemini)</span><b>${repo.hasUsablePlatformSecret("gemini_api_key") ? c.geminiVisionEnabled ? "approved by runtime policy" : "credential saved · AI disabled" : "not set"} <a class="small" href="/settings#connections">manage</a></b></div>
     <div><span>Automation</span><b>${globalMode === "draft" ? "draft first" : "auto"} · <a class="small" href="/settings#automation">change</a></b></div>
     <div><span>Team</span><b>${team.filter((t) => t.active).length}/${team.length} active · <a class="small" href="/staff">Staff configuration</a></b></div>
     <div><span>Replies to date</span><b>${Number(accuracy.autoSends) + Number(accuracy.humanSends)}</b></div>
@@ -2559,8 +2559,8 @@ export function connectionsSection(c: Ctx, gmailRedirectUri?: string): string {
   // PPR P0-1: secrets are presence-only here — a settings page can never
   // read the stored credential value back out.
   const gClientSecret = connection?.client_secret.trim() ? "saved" : "";
-  const geminiKeySaved = repo.hasSecret("gemini_api_key", 1);
-  const groqKeySaved = repo.hasSecret("groq_api_key", 1);
+  const geminiKeySaved = repo.hasUsablePlatformSecret("gemini_api_key");
+  const groqKeySaved = repo.hasUsablePlatformSecret("groq_api_key");
   const platformOperator = c.user.is_platform_owner === true || c.user.is_platform_admin === true;
   // A complete credential tuple is NOT provider verification (F-05): only a
   // Google-verified row may claim "live sorting on" or offer sync/test. A
@@ -4068,7 +4068,7 @@ function configurationChecklist(c: Ctx): string {
   const connection = c.repo.getMailConnection(orgId);
   const mailbox = mailboxViewState(connection);
   const hasGmail = mailbox.connected && mailbox.key !== "sync_failed";
-  const hasGemini = c.repo.hasSecret("gemini_api_key", 1);
+  const hasGemini = c.repo.hasUsablePlatformSecret("gemini_api_key");
   const checks: Array<{ label: string; detail: string; href: string; done: boolean }> = [
     { label: "Name the organization", detail: "Give the workspace its identity", href: "/settings#organization", done: Boolean(c.institution && c.institution !== "Organization") },
     { label: "Create a case type", detail: "For example, Job application or Registration", href: "/config?tab=case-types", done: types.length > 0 },
@@ -4696,7 +4696,7 @@ export function securityConsolePage(c: Ctx): string {
   const mailbox = mailboxViewState(connection);
   const gmailLastSync = connection?.last_sync_at ?? "";
   const gmailLastError = (connection?.last_sync_error ?? "").trim();
-  const geminiConfigured = Boolean(c.geminiAvailable) || repo.hasSecret("gemini_api_key", 1);
+  const geminiConfigured = Boolean(c.geminiAvailable) || repo.hasUsablePlatformSecret("gemini_api_key");
   const geminiLastError = repo.getSetting("gemini_last_error", "").trim();
 
   const loginRows = snapshot.logins.map((row) => `<tr>

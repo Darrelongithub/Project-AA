@@ -43,7 +43,7 @@ export function eligibleForCheckout(repo: Repo, org: number, staff: number, cont
   if (balance.paymentHold || balance.reversalDebt || repo.getOrganizationSetting(org, "ai_paused", "0") === "1") return false;
   if (context.environment === "live") {
     const tasks = Object.values(loadAiDeploymentConfig().policy.tasks);
-    if (!repo.hasSecret("gemini_api_key", 1) || !tasks.some(t => t?.provider === "gemini" && !t.fallback)) return false;
+    if (!repo.hasUsablePlatformSecret("gemini_api_key") || !tasks.some(t => t?.provider === "gemini" && !t.fallback)) return false;
   }
   return true;
 }

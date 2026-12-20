@@ -240,6 +240,22 @@ does not depend on the subscription sweep or on Paystack being configured.
 `npm run ai:credits -- sweep --apply` runs the same local maintenance;
 `npm run ai:credits -- resolve <file> --apply` records an operator decision.
 
+**Pilot/test grants.** `npm run ai:credits -- grant <file> --apply` records a
+controlled manual grant from a JSON file with `organizationId`,
+`approvedByStaffId` (an active platform administrator), `credits`, `currency`
+(must equal the configured AI credit currency), `reason`, `businessKey`
+(idempotency key) and optional `expiresAt`. The entry is a `manual` ledger
+grant with `amount_minor = 0` — no payment is claimed — and replaying the same
+business key with the same facts is a no-op; reusing it with different facts
+is refused. The grant is audited (`ai_pilot_credits_granted`). Credits never
+bypass the owner-approved deployment policy, provider data policies, trusted
+adapters, spend/rate budgets, or a workspace AI pause: the gateway re-checks
+all of them before any dispatch. Installation AI credentials likewise require
+working `SECRETS_ENCRYPTION_KEY` encryption (saves are refused without it, and
+legacy plaintext AI rows are never used), are filed under the single resolved
+platform-secret owner (the named `primary_organization_id` tenant), and a
+workspace's `ai_paused` switch is set from the platform console.
+
 ## 7. Operator resolution (never inferred)
 
 Unknown provider costs and aged holds are resolved only by an explicit
