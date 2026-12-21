@@ -9,15 +9,15 @@ review notes and are never counted.
 | Item | Value |
 | --- | --- |
 | Starting commit | `b497e0cf6f5794f6a67fae649c6d2db334230ab8` |
-| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06) → `46e5dde` (ledger checkpoint) → `316a192` (batch 3: BH-07, BH-08) |
+| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06) → `46e5dde` (ledger checkpoint) → `316a192` (batch 3: BH-07, BH-08) → `1845cc4` (ledger batch-3 outcome) → `4f02433` (batch 4: BH-09 + timing-safe CSRF hardening) |
 | PR | #78 open against main — **not merged, no auto-merge** (https://github.com/Darrelongithub/Project-AA/pull/78) |
-| Confirmed bugs | **8 distinct root causes** (BH-01 High, BH-02/03/05/07/08 Medium, BH-04/06 Low), each with a failing test written first |
-| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1556 passed / 4 skipped / 0 failed** (+12 new tests, 0 regressions); typecheck + build PASS |
+| Confirmed bugs | **9 distinct root causes** (BH-01 High, BH-02/03/05/07/08 Medium, BH-04/06/09 Low), each with a failing test written first |
+| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1557 passed / 4 skipped / 0 failed** (+13 new tests, 0 regressions); typecheck + build PASS |
 | Skips / env limits | 4 pre-existing skips unchanged; native `canvas` not buildable in sandbox (unused by `src/`); node headers fetched via `npm_config_nodedir`; egress restricted to npm/GitHub/PyPI; no Windows host for live installer runs |
 | Migration / rollback notes | Two additive columns via `ARS_ADDITIONS` (`scheduled_emails.attempt_anchor`, `retry_recipients`) — forward-only, no destructive change; rollback = redeploy previous release, columns are ignored by old code (old code reads `SELECT *` into an interface without them — safe) |
 | Live-device acceptance gaps | No live Gmail/Paystack/provider calls, no real mailbox, no Windows device — payment webhook replay and desktop-auth flows verified only by synthetic tests |
 | Living Doc | Checkpoint appended to "Darrel × Arena — Living Conversation Memory" (Google Doc) |
-| Resumable next steps | DONE: evidence-gate pass, case-matching pass, candidate (l) → BH-07/BH-08, two consecutive clean rescans (3 and 4). Remaining: owner review/merge of PR #78; optional deeper passes (Windows installer — no sources in repo; webhook parked/skip candidate (d); doc-drift candidate (a)) |
+| Resumable next steps | DONE: evidence-gate pass, case-matching pass, candidate (l) → BH-07/BH-08, two consecutive clean rescans (3 and 4), candidate sweep batch 4 ((a)(b)(d)(g)(h)(i)(j) resolved → BH-09 + hardening), logs/redaction spot check clean. Remaining: owner review/merge of PR #78; optional deeper passes (Windows installer — no sources in repo); candidates (c) ledger dup-key labeling and (e) 0-attachment asymmetry remain deprioritized with no demonstrated defect |
 
 ## Baseline / environment
 
@@ -138,23 +138,34 @@ review notes and are never counted.
 - **Regression tests**: `test/bug-hunt-ar-sweeps.test.ts` → BH-08 (pause) and BH-08b (disconnected mailbox); both failing pre-fix.
 - **Fix**: in the fall-through, a no-case recipient under a transient condition (paused or no delivering connection) defers with a log and no record; draft/approve-mode no-case recipients get a `review_needed` notification in addition to the honest history row. Applicant paths unchanged (real drafts).
 
+### BH-09 — Low — suspension guard exempts only the raw platform-admin flag
+
+- **Commit / location**: `4f02433` — `src/web/server.ts` suspension guard (pre-fix line ~236, `staff.is_platform_admin === true`).
+- **Violated invariant**: the guard's own documented contract — "Platform operators are exempt so they can investigate" — and parity with every console route guard, which runs `isPlatformOperator` (raw operator grant **or** named head-office administrator). The guard implemented a strictly narrower exemption than the rest of the platform-operator surface.
+- **Minimal repro**: `setSetting("primary_organization_id", orgId)`; log in as that org's admin (no raw grant — derives platform-owner); `setOrganizationSuspended(orgId, …)` **without** purging sessions (the surviving-session window the guard exists for); GET `/` → 403 suspended page, GET `/platform` → 403. The identical session with `is_platform_admin` → 200 on both.
+- **Expected**: a platform operator by either appointment passes the guard (console reachable → workspace restorable); ordinary staff of the suspended workspace are still refused.
+- **Actual (pre-fix)**: the named-head-office owner was refused on every path including the console and `/org/switch`, while a raw-granted colleague with identical standing could investigate and reactivate — a two-tier operator definition at the one guard that gates everything.
+- **Impact**: recovery-path lockout for owner-appointed operators (narrow trigger: surviving session + suspended active workspace — e.g. a cross-org operator whose active tenant was suspended by a colleague); inconsistent operator semantics.
+- **Regression test**: `test/suspension-all-paths.test.ts` → BH-09 (owner 200 on `/` and `/platform`, control clerk of the same workspace 403); failing pre-fix (owner got 403).
+- **Fix**: `if (!staff || isPlatformOperator(staff)) return next();` — the exact predicate the console's `requirePlatformAdmin` runs. Both flags are live per request: `getSession` recomputes `is_platform_owner` from the named head office every call, and `authMiddleware` re-reads the raw grant.
+
 ## Resolved / not a bug (recorded so they are not re-hunted)
 
 - **Candidate (f)** `updateSupportTicket WHERE id=?` — caller is `ars-routes.ts:1147` under `requirePlatformAdmin` (platform console scope); not a tenant-isolation defect.
-- **Candidate (i)** `caseTypeVisibleTo` org predicate — org check present; no cross-tenant leak.
+- ~~**Candidate (i)** `caseTypeVisibleTo` org predicate~~ — org check present; no cross-tenant leak. (Distinct from the suspension-guard candidate, also lettered (i) in the original triage list, now promoted to **BH-09**.)
 - **Mailbox-lifecycle leads F-01/F-02** (older hunt P1s) — both fixed in current main (generation transition in `connections.ts`; `revoked_token` re-throw in `ingestion/index.ts`).
 - **Backup/restore spot check** — `RestoreSourceIsTargetError` guard and RESTORE_DRILL messaging correct.
 - **`src/ai/workspace-ai.ts` spot check** — fail-closed enablement intact; `generativeDataSharingApproved` is structurally always false (fail-closed), no defect.
 - **Bulk-campaign + manual-send billing gap** — staff-initiated sends match the feature-13 manual-send design; not a lockout bypass. (Only the *automated* sweep was confirmed as BH-01.)
-- **Unconfirmed / deprioritized candidates** (not counted): (a) `requirePlatformOwner` ≡ `requirePlatformAdmin` doc drift; (b) `csrfCheck` non-constant-time compare; (c) delivery-ledger duplicate-key race labeling; (d) webhook claim released on parked/skip paths; (e) 0-attachment admission asymmetry; (g) `markUncertain` multi-statement txn; (h) `assertBudgets` counts stale uncertain ops (conservative); (i) suspension guard exempts only `is_platform_admin`; (j) followup rung silently skipped when template missing. ~~(l) `reminder_history` `'failed'` rows~~ — promoted to **BH-07**.
+- **Unconfirmed / deprioritized candidates** (not counted): ~~(a) `requirePlatformOwner` ≡ `requirePlatformAdmin` doc drift~~ — resolved batch 4: both guards share `isPlatformOperator` by design (appointments fail closed: explicit grant or named head office; the org-1 default confers nothing) — the "stricter than" doc comment was stale and was corrected; ~~(b) `csrfCheck` non-constant-time compare~~ — fixed batch 4 as hardening (length-guarded `crypto.timingSafeEqual`, not counted as a defect); (c) delivery-ledger duplicate-key race **labeling** — deprioritized, no behavioral defect demonstrated (the unique index + CAS outcomes are the guard); ~~(d) webhook claim released on parked/skip paths~~ — resolved batch 4: retry converges because identity matches a known sender in any thread, webhook mail carries `attachments: []` (the post-creation provenance throw is unreachable), and the release paths had no case to strand; (e) 0-attachment admission asymmetry — deprioritized, no defect demonstrated; ~~(g) `markUncertain` multi-statement txn~~ — resolved: both UPDATEs run inside `db.transaction(…).immediate()` (`credits.ts:422`); ~~(h) `assertBudgets` counts stale uncertain ops~~ — resolved: fail-closed by design (stale reservations expire via `expireReservationsInside`, daily windows age out, `uncertain` requires explicit reconcile — conservative direction only); ~~(i) suspension guard exempts only `is_platform_admin`~~ — promoted to **BH-09**; ~~(j) followup rung silently skipped when template missing~~ — resolved: every org-creation path seeds `missing_documents` (`server.ts:518/2581/3102`, `repo.ts:5741`, `seed.ts`), there is no in-app template delete route, and `renderTemplate` is non-throwing — the `if (tpl)` guard is defense against direct-DB tampering only, and ladder exhaustion still escalates to a human. ~~(l) `reminder_history` `'failed'` rows~~ — promoted to **BH-07**.
 
 ## Score
 
-**8 distinct confirmed root causes** (BH-01 … BH-08), each with a failing regression test written first and passing after the fix.
+**9 distinct confirmed root causes** (BH-01 … BH-09), each with a failing regression test written first and passing after the fix.
 
 ## Review passes covered so far
 
-auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, batches 1–3) · backup/restore spot · workspace-AI spot · ARS repo routes scoping · evidence/confidence gates (pass 7) · case matching/frozen config (pass 8) · consent/checkout · metering resets · AI reservations · OCR internals · desktop auth · **two consecutive clean targeted rescans (outbound send sites; session/permission invalidation)**.
+auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, batches 1–3) · backup/restore spot · workspace-AI spot · ARS repo routes scoping · evidence/confidence gates (pass 7) · case matching/frozen config (pass 8) · consent/checkout · metering resets · AI reservations · OCR internals · desktop auth · logs/secret-redaction spot check (batch 4) · **two consecutive clean targeted rescans (outbound send sites; session/permission invalidation)**.
 
 Not deep-dived (documented gaps): Windows installer packaging (no installer sources in this repo — external), a live Windows device run, and live-provider acceptance (synthetic only by constraint).
 
@@ -176,3 +187,10 @@ Not deep-dived (documented gaps): Windows installer packaging (no installer sour
 - Targeted rescan 3 (every direct `sender.send` site in `src/`) — **clean**: exactly four sites (delivery ledger choke point, scheduled sweep raw path, followup dispatch raw path, bulk campaign); each now enumerated with its gates; no ungated sender remains.
 - Targeted rescan 4 (session/permission invalidation post-BH-06) — **clean**: every credential change purges sessions (reset, self, admin, deactivation, org purge); role and platform-admin changes are re-read live per request, so no stale session carries old privileges.
 - **Two consecutive clean targeted rescans achieved (3 and 4)** — stop condition satisfied alongside the pass coverage above.
+
+### Pass log (batch 4 — candidate-resolution sweep)
+
+- Logs / secret-redaction spot check — **clean**: `gmailAlertAuth` prints only the OAuth URL ("No credentials were printed"), reset codes are never logged, `billing-routes` logs `error.code` only, Paystack errors are fixed strings or the provider message sliced to 160 chars, the webhook signature check uses `crypto.timingSafeEqual`.
+- Candidate sweep outcomes: (a)(d)(g)(h)(j) resolved not-a-bug (details in the resolved list above); (b) fixed as hardening (timing-safe CSRF); **(i) promoted to BH-09** and fixed test-first; (c)(e) remain deprioritized with no demonstrated defect.
+- BH-09 verified: red pre-fix (owner 403 on `/` and `/platform`), green post-fix; control clerk still 403. Targeted suites after the fix — suspension-all-paths, platform-console, saas-readiness, tenant-attribution, web, safe-by-default, mailbox-lifecycle: **124/124 PASS**; CSRF-sensitive suites (web, auth-cookies, forgot-password, desktop-auth, safe-by-default): **95/95 PASS**; webhook suites (hostile/ingest/settings-ui): **57/57 PASS**; typecheck PASS.
+- Full suite after batch 4: **171 files / 1557 passed / 4 skipped / 0 failed (297.27s)** — +1 test (BH-09), 0 regressions.
