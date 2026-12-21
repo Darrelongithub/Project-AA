@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS extraction_provenance (
   content_sha256 TEXT NOT NULL,
   extraction_config_version TEXT NOT NULL,
   extraction_method TEXT NOT NULL,
-  source_kind TEXT NOT NULL CHECK (source_kind IN ('pdf_text','embedded_ocr','page_raster_ocr','image_ocr','gemini_vision','none')),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('pdf_text','embedded_ocr','page_raster_ocr','image_ocr','gemini_vision','cloud_vision','none')),
   page_count INTEGER CHECK (page_count IS NULL OR page_count BETWEEN 0 AND 100000),
   pages_processed INTEGER CHECK (pages_processed IS NULL OR pages_processed BETWEEN 0 AND 100000),
   ocr_elapsed_ms INTEGER CHECK (ocr_elapsed_ms IS NULL OR ocr_elapsed_ms BETWEEN 0 AND 9007199254740991),
@@ -273,6 +273,22 @@ CREATE TABLE IF NOT EXISTS extraction_cache (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   expires_at TEXT NOT NULL,
   UNIQUE (organization_id, content_sha256, extraction_config_version)
+);
+CREATE TABLE IF NOT EXISTS cloud_vision_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  operation_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('reserved','settled','uncertain','released')),
+  requested_units INTEGER NOT NULL CHECK (requested_units BETWEEN 0 AND 9007199254740991),
+  billed_units INTEGER NOT NULL DEFAULT 0 CHECK (billed_units BETWEEN 0 AND 9007199254740991),
+  pages INTEGER NOT NULL DEFAULT 0 CHECK (pages BETWEEN 0 AND 9007199254740991),
+  customer_charge_minor INTEGER NOT NULL DEFAULT 0 CHECK (customer_charge_minor = 0),
+  provider_cost_minor INTEGER,
+  cost_currency TEXT,
+  error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, operation_key)
 );
 `;
 
@@ -294,6 +310,8 @@ CREATE INDEX IF NOT EXISTS idx_ai_topup_orders_org_recent ON ai_topup_orders(org
 CREATE INDEX IF NOT EXISTS idx_ai_payment_events_work ON ai_credit_payment_events(status, id);
 CREATE INDEX IF NOT EXISTS idx_extraction_provenance_org_recent ON extraction_provenance(organization_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_extraction_cache_expiry ON extraction_cache(organization_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_cloud_vision_usage_org_month ON cloud_vision_usage(organization_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cloud_vision_usage_status ON cloud_vision_usage(status, created_at);
 CREATE TRIGGER IF NOT EXISTS workflow_versions_no_update BEFORE UPDATE ON workflow_versions BEGIN SELECT RAISE(ABORT, 'workflow versions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS workflow_versions_no_delete BEFORE DELETE ON workflow_versions BEGIN SELECT RAISE(ABORT, 'workflow versions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS workflow_activations_no_update BEFORE UPDATE ON workflow_activations BEGIN SELECT RAISE(ABORT, 'workflow activations are append-only'); END;

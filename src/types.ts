@@ -22,7 +22,7 @@ export type DocType = "request_form" | "id" | "birth_cert" | "passport_photo" | 
 export const DOC_TYPES: DocType[] = ["request_form", "id", "birth_cert", "passport_photo", "supporting_document", "unknown"];
 
 /** "none" = every tier failed (or the attachment was rejected outright). */
-export type ExtractionMethod = "pdf_text" | "ocr" | "pdf_raster" | "gemini_vision" | "none";
+export type ExtractionMethod = "pdf_text" | "ocr" | "pdf_raster" | "gemini_vision" | "cloud_vision" | "none";
 export type Confidence = "high" | "medium" | "low";
 
 /** Blocking flag types feed the rules engine; duplicate_submission is informational. */
@@ -436,9 +436,20 @@ export interface VisionExtraction {
   text: string;
   fields: ExtractedFields;
   confidence: Confidence;
+  /** Which vision provider produced this reading, when known. The stored
+   *  extraction method mirrors this attribution ("gemini_vision" vs
+   *  "cloud_vision"); provider-level cost tracking lives in the respective
+   *  ledgers (AI credits vs the Cloud Vision usage ledger). */
+  provider?: "gemini" | "cloud_vision" | "mock";
 }
 
-export type ExtractionProvenanceSourceKind = "pdf_text" | "embedded_ocr" | "page_raster_ocr" | "image_ocr" | "gemini_vision" | "none";
+/** Why an attachment ended unreadable — drives the workspace unclear-document
+ *  policy (request clearer copy / hold for review) without string matching. */
+export type ExtractionFailureKind =
+  | "oversized" | "encrypted" | "corrupt" | "timeout" | "empty"
+  | "vision_unavailable" | "unreadable";
+
+export type ExtractionProvenanceSourceKind = "pdf_text" | "embedded_ocr" | "page_raster_ocr" | "image_ocr" | "gemini_vision" | "cloud_vision" | "none";
 
 /** Non-content execution metadata persisted in the append-only extraction ledger. */
 export interface ExtractionProvenanceMetadata {
@@ -470,6 +481,10 @@ export interface ExtractionResult {
    * and quoted, in friendly words, in applicant replies.
    */
   failure_reason?: string | null;
+  /** Machine-readable unreadable kind (see ExtractionFailureKind). */
+  failure_kind?: ExtractionFailureKind;
+  /** Vision provider that produced a vision-tier reading, when known. */
+  vision_provider?: "gemini" | "cloud_vision" | "mock";
   /**
    * True when only PART of the file could be read (pages beyond the cap, a
    * rendering time budget, pages too large to rasterise). The score is capped

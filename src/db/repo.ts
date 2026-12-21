@@ -218,7 +218,7 @@ export const ORGANIZATION_SETTING_DEFAULTS: Record<string, string> = {
 };
 
 /** PPR P0-1: the only keys that may live in the secrets store. */
-export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "gmail_client_secret", "gmail_refresh_token", WEBHOOK_KEY_SECRET];
+export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "cloud_vision_api_key", "gmail_client_secret", "gmail_refresh_token", WEBHOOK_KEY_SECRET];
 
 /**
  * Secrets that belong to the SERVICE rather than to one customer's mailbox —
@@ -226,7 +226,7 @@ export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key",
  * tenant (organization 1), and are readable as "unset" during the one window
  * where no tenant exists yet: before first-run setup creates the first one.
  */
-export const PLATFORM_SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key"];
+export const PLATFORM_SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "cloud_vision_api_key"];
 export const GENERIC_STAGE_PRESET: Array<{ id: string; label: string }> = [
   { id: "application_received", label: "Received" },
   { id: "documents_received", label: "Information received" },
@@ -1865,14 +1865,14 @@ export class Repo {
         !Number.isSafeInteger(input.attachmentIndex) || input.attachmentIndex < 0 || input.attachmentIndex > 1000 ||
         !/^[a-f0-9]{64}$/i.test(input.contentSha256) ||
         !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(configVersion) ||
-        !["pdf_text", "ocr", "pdf_raster", "gemini_vision", "none"].includes(input.extractionMethod) ||
+        !["pdf_text", "ocr", "pdf_raster", "gemini_vision", "cloud_vision", "none"].includes(input.extractionMethod) ||
         !["staff", "workflow", "system"].includes(input.actorKind)) {
       throw new Error("Invalid extraction provenance identity or version.");
     }
     const metadata = input.provenance;
     if (!metadata || typeof metadata !== "object") throw new Error("Invalid extraction provenance measurements.");
     const expectedKinds: Record<Exclude<ExtractionMethod, "ocr">, ExtractionProvenanceSourceKind> = {
-      pdf_text: "pdf_text", pdf_raster: "page_raster_ocr", gemini_vision: "gemini_vision", none: "none",
+      pdf_text: "pdf_text", pdf_raster: "page_raster_ocr", gemini_vision: "gemini_vision", cloud_vision: "cloud_vision", none: "none",
     };
     const sourceKindValid = input.extractionMethod === "ocr"
       ? metadata.sourceKind === "embedded_ocr" || metadata.sourceKind === "image_ocr"

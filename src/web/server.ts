@@ -21,6 +21,12 @@ import {
   AI_COST_DISCLOSURE_TEXT, AI_COST_DISCLOSURE_VERSION,
   acceptWorkspaceAiCostDisclosure, disableWorkspaceAi, workspaceAiState,
 } from "../ai/workspace-ai";
+import {
+  CLOUD_VISION_DATA_SHARING_TEXT, CLOUD_VISION_DATA_SHARING_VERSION, CLOUD_VISION_PAID_ENABLED,
+  applyUnclearDocumentSettings, cloudVisionMonthlySummary, loadCloudVisionConfig,
+  resolveCloudVisionApiKey, resolveUnclearDocumentPlan,
+  type CloudVisionFailureAction, type UnclearDocumentPolicy,
+} from "../extraction/cloudVision";
 import { mountBillingRoutes } from "./billing-routes";
 import { mountArsRoutes } from "./ars-routes";
 import { ArsRepo } from "../db/ars-repo";
@@ -2463,6 +2469,23 @@ export function createApp(deps: WebDeps): Express {
     res.redirect("/platform?msg=" + encodeURIComponent("Groq credential saved. Provider calls remain gated by the approved runtime policy.") + "#installation");
   });
 
+  // Platform-managed Cloud Vision credential (OCR fallback). No provider
+  // probe and no policy change: the adapter resolves this credential per
+  // call, so no adapter rebuild is needed. Paid usage stays disabled.
+  app.post("/platform/cloud-vision", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
+    setNoStore(res);
+    const key = String(req.body.cloud_vision_api_key ?? "").trim();
+    if (!key) return res.send(platformView(req, undefined, undefined, "No key entered — the existing key was kept."));
+    try {
+      repo.setPlatformSecret("cloud_vision_api_key", key);
+    } catch (error) {
+      return res.status(400).send(platformView(req, undefined, undefined,
+        `Credential not saved: ${(error as Error).message}`));
+    }
+    repo.audit(null, req.staff!.username, "platform_cloud_vision_key_changed", "installation-wide Cloud Vision credential saved; no provider request was made");
+    res.redirect("/platform?msg=" + encodeURIComponent("Cloud Vision credential saved. It is used only for opted-in workspaces within the free allowance; paid usage remains disabled.") + "#installation");
+  });
+
   app.post("/platform/public-origin", requireLogin, requirePlatformAdmin, csrfCheck, (req, res) => {
     setNoStore(res);
     const raw = String(req.body.public_origin ?? "").trim();
@@ -2757,6 +2780,28 @@ export function createApp(deps: WebDeps): Express {
           disclosureSha256: sha256(AI_COST_DISCLOSURE_TEXT),
         };
       })(),
+      unclearDocuments: (() => {
+        const plan = resolveUnclearDocumentPlan(repo, orgId);
+        const config = loadCloudVisionConfig();
+        const summary = cloudVisionMonthlySummary(repo, orgId, config, utcNow);
+        return {
+          policy: plan.policy,
+          failureAction: plan.failureAction,
+          visionOptin: plan.visionOptin,
+          effectiveAction: plan.effectiveAction,
+          ack: plan.ack ? { version: plan.ack.version, username: plan.ack.username, acceptedAt: plan.ack.acceptedAt } : null,
+          ackCurrent: plan.ackCurrent,
+          disclosureVersion: CLOUD_VISION_DATA_SHARING_VERSION,
+          disclosureText: CLOUD_VISION_DATA_SHARING_TEXT,
+          disclosureSha256: sha256(CLOUD_VISION_DATA_SHARING_TEXT),
+          credentialConfigured: resolveCloudVisionApiKey(repo) !== null,
+          poolUsed: summary.poolUsed,
+          poolLimit: summary.poolLimit,
+          workspaceUsed: summary.workspaceUsed,
+          workspaceLimit: summary.workspaceLimit,
+          paidEnabled: CLOUD_VISION_PAID_ENABLED,
+        };
+      })(),
     };
     res.send(aiUsagePage(c(req), data));
   });
@@ -2794,6 +2839,38 @@ export function createApp(deps: WebDeps): Express {
       res.redirect("/ai-usage?msg=" + encodeURIComponent("Workspace AI disabled for this workspace. Local processing continues without AI credits."));
     } catch (error) {
       res.redirect("/ai-usage?msg=" + encodeURIComponent(error instanceof Error ? error.message : "Workspace AI could not be disabled."));
+    }
+  });
+
+  // Unclear-document policy + Cloud Vision opt-in: home-workspace
+  // administrators only, same guard as /ai-usage. Cloud Vision is separate
+  // from generative-AI enablement above; opting in additionally requires
+  // the current data-sharing acknowledgement (SHA-256 checked server-side).
+  app.post("/ai-usage/unclear-policy", requireLogin, requireRole("admin"), csrfCheck, (req, res) => {
+    const orgId = req.staff!.organization_id;
+    if (!orgId || req.staff!.demo || repo.getStaff(req.staff!.id)?.organization_id !== orgId) {
+      return res.status(403).send("403 — unclear-document settings can be changed only by an administrator of this workspace.");
+    }
+    const visionOptin = req.body.vision_optin === "1";
+    if (visionOptin) {
+      const digest = typeof req.body.ack_sha256 === "string" ? req.body.ack_sha256 : "";
+      if (digest !== sha256(CLOUD_VISION_DATA_SHARING_TEXT)) {
+        return res.redirect("/ai-usage?msg=" + encodeURIComponent("The Cloud Vision data-sharing disclosure shown here does not match the server copy. Reload AI usage and acknowledge the current disclosure."));
+      }
+    }
+    try {
+      applyUnclearDocumentSettings(repo, orgId,
+        { staffId: req.staff!.id, username: req.staff!.username },
+        {
+          policy: String(req.body.unclear_policy ?? "") as UnclearDocumentPolicy,
+          failureAction: String(req.body.failure_action ?? "") as CloudVisionFailureAction,
+          visionOptin,
+          ackVersion: typeof req.body.ack_version === "string" ? req.body.ack_version : "",
+          ackAccepted: req.body.ack_accept === "1",
+        });
+      res.redirect("/ai-usage?msg=" + encodeURIComponent("Unclear-document settings saved. Cloud Vision still requires a platform credential and free allowance before it can run."));
+    } catch (error) {
+      res.redirect("/ai-usage?msg=" + encodeURIComponent(error instanceof Error ? error.message : "Unclear-document settings could not be saved."));
     }
   });
 

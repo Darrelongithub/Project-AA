@@ -149,6 +149,7 @@ describe("extraction provenance ledger", () => {
 
     const vision = await extractAttachment(image, {
       ocr: async () => "1111 llll ???",
+      visionProvider: "generative",
       vision: {
         extractDocument: async () => ({
           document_type: "id", text: ocrText, fields: { name: "JOHN DOE", idNumber: "12345678" }, confidence: "medium",
@@ -162,6 +163,7 @@ describe("extraction provenance ledger", () => {
 
     const consultedButUnreadable = await extractAttachment(image, {
       ocr: async () => "1111 llll ???",
+      visionProvider: "generative",
       vision: { extractDocument: async () => null },
     });
     expect(consultedButUnreadable.method).toBe("none");

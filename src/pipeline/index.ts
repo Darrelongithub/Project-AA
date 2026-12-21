@@ -32,7 +32,9 @@ import type {
 import { recordDocuments } from "../matching";
 import { envInt } from "../util/envnum";
 import { resolveIdentity } from "../matching/identity";
-import { computeConfidence, extractAttachment, EXTRACTION_CONFIG_VERSION, MIN_AUTO_PASS_SCORE } from "../extraction/extract";
+import { computeConfidence, extractAttachment, EXTRACTION_CONFIG_VERSION, MIN_AUTO_PASS_SCORE, type VisionProviderSelection } from "../extraction/extract";
+import { resolveCloudVisionApiKey, resolveUnclearDocumentPlan } from "../extraction/cloudVision";
+import { generativeDispatchAllowed } from "../ai/workspace-ai";
 import { consistencyCheck } from "../extraction/crosscheck";
 import { readBackText, documentIssuesText, internalNote } from "../extraction/feedback";
 import { decide, docLabel, normalizeName } from "../rules";
@@ -595,11 +597,47 @@ async function processEmailInner(
     }
   }
 
+  // ── Tier-3 vision provider selection (explicit, singular, fail-closed) ──
+  // The workspace's unclear-document policy decides what may run when local
+  // extraction fails — never adapter presence:
+  //   • policy "cloud_vision" + opt-in + current acknowledgement + platform
+  //     credential → Cloud Vision OCR ONLY. Its failure, timeout or decline
+  //     never falls through to generative vision; the configured failure
+  //     action (request clearer / hold) applies instead.
+  //   • policy "hold_review" / "request_clearer" → NO provider runs.
+  //   • policy "cloud_vision" with gates incomplete → NO provider runs
+  //     (held). Generative vision is never substituted for a missing Cloud
+  //     opt-in, and Cloud opt-in never substitutes for generative approvals.
+  // Generative vision additionally requires its OWN gates — workspace
+  // enablement + current extra-cost acceptance + provider/data-sharing
+  // approval (generativeDispatchAllowed). That approval mechanism has not
+  // shipped yet, so the predicate is fail-closed and the pipeline never
+  // selects generative vision today; extract.ts still supports the explicit
+  // selection for direct callers. When the disclosure track lands, the
+  // branch below activates — still never under hold/clearer policies and
+  // never after a Cloud Vision attempt (selection is singular).
+  const visionPlan = resolveUnclearDocumentPlan(repo, intakeOrganizationId);
+  let visionProvider: VisionProviderSelection = "none";
+  if (visionPlan.policy === "cloud_vision" && visionPlan.cloudAllowed && resolveCloudVisionApiKey(repo)) {
+    visionProvider = "cloud_vision";
+  } else if (visionPlan.policy === "cloud_vision" && generativeDispatchAllowed(repo, intakeOrganizationId)) {
+    visionProvider = "generative";
+  }
+
   // ── Extraction with duplicate detection (features 5, 6, 22) ─────────────
   const extractions = [];
   const duplicateFlags: DerivedFlag[] = [];
   for (const [attachmentIndex, att] of email.attachments.entries()) {
-    const res = await extractAttachment(att, { vision: adapters.vision, ocr: adapters.ocr, organizationId: intakeOrganizationId });
+    const res = await extractAttachment(att, {
+      // Only the selected provider's adapter is passed (defense in depth on
+      // top of extract.ts's selection check): an unselected provider cannot
+      // be invoked even if it was constructed by buildAdapters.
+      vision: visionProvider === "generative" ? adapters.vision : undefined,
+      cloudVision: visionProvider === "cloud_vision" ? adapters.cloudVision : undefined,
+      visionProvider,
+      ocr: adapters.ocr,
+      organizationId: intakeOrganizationId,
+    });
     if (!res.provenance) throw new Error("Extraction completed without required provenance metadata.");
     repo.recordExtractionProvenance({
       organizationId: intakeOrganizationId,
@@ -632,7 +670,7 @@ async function processEmailInner(
         // A routing hint cannot turn unreadable bytes or vision guesses into reliable evidence.
         if (res.method !== "none") {
           const confidence = computeConfidence({ text: res.text, fields: res.fields, docType: res.document_type, method: res.method,
-            tier: res.method === "pdf_text" ? "high" : res.method === "gemini_vision" ? res.confidence : "medium" });
+            tier: res.method === "pdf_text" ? "high" : res.method === "gemini_vision" || res.method === "cloud_vision" ? res.confidence : "medium" });
           // A routing hint may rename the document; it must not UPGRADE a file
           // we only partly read (page cap, render budget). That cap survives.
           const score = res.partial_read ? Math.min(confidence.score, res.confidence_score ?? confidence.score) : confidence.score;
@@ -1049,6 +1087,47 @@ async function processEmailInner(
     autoKind = activeDocs.length === 0 ? "docs_request" : "missing_docs";
   } else {
     queueForHuman = true;
+  }
+
+  // ── Unclear-document policy (workspace-configured) ───────────────────────
+  // A document that every OCR tier (local text, local OCR, and — when the
+  // workspace opted in — Cloud Vision) could not read never silently passes:
+  // the case stays held for a person, and the configured action decides the
+  // applicant-facing follow-up. "request_clearer" selects the existing
+  // missing-documents reply (which quotes each document's failure reason);
+  // evidence qualification below still holds that draft for staff approval,
+  // and a queued clearer-copy request is never drafted twice. Encrypted,
+  // corrupt, oversized or empty files are not "unclear" — a clearer copy
+  // cannot fix them, so they always hold for review.
+  {
+    const unreadableNew = extractions.filter((e) => e.method === "none"
+      && (e.failure_kind === "unreadable" || e.failure_kind === "vision_unavailable"));
+    if (unreadableNew.length > 0 && !humanTriageOnly) {
+      const unclearPlan = resolveUnclearDocumentPlan(repo, intakeOrganizationId);
+      // The explicit workspace policy overrides only the generic factual
+      // status-answer suggestion (chain or default rule); a workflow rule's
+      // custom template still stands and the case remains held either way.
+      const statusSuggestionOnly = autoKind === "status_answer"
+        && (ruleTemplateKey === null || ruleTemplateKey === "status_answer");
+      if (unclearPlan.effectiveAction === "request_clearer" && classifierHold === null
+        && (autoKind === null || statusSuggestionOnly)
+        && (ruleTemplateKey === null || ruleTemplateKey === "status_answer")) {
+        const alreadyQueued = repo.queuedOutbox(applicant.id)?.template_key === "missing_documents";
+        if (alreadyQueued) {
+          repo.audit(applicant.id, "system", "unclear_document_clearer_skipped_duplicate",
+            `unclear-document policy=request_clearer: a clearer-copy request is already queued for this case; no duplicate drafted (${unreadableNew.length} unreadable document(s))`);
+        } else {
+          autoKind = "missing_docs";
+          ruleTemplateKey = null;
+          queueForHuman = true;
+          repo.audit(applicant.id, "system", "unclear_document_clearer_requested",
+            `unclear-document policy=${unclearPlan.policy} action=request_clearer: ${unreadableNew.length} unreadable document(s) — clearer copy requested via the held missing-documents draft`);
+        }
+      } else {
+        repo.audit(applicant.id, "system", "unclear_document_policy_applied",
+          `unclear-document policy=${unclearPlan.policy} action=${unclearPlan.effectiveAction}: ${unreadableNew.length} unreadable document(s) held for review`);
+      }
+    }
   }
 
   // ── Draft-first mode (v3 feature 17): a global or per-category setting can

@@ -97,6 +97,34 @@ export function workspaceAiDispatchBlocked(repo: Repo, organizationId: number): 
 }
 
 /**
+ * Generative provider/data-sharing approval — a SEPARATE approval from the
+ * extra-cost acceptance above, and separate from Cloud Vision opt-in. The
+ * generative disclosure + consent mechanism has NOT shipped (it is a pending
+ * owner/legal track), so this predicate is deliberately fail-closed: no
+ * generative provider dispatch — including generative vision — is permitted
+ * until that track records a real, versioned, attributed workspace approval.
+ * Neither the `ai-extra-cost-v1` acceptance nor a Cloud Vision
+ * opt-in/acknowledgement may substitute for it. When the track lands,
+ * implement the setting check HERE (same versioned/actor/timestamp/audited
+ * pattern as the cost acceptance) and nowhere else.
+ */
+export function generativeDataSharingApproved(
+  _repo: Repo,
+  _organizationId: number,
+): boolean {
+  return false;
+}
+
+/** Every workspace-level gate for GENERATIVE provider dispatch: customer
+ *  enablement + current extra-cost acceptance + not operator-paused/suspended
+ *  AND provider/data-sharing approval. Deployment-policy, provider-approval,
+ *  budget and credit gates in the gateway still apply on top. */
+export function generativeDispatchAllowed(repo: Repo, organizationId: number): boolean {
+  return !workspaceAiDispatchBlocked(repo, organizationId)
+    && generativeDataSharingApproved(repo, organizationId);
+}
+
+/**
  * Record acceptance of the CURRENT extra-cost disclosure and enable workspace
  * AI. Authorization (home-org workspace administrator) is enforced by the
  * route; this function validates the server-owned version + explicit

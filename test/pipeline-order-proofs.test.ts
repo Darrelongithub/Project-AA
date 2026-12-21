@@ -418,7 +418,7 @@ describe("PDF text, real offline OCR, then bounded gateway vision fallback", () 
     const pdf = await makeScannedPdf([]); // blank scanned page: real Tesseract returns no usable text
     const result = await extractAttachment(
       { filename: "unreadable-scan.pdf", mimeType: "application/pdf", content: pdf },
-      { vision: await gatewayVision(), ocr: trackedRealOcr, organizationId: 1 }
+      { vision: await gatewayVision(), visionProvider: "generative", ocr: trackedRealOcr, organizationId: 1 }
     );
     expect(executionOrder.filter((event) => event === "ocr:start").length).toBeGreaterThan(0);
     expect(executionOrder.filter((event) => event === "ocr:complete").length).toBeGreaterThan(0);

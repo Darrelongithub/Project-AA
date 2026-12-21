@@ -14,6 +14,7 @@ import { GeminiProviderExecutor } from "../ai/providers/gemini";
 import { GroqProviderExecutor } from "../ai/providers/groq";
 import { providerPolicyApproved } from "../ai/provider-policy";
 import { GatewayVisionAdapter, makeGatewayCategoryLabeler } from "../ai/adapters";
+import { CloudVisionAdapter, loadCloudVisionConfig } from "../extraction/cloudVision";
 import { workspaceAiDispatchBlocked } from "../ai/workspace-ai";
 import type { SendResult } from "../ingestion/gmailClient";
 
@@ -119,6 +120,11 @@ export function senderDeliversFor(sender: EmailSender, organizationId: number): 
 
 export interface Adapters {
   vision: VisionAdapter;
+  /** Optional Cloud Vision OCR fallback (Tier 3b). Present only when a repo
+   *  is available to resolve per-workspace opt-in; the adapter itself
+   *  enforces every workspace gate per call. Separate from Groq/Gemini
+   *  generative-AI enablement and from AI credits. */
+  cloudVision?: VisionAdapter;
   watcher: Watcher;
   sender: EmailSender;
   ocr?: (image: Buffer, ext?: "png" | "jpg") => Promise<string | null>;
@@ -205,6 +211,11 @@ export function buildAdapters(cfg: AppConfig, sender: EmailSender, repo?: Repo):
 
   return {
     vision,
+    // Cloud Vision is configured per workspace at call time (policy +
+    // opt-in + acknowledgement + credential + free-pool reservation), so
+    // one adapter serves all tenants; it is never enabled by the
+    // generative-AI deployment policy above.
+    ...(repo ? { cloudVision: new CloudVisionAdapter(repo, loadCloudVisionConfig()) } : {}),
     watcher,
     sender,
     ocr: cfg.disableOcr ? undefined : ocrImage,

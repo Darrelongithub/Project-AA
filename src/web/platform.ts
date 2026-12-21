@@ -71,6 +71,8 @@ export function platformPage(opts: PlatformPageOptions): string {
   const geminiUsable = repo.hasUsablePlatformSecret("gemini_api_key");
   const groqStored = repo.hasPlatformSecret("groq_api_key");
   const groqUsable = repo.hasUsablePlatformSecret("groq_api_key");
+  const cloudVisionStored = repo.hasPlatformSecret("cloud_vision_api_key");
+  const cloudVisionUsable = repo.hasUsablePlatformSecret("cloud_vision_api_key");
   const publicOrigin = repo.getSetting("gmail_public_base_url", "").trim();
   const platformAdmins = repo.listStaff().filter((s) => Boolean(s.is_platform_admin));
 
@@ -222,6 +224,14 @@ export function platformPage(opts: PlatformPageOptions): string {
           <form method="post" action="/platform/groq" class="inline" style="margin-top:8px">
             ${csrfField(csrf)}
             <input type="password" name="groq_api_key" placeholder="new key (blank keeps current)" autocomplete="new-password" maxlength="200">
+            <button class="btn ghost" type="submit">Save credential</button>
+          </form>
+        </dd></div>
+        <div><dt>Cloud Vision OCR</dt><dd>${cloudVisionUsable ? badge("credential saved", "b-gray") : cloudVisionStored ? badge("stored · encryption required — not usable", "b-orange") : badge("not set", "b-gray")}
+          <div class="small muted">Optional OCR fallback for documents local reading cannot read. Off by default; each workspace must separately opt in and acknowledge data sharing under AI usage. Usage is free-allowance only (paid usage disabled until a funding policy is approved), tracked separately from AI credits, with no markup. Saving never probes the provider.</div>
+          <form method="post" action="/platform/cloud-vision" class="inline" style="margin-top:8px">
+            ${csrfField(csrf)}
+            <input type="password" name="cloud_vision_api_key" placeholder="new key (blank keeps current)" autocomplete="new-password" maxlength="200">
             <button class="btn ghost" type="submit">Save credential</button>
           </form>
         </dd></div>

@@ -104,6 +104,25 @@ export interface AiUsagePageData {
     disclosureText: string;
     disclosureSha256: string;
   };
+  /** What happens to a document no local OCR tier could read, plus the
+   *  optional Cloud Vision OCR opt-in (separate from generative AI). */
+  unclearDocuments: {
+    policy: string;
+    failureAction: string;
+    visionOptin: boolean;
+    effectiveAction: string;
+    ack: { version: string; username: string; acceptedAt: string } | null;
+    ackCurrent: boolean;
+    disclosureVersion: string;
+    disclosureText: string;
+    disclosureSha256: string;
+    credentialConfigured: boolean;
+    poolUsed: number;
+    poolLimit: number;
+    workspaceUsed: number;
+    workspaceLimit: number;
+    paidEnabled: boolean;
+  };
 }
 
 /** The one warning every page carries while mail cannot leave the building. */
@@ -1275,7 +1294,7 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
             <div><div class="k">Status</div><div class="v">${d.is_duplicate ? `Duplicate of #${d.duplicate_of}` : d.superseded_by ? `Superseded by #${d.superseded_by}` : "Active"}</div></div>
             <div><div class="k">Document #</div><div class="v mono">#${d.id}</div></div>
             <div><div class="k">Source email</div><div class="v mono">${esc(d.source_email_id)}</div></div>
-            <div><div class="k">Extraction</div><div class="v">${esc(d.extraction_method)} · ${esc(d.confidence)} confidence</div></div>
+            <div><div class="k">Extraction</div><div class="v">${esc(d.extraction_method === "cloud_vision" ? "Cloud Vision OCR" : d.extraction_method === "gemini_vision" ? "Gemini vision" : d.extraction_method)} · ${esc(d.confidence)} confidence</div></div>
             ${d.extraction_note ? `<div><div class="k">Reading note</div><div class="v">${esc(d.extraction_note)}</div></div>` : ""}
           </div>
           <div class="kv2" style="margin-bottom:14px">${fields || `<div><div class="k">Fields recovered</div><div class="v muted">no fields extracted</div></div>`}</div>
@@ -1526,8 +1545,10 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
     </div>` : ""}
 
     ${outbox ? `<div class="ops-card draft-card">
-      <h2>Draft held for approval <span class="heldnote">not sent</span></h2>
-      <p class="small muted">${draftView && draftView.held
+      <h2>${outbox.template_key === "missing_documents" ? "Clearer-copy request — draft held for approval" : "Draft held for approval"} <span class="heldnote">not sent</span></h2>
+      <p class="small muted">${outbox.template_key === "missing_documents"
+        ? "This workspace is configured to request a clearer copy when a document cannot be read. Nothing has been sent to the applicant — review the held draft below, then send, edit, or discard it."
+        : draftView && draftView.held
         ? "The system is holding this reply pending your review — there is no suggested text yet, so write the response below."
         : "The system prepared this reply but did not send it — approve, edit, or discard."}</p>
       ${deliveryHold ? `<div class="flash err" style="position:static;margin:0 0 10px" id="delivery-hold">
@@ -2098,6 +2119,54 @@ function workspaceAiPanel(data: AiUsagePageData, c: Ctx): string {
 </div>`;
 }
 
+/**
+ * Unclear-document policy + optional Cloud Vision OCR. Local PDF text and
+ * local OCR always run first. The workspace chooses what happens when they
+ * fail: request a clearer copy, hold for review, or attempt Cloud Vision
+ * (opt-in + versioned data-sharing acknowledgement, free allowance only —
+ * paid usage is disabled and exhaustion never creates spend).
+ */
+function unclearDocumentsPanel(data: AiUsagePageData, c: Ctx): string {
+  const doc = data.unclearDocuments;
+  const option = (value: string, current: string, label: string) =>
+    `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(label)}</option>`;
+  const ackLine = doc.ack
+    ? `<p class="small muted">Recorded Cloud Vision acknowledgement: ${esc(doc.ack.version)} by ${esc(doc.ack.username)} at ${esc(fmtDate(doc.ack.acceptedAt))} (${doc.ackCurrent ? "current" : "superseded"}).</p>`
+    : "";
+  const poolLine = doc.poolLimit > 0
+    ? `Shared free allowance this month: <b>${doc.poolUsed}</b> of <b>${doc.poolLimit}</b> units used installation-wide; this workspace: <b>${doc.workspaceUsed}</b> of <b>${doc.workspaceLimit}</b>.`
+    : `No free Cloud Vision allowance is configured on this installation, so Cloud Vision cannot run yet.`;
+  return `<div class="card">
+  <h2>Unreadable documents</h2>
+  <p class="small">Local reading always runs first. When no local tier can read a document, this workspace's policy applies: ${doc.effectiveAction === "request_clearer" ? "request a clearer copy (draft held for staff approval)" : "hold for human review"}.</p>
+  <p class="small muted">${esc(poolLine)} Paid Cloud Vision is ${doc.paidEnabled ? "enabled" : "disabled"}${doc.paidEnabled ? "" : " until a funding policy is approved"}; provider usage carries no markup from us and free usage is never charged to you. Platform credential: ${doc.credentialConfigured ? "configured" : "not configured"}.</p>
+  ${ackLine}
+  <form method="post" action="/ai-usage/unclear-policy">
+    <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
+    <div class="formrow">
+      <div><label>When a document cannot be read locally</label>
+        <select name="unclear_policy">
+          ${option("request_clearer", doc.policy, "Request a clearer copy")}
+          ${option("hold_review", doc.policy, "Hold for review")}
+          ${option("cloud_vision", doc.policy, "Attempt Cloud Vision OCR, then my fallback below")}
+        </select></div>
+      <div><label>If Cloud Vision cannot read it</label>
+        <select name="failure_action">
+          ${option("hold_review", doc.failureAction, "Hold for review")}
+          ${option("request_clearer", doc.failureAction, "Request a clearer copy")}
+        </select></div>
+    </div>
+    <h3>Cloud Vision data-sharing ${esc(doc.disclosureVersion)} (SHA-256 checked server-side)</h3>
+    <p class="small">${esc(doc.disclosureText)}</p>
+    <label class="small"><input type="checkbox" name="vision_optin" value="1"${doc.visionOptin ? " checked" : ""}> Opt in to Cloud Vision OCR for this workspace (separate from generative AI above)</label><br>
+    <input type="hidden" name="ack_version" value="${esc(doc.disclosureVersion)}">
+    <input type="hidden" name="ack_sha256" value="${esc(doc.disclosureSha256)}">
+    <label class="small"><input type="checkbox" name="ack_accept" value="1"> I acknowledge this data-sharing disclosure for this workspace. My name and the time are recorded.</label>
+    <br><button class="btn" style="margin-top:8px">Save unclear-document settings</button>
+  </form>
+</div>`;
+}
+
 /** Shown instead of a bare 403 when AI usage is requested outside the account's own organization (switched viewing context, or a demo account). */
 export function aiUsageUnavailablePage(c: Ctx): string {
   return head(c, "AI usage", "ai-usage", `
@@ -2133,6 +2202,7 @@ export function aiUsagePage(c: Ctx, data: AiUsagePageData): string {
 <h1>AI usage &amp; credits</h1>
 <div class="sub">Workspace-only metering and safety status. Inputs and message contents are not shown or stored in the task queue.</div>
 ${workspaceAiPanel(data, c)}
+${unclearDocumentsPanel(data, c)}
 <div class="card" style="border-left:4px solid ${data.enabled ? "var(--green)" : "var(--orange)"}">
   <h2>${data.enabled ? "AI runtime enabled by deployment policy" : "AI calls are disabled"}</h2>
   <p>${esc(reason)}</p>
