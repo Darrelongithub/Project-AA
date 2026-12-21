@@ -10,6 +10,20 @@ import { DESIGN_CSS, DESIGN_JS } from "./design";
 
 export type Theme = "light" | "dark";
 
+/** Appearance modes mapped onto the theme system: paper = light, obsidian and
+ * ember are the two dark appearances. data-theme stays light/dark for the
+ * existing token contract; data-mode selects the finer appearance. */
+export type Mode = "obsidian" | "ember" | "paper";
+
+export function modeForTheme(theme: Theme, mode?: Mode | null): Mode {
+  if (mode === "obsidian" || mode === "ember" || mode === "paper") return mode;
+  return theme === "dark" ? "obsidian" : "paper";
+}
+
+export function themeForMode(mode: Mode): Theme {
+  return mode === "paper" ? "light" : "dark";
+}
+
 export function esc(s: unknown): string {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -93,8 +107,10 @@ export function lifecycleStepper(current: LifecycleStage, labels?: Record<string
 
 /** v3 gauge: 240° sweep, thin track, gradient arc, knob, threshold ticks.
  * Still server-rendered as link to live queue. No fake capacity or threshold zones.
- * Ring is relative to soft ceiling; number is truth. */
-export function gauge(opts: { n: number; label: string; href: string; tone?: "purple" | "green" | "orange" | "blue" | "red"; caption?: string }): string {
+ * When `total` is supplied the arc is the actual proportion n/total of all
+ * cases (the honest share); without it the ring falls back to a soft ceiling
+ * so a lone count still reads at a glance. The number is always the truth. */
+export function gauge(opts: { n: number; label: string; href: string; tone?: "purple" | "green" | "orange" | "blue" | "red"; caption?: string; total?: number }): string {
   const tone = opts.tone ?? "blue";
   const mappedTone = tone === "red" ? "orange" : tone;
   const toneColor: Record<string, string> = {
@@ -105,8 +121,10 @@ export function gauge(opts: { n: number; label: string; href: string; tone?: "pu
     yellow: "var(--yellow)",
   };
   const n = Math.max(0, opts.n);
-  const ceiling = Math.max(10, Math.ceil(n * 1.35));
-  const frac = n === 0 ? 0 : Math.max(0.06, Math.min(n / ceiling, 1));
+  const total = opts.total ?? 0;
+  const frac = total > 0
+    ? Math.min(n / total, 1)
+    : n === 0 ? 0 : Math.max(0.06, Math.min(n / Math.max(10, Math.ceil(n * 1.35)), 1));
   // 240° sweep geometry from concept: S=150, SW=240, C=100, R=82
   const S = 150, SW = 240, C = 100, R = 82;
   const pt = (a: number, r: number): [number, number] => [C + r * Math.cos(a * Math.PI / 180), C + r * Math.sin(a * Math.PI / 180)];
@@ -164,10 +182,13 @@ export function avatar(name: string | null | undefined, size = 34): string {
   return `<span class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:${c1}">${esc(initials)}</span>`;
 }
 
-/** Render the organization-owned logo, or a neutral text mark when none is configured. */
+/** Render the organization-owned logo, or the Project ARS product mark when
+ * none is configured: accent rounded square, chevron "A" with arrowhead.
+ * Square/glyph colors follow the active appearance mode via --logo-acc /
+ * --logo-on (design layer), defaulting to the obsidian values. */
 export function crest(size = 40, variant: "auto" | "white" = "auto", logo?: string | null, alt = "Organization"): string {
   if (logo) return `<span class="crest" style="height:${size}px"><img src="${esc(logo)}" alt="${esc(alt)}" style="max-height:${size}px;max-width:${size * 3}px;object-fit:contain"></span>`;
-  return `<span class="crest aa-mark ${variant === "white" ? "aa-mark-white" : ""}" style="height:${size}px" role="img" aria-label="${esc(alt)} | a to the a"><svg viewBox="0 0 48 48" width="${size}" height="${size}" aria-hidden="true"><rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="var(--plum-fill)"/><text x="10" y="34" fill="#fff" font-family="Manrope, sans-serif" font-size="29" font-weight="700" letter-spacing="-2">a<tspan font-size="14" baseline-shift="super" letter-spacing="0">a</tspan></text></svg></span>`;
+  return `<span class="crest ars-mark ${variant === "white" ? "ars-mark-white" : ""}" style="height:${size}px" role="img" aria-label="${esc(alt)} | Project ARS"><svg viewBox="0 0 48 48" width="${size}" height="${size}" aria-hidden="true"><rect width="48" height="48" rx="13.2" style="fill:var(--logo-acc,#8b8dff)"/><path d="M13.2 36 24 12l10.8 24" fill="none" style="stroke:var(--logo-on,#0a0b1c)" stroke-width="4.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.6 29.4h12m-3.8-3.8 3.8 3.8-3.8 3.8" fill="none" style="stroke:var(--logo-on,#0a0b1c)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
 }
 
 export function flagLabel(t: string): string {
@@ -1509,6 +1530,9 @@ const PALETTE_JS = `
   }
 
   document.addEventListener('keydown', function (e) {
+    var tag = (e.target && e.target.tagName) || '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+    if (e.key === '/' && !typing && !pal.classList.contains('open')) { e.preventDefault(); open(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); pal.classList.contains('open') ? close() : open(); }
     if (!pal.classList.contains('open')) return;
     if (e.key === 'Escape') close();
@@ -1558,6 +1582,7 @@ export function layout(opts: {
   publicPage?: boolean;
   csrf?: string;
   theme?: Theme;
+  mode?: Mode;
   /** Organization-owned identity and colors. */
   institution?: string;
   brand?: { primary: string; accent: string; logo?: string | null; tagline?: string };
@@ -1575,13 +1600,19 @@ export function layout(opts: {
     ? `<style>:root{--plum:${accentOnDark(brand.primary)};--plum-mid:${accentOnDark(brand.accent)};--plum-hover:${hoverOnPaper(brand.primary)};--plum-soft:${accentOnDark(brand.accent)};--plum-light:${accentOnDark(brand.accent)};--plum-deep:${accentOnDark(brand.primary)};--plum-fill:${accentOnPaper(brand.primary)};--plum-outline:${brand.primary};}[data-theme="light"]{--plum:${accentOnPaper(brand.primary)};--plum-mid:${accentOnPaper(brand.accent)};--plum-soft:${accentOnPaper(brand.accent)};--plum-light:${accentOnPaper(brand.accent)};--plum-hover:${hoverOnPaper(brand.primary)};--plum-deep:${accentOnPaper(brand.primary)};--plum-fill:${accentOnPaper(brand.primary)};--plum-outline:${accentOnPaper(brand.primary)};}</style>`
     : "";
   const theme: Theme = opts.theme === "dark" ? "dark" : "light"; // default light for now
-  const otherTheme = theme === "dark" ? "light" : "dark";
+  const currentMode = modeForTheme(theme, opts.mode);
   const inst = opts.institution ?? "Organization";
   const themeCsrf = opts.user ? `<input type="hidden" name="_csrf" value="${esc(opts.csrf)}">` : "";
 
-  const themeBtn = `<form method="post" action="/theme" style="display:inline">
-      ${themeCsrf}<button class="iconbtn" type="submit" aria-label="Switch to ${otherTheme} mode" title="Switch to ${otherTheme} mode">${icon(theme === "dark" ? "sun" : "moon")}</button>
-    </form>`;
+  // Three-appearance switcher (obsidian / ember / paper). Each dot posts to
+  // /theme; the design-layer script upgrades this to an instant swap with no
+  // reload, and the form still works with scripting disabled.
+  const modeDots: Array<{ mode: Mode; label: string; bg: string }> = [
+    { mode: "obsidian", label: "Obsidian", bg: "linear-gradient(135deg,#43435c,#0f0f17)" },
+    { mode: "ember", label: "Ember", bg: "linear-gradient(135deg,#ff8a4c,#3a1c0d)" },
+    { mode: "paper", label: "Paper", bg: "linear-gradient(135deg,#ffffff,#dfe3ea)" },
+  ];
+  const themeBtn = `<span class="mode-dots" role="group" aria-label="Appearance">${modeDots.map((d) => `<form method="post" action="/theme" style="display:inline">${themeCsrf}<input type="hidden" name="theme" value="${d.mode}"><button class="mode-dot${d.mode === currentMode ? " on" : ""}" type="submit" data-set-mode="${d.mode}" aria-pressed="${d.mode === currentMode}" aria-label="${d.label} appearance" title="${d.label} appearance" style="background:${d.bg}"></button></form>`).join("")}</span>`;
 
   // Ctrl+K palette links follow the same role separation as the navigation.
   const paletteLinks: Array<{ label: string; hint: string; href: string; keys: string }> = [];
@@ -1589,6 +1620,13 @@ export function layout(opts: {
     paletteLinks.push({ label: "Overview", hint: "home", href: "/", keys: "dashboard home overview" });
     paletteLinks.push({ label: "Cases", hint: "case progression", href: "/cases", keys: "intake applications pipeline levels received checked review completed" });
     paletteLinks.push({ label: "Queues", hint: "case queues", href: "/applicants", keys: "case queues cases review waiting documents human decision enquiries applicants" });
+    paletteLinks.push(
+      { label: "Completed & verified queue", hint: "queue", href: "/applicants?queue=completed", keys: "completed verified done finished queue" },
+      { label: "Waiting for documents queue", hint: "queue", href: "/applicants?queue=waiting_documents", keys: "waiting documents missing info needed queue" },
+      { label: "Human review queue", hint: "queue", href: "/applicants?queue=human_review", keys: "human review verification escalated needs check queue" },
+      { label: "Decision queue", hint: "queue", href: "/applicants?queue=decision", keys: "decision outcomes admitted approved not approved queue" },
+      { label: "Enquiries queue", hint: "queue", href: "/applicants?queue=enquiries", keys: "enquiries messages reply inbox queue" },
+    );
     paletteLinks.push(
       { label: "Scheduled Mail", hint: "scheduled & recurring sends", href: "/scheduled", keys: "scheduled recurring queue calendar ics drafts" },
       { label: "Follow-ups", hint: "automated reminders", href: "/followups", keys: "followups reminders payment deadlines sequences" },
@@ -1706,7 +1744,7 @@ export function layout(opts: {
 <div class="workspace preferences">
   <aside class="sitehead sidebar">
     <div class="head-in">
-      <a class="head-brand" href="/">${crest(42, "auto", brand?.logo, inst)}<span class="brand-copy"><b>PROJECT <em>aᵃ</em></b><small>CASE OPERATIONS WORKSPACE</small></span><span class="sr-only">${esc(inst)} | case intake</span></a>
+      <a class="head-brand" href="/">${crest(42, "auto", brand?.logo, inst)}<span class="brand-copy"><b>Project ARS</b><small>CASE OPERATIONS WORKSPACE</small></span><span class="sr-only">${esc(inst)} | case intake</span></a>
       <div class="nav-kicker">WORKSPACE</div>
       <nav class="head-nav" aria-label="Main navigation">
         ${nav.map((n) => `<a href="${n.href}" title="${esc(n.description)}" class="${opts.active === n.active ? "active" : ""}" ${opts.active === n.active ? 'aria-current="page"' : ""}>${icon(navIcons[n.label] ?? "grid", 18)}<span class="nav-copy"><span class="nav-label">${n.label}</span><small class="nav-description">${n.description}</small></span></a>`).join("")}
@@ -1752,11 +1790,11 @@ ${opts.content}
   }
 
   return `<!doctype html>
-<html lang="en" data-theme="${theme}">
+<html lang="en" data-theme="${theme}" data-mode="${currentMode}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="/assets/favicon?v=5">
+<link rel="icon" type="image/svg+xml" href="/assets/favicon?v=6">
 ${opts.user ? `<meta name="csrf" content="${esc(opts.csrf ?? "")}">` : ""}
 <title>${esc(opts.title)}</title>
 <style>${CSS}${DESIGN_CSS}</style>

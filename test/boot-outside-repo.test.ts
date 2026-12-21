@@ -124,7 +124,8 @@ describe("C-1: booting with DB_PATH outside the repository", () => {
     expect(output).not.toContain("Unknown attachment set");
     expect(output).toContain("listening on");
 
-    // And it really serves HTTP: a fresh database redirects /login to /setup.
+    // And it really serves HTTP: a fresh database serves the staff sign-in
+    // page (which links into first-run setup) instead of bouncing to it.
     const res = await fetch(`http://127.0.0.1:${port}/login`);
     expect(res.status).toBe(200);
     const html = await res.text();

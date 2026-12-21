@@ -14,7 +14,7 @@
 import type { Repo } from "../db/repo";
 import { ArsRepo } from "../db/ars-repo";
 import type { StaffUser } from "../types";
-import { layout, fmtDate, type Theme } from "./views";
+import { layout, fmtDate, type Theme, type Mode } from "./views";
 import { platformUsagePanel } from "./platform-usage";
 import { billingEnforcementMode } from "../billing/policy";
 import { PLAN_PRICE_MONTHLY_LABEL, SUBSCRIPTION_PLAN, minorAmountLabel } from "../billing/plans";
@@ -40,6 +40,7 @@ export interface PlatformPageOptions {
   user: StaffUser;
   csrf: string;
   theme?: Theme;
+  mode?: Mode;
   message?: string;
   /** A reset code is shown exactly once, in the response body — never a URL. */
   issued?: { username: string; code: string };
@@ -306,6 +307,7 @@ export function platformPage(opts: PlatformPageOptions): string {
     user,
     csrf,
     theme: opts.theme,
+    mode: opts.mode,
     active: "platform",
     institution: "Project AA",
   });
@@ -320,14 +322,15 @@ function csrfField(csrf: string): string {
  * state without leaking billing detail, and offers the only two things that
  * still work: sign out, or contact the platform operator.
  */
-export function suspendedPage(institution: string, reason: string | null, theme?: Theme, csrf = ""): string {
+export function suspendedPage(institution: string, reason: string | null, theme?: Theme, csrf = "", mode?: Mode): string {
   return layout({
     title: `Workspace suspended | ${institution}`,
     institution,
     publicPage: true,
     theme,
+    mode,
     content: `<div class="loginbox card">
-      <div class="brand-lockup"><span>PROJECT</span><b>a<sup>a</sup></b></div>
+      <div class="brand-lockup"><span>Project</span><b>ARS</b></div>
       <h1>This workspace is suspended</h1>
       <p>Access to <b>${esc(institution)}</b> has been paused by the platform operator. Your data is retained.</p>
       ${reason ? `<p class="small muted">Reason recorded: ${esc(reason)}</p>` : ""}

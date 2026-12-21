@@ -19,6 +19,7 @@ declare global {
       csrfToken?: string;
       sessionId?: string;
       theme?: "light" | "dark";
+      mode?: "obsidian" | "ember" | "paper";
     }
   }
 }
@@ -67,8 +68,12 @@ export function clearSessionCookie(secure = false, partitioned = false): string 
 export function authMiddleware(repo: Repo) {
   return (req: Request, _res: Response, next: NextFunction) => {
     const cookies = parseCookies(req.headers.cookie);
-    // Light is the current visual default; a saved dark preference is explicit.
-    req.theme = cookies["theme"] === "dark" ? "dark" : "light";
+    // Paper (light) is the current visual default; a saved dark appearance is
+    // explicit. The cookie may hold a mode name (obsidian/ember/paper) or a
+    // legacy theme name (dark/light) from before modes existed.
+    const savedTheme = cookies["theme"];
+    req.theme = savedTheme === "dark" || savedTheme === "obsidian" || savedTheme === "ember" ? "dark" : "light";
+    req.mode = savedTheme === "ember" ? "ember" : savedTheme === "obsidian" || savedTheme === "dark" ? "obsidian" : "paper";
     const sid = cookies["sid"];
     if (sid) {
       const session = repo.getSession(sid);

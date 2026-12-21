@@ -255,6 +255,7 @@ export function createApp(deps: WebDeps): Express {
       suspension.reason,
       req.theme,
       req.csrfToken ?? "",
+      req.mode,
     ));
   });
 
@@ -266,6 +267,7 @@ export function createApp(deps: WebDeps): Express {
     unread: repo.unreadCount(req.staff!.id, req.staff!.demo, repo.caseScopeFor(req.staff!)),
     csrf: req.csrfToken ?? "",
     theme: req.theme,
+    mode: req.mode,
     institution: instName(req),
     brand: repo.getOrganization(organizationId(req)) ? {
       ...organizationTheme(repo, organizationId(req)),
@@ -340,7 +342,7 @@ export function createApp(deps: WebDeps): Express {
     res.send(Buffer.from(LOGO_WHITE_BASE64, "base64"));
   });
 
-  // Browser-tab mark: the aᵃ SVG; organization logos remain stored on their organization row.
+  // Browser-tab mark: the ARS SVG; organization logos remain stored on their organization row.
   app.get("/assets/favicon", (_req, res) => {
     res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
     res.setHeader("Cache-Control", "public, max-age=604800");
@@ -456,7 +458,12 @@ export function createApp(deps: WebDeps): Express {
 
   app.use((req, res, next) => {
     const publicSignup = ["/signup", "/auth/google/signup", "/auth/google/callback", "/auth/desktop/exchange"].includes(req.path);
-    if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
+    // Staff sign-in stays reachable even before first-run setup is finished:
+    // a fresh install must never assume every visitor is the person creating
+    // the administrator account. Everything else funnels to /setup until the
+    // first staff account exists.
+    const staffSignIn = ["/login", "/reset-password", "/auth/google"].includes(req.path);
+    if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && !staffSignIn && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
       res.redirect("/setup");
       return;
     }
@@ -469,7 +476,7 @@ export function createApp(deps: WebDeps): Express {
       return;
     }
     setNoStore(res);
-    res.send(setupPage(newSetupToken(), undefined, req.theme, authName()));
+    res.send(setupPage(newSetupToken(), undefined, req.theme, authName(), req.mode));
   });
 
   app.post("/setup", (req, res) => {
@@ -482,7 +489,7 @@ export function createApp(deps: WebDeps): Express {
     }
     const fail = (msg: string) => {
       setNoStore(res);
-      return res.status(200).send(setupPage(newSetupToken(), msg, req.theme, authName()));
+      return res.status(200).send(setupPage(newSetupToken(), msg, req.theme, authName(), req.mode));
     };
     const token = String(req.body._setup ?? "");
     const exp = setupTokens.get(token);
@@ -634,13 +641,12 @@ export function createApp(deps: WebDeps): Express {
   };
 
   app.get("/login", (req, res) => {
-    if (repo.staffCount() === 0) {
-      res.redirect("/setup");
-      return;
-    }
+    // Staff sign-in renders even before first-run setup completes: a fresh
+    // install must not assume every visitor is creating the administrator.
+    // (The setup screen stays one click away from here, and vice versa.)
     setNoStore(res);
     const returnPath = parseDesktopMailboxStartPath(req.query.next) ?? undefined;
-    res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(returnPath), req.query.msg ? String(req.query.msg) : undefined, googleConfigured()));
+    res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(returnPath), req.query.msg ? String(req.query.msg) : undefined, googleConfigured(), req.mode));
   });
 
   /** Theme toggle — public visitors may set their own preference, but an
@@ -649,7 +655,15 @@ export function createApp(deps: WebDeps): Express {
     if (req.staff) return csrfCheck(req, res, next);
     next();
   }, (req, res) => {
-    const next = req.theme === "dark" ? "light" : "dark";
+    // A mode dot names its appearance directly (obsidian/ember/paper, plus
+    // legacy light/dark); a bare post keeps the historic toggle behaviour.
+    const requested = String(req.body?.theme ?? "");
+    const modeValues = ["obsidian", "ember", "paper"] as const;
+    const next = (modeValues as readonly string[]).includes(requested)
+      ? requested
+      : requested === "dark" || requested === "light"
+        ? requested
+        : req.theme === "dark" ? "light" : "dark";
     res.setHeader("Set-Cookie", `theme=${next}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${365 * 86400}`);
     // Redirect back to where the toggle was pressed — but ONLY to a relative
     // path on this host. The raw Referer was an open redirect: any external
@@ -681,7 +695,7 @@ export function createApp(deps: WebDeps): Express {
     const ip = req.ip ?? "?";
     if (loginBlocked(ip)) {
       setNoStore(res);
-      res.status(429).send(loginPage("Too many failed sign-ins from this address — please wait a minute.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
+      res.status(429).send(loginPage("Too many failed sign-ins from this address — please wait a minute.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured(), req.mode));
       return;
     }
     // The one-time form token is checked server-side. Multiple open login tabs
@@ -690,7 +704,7 @@ export function createApp(deps: WebDeps): Express {
     const loginCsrf = takeLoginCsrf(provided);
     if (!loginCsrf) {
       setNoStore(res);
-      res.status(403).send(loginPage("That sign-in page expired — please try again.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured()));
+      res.status(403).send(loginPage("That sign-in page expired — please try again.", req.theme, authName(), newLoginCsrf(), undefined, googleConfigured(), req.mode));
       return;
     }
     const returnPath = loginCsrf.returnPath;
@@ -698,7 +712,7 @@ export function createApp(deps: WebDeps): Express {
     if (!staff) {
       loginRecordFail(ip);
       setNoStore(res);
-      res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf(returnPath), undefined, googleConfigured()));
+      res.status(401).send(loginPage("Invalid username or password.", req.theme, authName(), newLoginCsrf(returnPath), undefined, googleConfigured(), req.mode));
       return;
     }
     const signedIn = repo.getStaff(staff.id);
@@ -707,7 +721,7 @@ export function createApp(deps: WebDeps): Express {
       setNoStore(res);
       res.status(403).send(loginPage(
         "This workspace is suspended. Contact your platform operator to restore access.",
-        req.theme, authName(), newLoginCsrf(returnPath), undefined, googleConfigured()));
+        req.theme, authName(), newLoginCsrf(returnPath), undefined, googleConfigured(), req.mode));
       return;
     }
     const session = repo.createSession(staff.id);
@@ -989,25 +1003,25 @@ export function createApp(deps: WebDeps): Express {
 
   app.get("/reset-password", (req, res) => {
     setNoStore(res);
-    res.send(resetPasswordPage(undefined, req.theme, authName(), newLoginCsrf()));
+    res.send(resetPasswordPage(undefined, req.theme, authName(), newLoginCsrf(), req.mode));
   });
 
   app.post("/reset-password", (req, res) => {
     const ip = req.ip ?? "?";
     if (!resetThrottle.allowed(ip)) {
       setNoStore(res);
-      return res.status(429).send(resetPasswordPage("Too many reset attempts from this address — please wait a few minutes.", req.theme, authName(), newLoginCsrf()));
+      return res.status(429).send(resetPasswordPage("Too many reset attempts from this address — please wait a few minutes.", req.theme, authName(), newLoginCsrf(), req.mode));
     }
     // The same one-time server-side form token used by /login works without
     // relying on an anonymous cookie in the hosted preview.
     const provided = String(req.body._lcsrf ?? "");
     if (!consumeLoginCsrf(provided)) {
       setNoStore(res);
-      return res.status(403).send(resetPasswordPage("That page expired — please try again.", req.theme, authName(), newLoginCsrf()));
+      return res.status(403).send(resetPasswordPage("That page expired — please try again.", req.theme, authName(), newLoginCsrf(), req.mode));
     }
     const refuse = (m: string) => {
       setNoStore(res);
-      return res.send(resetPasswordPage(m, req.theme, authName(), newLoginCsrf()));
+      return res.send(resetPasswordPage(m, req.theme, authName(), newLoginCsrf(), req.mode));
     };
     const GENERIC = "We couldn't verify that username and code. Check both, or ask your admin for a fresh code.";
     const username = String(req.body.username ?? "").trim();
@@ -2187,7 +2201,7 @@ export function createApp(deps: WebDeps): Express {
   app.get("/cases", requireLogin, (req, res) => {
     const ctx = c(req);
     res.send(registerPage({
-      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf, theme: ctx.theme,
+      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf, theme: ctx.theme, mode: ctx.mode,
       mailDelivers: ctx.mailDelivers, gmailConfigured: ctx.gmailConfigured,
     }, {
       stage: req.query.stage ? String(req.query.stage) : undefined,
@@ -2387,7 +2401,11 @@ export function createApp(deps: WebDeps): Express {
   });
 
   app.post("/account/theme", requireLogin, csrfCheck, (req, res) => {
-    const t = req.body.theme === "dark" ? "dark" : "light";
+    // Modes are stored by name; legacy light/dark values map to paper/obsidian.
+    const requested = String(req.body.theme ?? "");
+    const t = requested === "ember" || requested === "obsidian" || requested === "paper"
+      ? requested
+      : requested === "dark" ? "obsidian" : "paper";
     res.setHeader("Set-Cookie", `theme=${t}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${365 * 86400}`);
     res.redirect(accountMsg(`Theme set to ${t} mode.`));
   });
@@ -2421,6 +2439,7 @@ export function createApp(deps: WebDeps): Express {
     user: req.staff!,
     csrf: req.csrfToken ?? "",
     theme: req.theme,
+    mode: req.mode,
     message,
     issued,
     geminiMessage,
