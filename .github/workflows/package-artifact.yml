@@ -107,10 +107,16 @@ jobs:
             const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#ffffff' } }).png().toBuffer();
             assert.ok(png.length > 50);
             console.log('sharp: OK (' + png.length + ' bytes png)');
-            // canvas + @napi-rs/canvas: create a 2d context.
-            const { createCanvas } = require('canvas');
-            assert.ok(createCanvas(2, 2).getContext('2d'));
-            console.log('canvas: OK');
+            // canvas (node-canvas) is NOT a runtime dependency — the server
+            // never imports it (only test/troubleshooter.ts does). Report it,
+            // but never fail the packaging job on it.
+            try {
+              const { createCanvas } = require('canvas');
+              assert.ok(createCanvas(2, 2).getContext('2d'));
+              console.log('canvas: OK (non-runtime)');
+            } catch (e) {
+              console.log('canvas: NOT BUILT (non-runtime; server does not import it) — non-fatal');
+            }
             const napi = require('@napi-rs/canvas');
             assert.ok(napi.createCanvas(2, 2).getContext('2d'));
             console.log('@napi-rs/canvas: OK');
@@ -173,7 +179,7 @@ jobs:
               test: process.env.TEST_SUMMARY || 'passed (see run log)',
               build: 'passed',
               productionInstall: 'npm ci --omit=dev in staging dir',
-              nativeSmoke: 'better-sqlite3, sharp, canvas, @napi-rs/canvas, tesseract.js core, pdfjs-dist — all loaded',
+              nativeSmoke: 'better-sqlite3, sharp, @napi-rs/canvas, tesseract.js core, pdfjs-dist — all loaded; canvas (non-runtime) reported separately, non-fatal',
             },
             runtime: {
               start: 'node dist/src/cli/serve.js',
