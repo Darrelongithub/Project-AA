@@ -4,6 +4,21 @@ Sustained multi-pass bug hunt against latest `main`. Findings are only recorded
 once demonstrated with a failing repro (test-first) — hypotheses stay in the
 review notes and are never counted.
 
+## Session outcome (checkpoint)
+
+| Item | Value |
+| --- | --- |
+| Starting commit | `b497e0cf6f5794f6a67fae649c6d2db334230ab8` |
+| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06 + this ledger) |
+| PR | #78 open against main — **not merged, no auto-merge** (https://github.com/Darrelongithub/Project-AA/pull/78) |
+| Confirmed bugs | **6 distinct root causes** (BH-01 High, BH-02 Medium, BH-03 Medium, BH-04 Low, BH-05 Medium, BH-06 Low), each with a failing test written first |
+| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1553 passed / 4 skipped / 0 failed** (+9 new tests, 0 regressions); typecheck + build PASS |
+| Skips / env limits | 4 pre-existing skips unchanged; native `canvas` not buildable in sandbox (unused by `src/`); node headers fetched via `npm_config_nodedir`; egress restricted to npm/GitHub/PyPI; no Windows host for live installer runs |
+| Migration / rollback notes | Two additive columns via `ARS_ADDITIONS` (`scheduled_emails.attempt_anchor`, `retry_recipients`) — forward-only, no destructive change; rollback = redeploy previous release, columns are ignored by old code (old code reads `SELECT *` into an interface without them — safe) |
+| Live-device acceptance gaps | No live Gmail/Paystack/provider calls, no real mailbox, no Windows device — payment webhook replay and desktop-auth flows verified only by synthetic tests |
+| Living Doc | Checkpoint appended to "Darrel × Arena — Living Conversation Memory" (Google Doc) |
+| Resumable next steps | 1) evidence/confidence-gate internals pass; 2) case-matching/frozen-config edges pass; 3) two consecutive clean targeted rescans; 4) decide on candidate (l) (`reminder_history` `'failed'` rows permanently suppress retries — same defect class as BH-05); 5) review/merge PR #78 |
+
 ## Baseline / environment
 
 | Item | Value |
