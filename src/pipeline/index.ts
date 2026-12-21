@@ -32,8 +32,9 @@ import type {
 import { recordDocuments } from "../matching";
 import { envInt } from "../util/envnum";
 import { resolveIdentity } from "../matching/identity";
-import { computeConfidence, extractAttachment, EXTRACTION_CONFIG_VERSION, MIN_AUTO_PASS_SCORE } from "../extraction/extract";
-import { resolveUnclearDocumentPlan } from "../extraction/cloudVision";
+import { computeConfidence, extractAttachment, EXTRACTION_CONFIG_VERSION, MIN_AUTO_PASS_SCORE, type VisionProviderSelection } from "../extraction/extract";
+import { resolveCloudVisionApiKey, resolveUnclearDocumentPlan } from "../extraction/cloudVision";
+import { generativeDispatchAllowed } from "../ai/workspace-ai";
 import { consistencyCheck } from "../extraction/crosscheck";
 import { readBackText, documentIssuesText, internalNote } from "../extraction/feedback";
 import { decide, docLabel, normalizeName } from "../rules";
@@ -596,11 +597,47 @@ async function processEmailInner(
     }
   }
 
+  // ── Tier-3 vision provider selection (explicit, singular, fail-closed) ──
+  // The workspace's unclear-document policy decides what may run when local
+  // extraction fails — never adapter presence:
+  //   • policy "cloud_vision" + opt-in + current acknowledgement + platform
+  //     credential → Cloud Vision OCR ONLY. Its failure, timeout or decline
+  //     never falls through to generative vision; the configured failure
+  //     action (request clearer / hold) applies instead.
+  //   • policy "hold_review" / "request_clearer" → NO provider runs.
+  //   • policy "cloud_vision" with gates incomplete → NO provider runs
+  //     (held). Generative vision is never substituted for a missing Cloud
+  //     opt-in, and Cloud opt-in never substitutes for generative approvals.
+  // Generative vision additionally requires its OWN gates — workspace
+  // enablement + current extra-cost acceptance + provider/data-sharing
+  // approval (generativeDispatchAllowed). That approval mechanism has not
+  // shipped yet, so the predicate is fail-closed and the pipeline never
+  // selects generative vision today; extract.ts still supports the explicit
+  // selection for direct callers. When the disclosure track lands, the
+  // branch below activates — still never under hold/clearer policies and
+  // never after a Cloud Vision attempt (selection is singular).
+  const visionPlan = resolveUnclearDocumentPlan(repo, intakeOrganizationId);
+  let visionProvider: VisionProviderSelection = "none";
+  if (visionPlan.policy === "cloud_vision" && visionPlan.cloudAllowed && resolveCloudVisionApiKey(repo)) {
+    visionProvider = "cloud_vision";
+  } else if (visionPlan.policy === "cloud_vision" && generativeDispatchAllowed(repo, intakeOrganizationId)) {
+    visionProvider = "generative";
+  }
+
   // ── Extraction with duplicate detection (features 5, 6, 22) ─────────────
   const extractions = [];
   const duplicateFlags: DerivedFlag[] = [];
   for (const [attachmentIndex, att] of email.attachments.entries()) {
-    const res = await extractAttachment(att, { vision: adapters.vision, cloudVision: adapters.cloudVision, ocr: adapters.ocr, organizationId: intakeOrganizationId });
+    const res = await extractAttachment(att, {
+      // Only the selected provider's adapter is passed (defense in depth on
+      // top of extract.ts's selection check): an unselected provider cannot
+      // be invoked even if it was constructed by buildAdapters.
+      vision: visionProvider === "generative" ? adapters.vision : undefined,
+      cloudVision: visionProvider === "cloud_vision" ? adapters.cloudVision : undefined,
+      visionProvider,
+      ocr: adapters.ocr,
+      organizationId: intakeOrganizationId,
+    });
     if (!res.provenance) throw new Error("Extraction completed without required provenance metadata.");
     repo.recordExtractionProvenance({
       organizationId: intakeOrganizationId,
@@ -633,7 +670,7 @@ async function processEmailInner(
         // A routing hint cannot turn unreadable bytes or vision guesses into reliable evidence.
         if (res.method !== "none") {
           const confidence = computeConfidence({ text: res.text, fields: res.fields, docType: res.document_type, method: res.method,
-            tier: res.method === "pdf_text" ? "high" : res.method === "gemini_vision" ? res.confidence : "medium" });
+            tier: res.method === "pdf_text" ? "high" : res.method === "gemini_vision" || res.method === "cloud_vision" ? res.confidence : "medium" });
           // A routing hint may rename the document; it must not UPGRADE a file
           // we only partly read (page cap, render budget). That cap survives.
           const score = res.partial_read ? Math.min(confidence.score, res.confidence_score ?? confidence.score) : confidence.score;

@@ -1294,7 +1294,7 @@ export function casePage(c: Ctx, a: ApplicantRow, flash?: string, preview?: { su
             <div><div class="k">Status</div><div class="v">${d.is_duplicate ? `Duplicate of #${d.duplicate_of}` : d.superseded_by ? `Superseded by #${d.superseded_by}` : "Active"}</div></div>
             <div><div class="k">Document #</div><div class="v mono">#${d.id}</div></div>
             <div><div class="k">Source email</div><div class="v mono">${esc(d.source_email_id)}</div></div>
-            <div><div class="k">Extraction</div><div class="v">${esc(d.extraction_method)} · ${esc(d.confidence)} confidence</div></div>
+            <div><div class="k">Extraction</div><div class="v">${esc(d.extraction_method === "cloud_vision" ? "Cloud Vision OCR" : d.extraction_method === "gemini_vision" ? "Gemini vision" : d.extraction_method)} · ${esc(d.confidence)} confidence</div></div>
             ${d.extraction_note ? `<div><div class="k">Reading note</div><div class="v">${esc(d.extraction_note)}</div></div>` : ""}
           </div>
           <div class="kv2" style="margin-bottom:14px">${fields || `<div><div class="k">Fields recovered</div><div class="v muted">no fields extracted</div></div>`}</div>
@@ -1545,8 +1545,10 @@ ${changed ? `<div class="changed"><b>What changed since the last triage:</b> ${c
     </div>` : ""}
 
     ${outbox ? `<div class="ops-card draft-card">
-      <h2>Draft held for approval <span class="heldnote">not sent</span></h2>
-      <p class="small muted">${draftView && draftView.held
+      <h2>${outbox.template_key === "missing_documents" ? "Clearer-copy request — draft held for approval" : "Draft held for approval"} <span class="heldnote">not sent</span></h2>
+      <p class="small muted">${outbox.template_key === "missing_documents"
+        ? "This workspace is configured to request a clearer copy when a document cannot be read. Nothing has been sent to the applicant — review the held draft below, then send, edit, or discard it."
+        : draftView && draftView.held
         ? "The system is holding this reply pending your review — there is no suggested text yet, so write the response below."
         : "The system prepared this reply but did not send it — approve, edit, or discard."}</p>
       ${deliveryHold ? `<div class="flash err" style="position:static;margin:0 0 10px" id="delivery-hold">

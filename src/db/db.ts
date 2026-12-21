@@ -1016,6 +1016,21 @@ function dropObsolete(db: Database.Database): void {
   for (const table of ["staff_scopes", "schools"]) if (tables.has(table)) db.exec(`DROP TABLE "${table}"`);
 }
 
+/** Cloud Vision readings were initially recorded with source_kind
+ *  'gemini_vision' (the pre-existing provenance CHECK had no cloud value).
+ *  Rebuild that one CHECK to also admit 'cloud_vision' so stored provenance
+ *  names the provider that actually produced the reading. Existing rows are
+ *  copied verbatim (append-only triggers are re-created by the rebuild);
+ *  historical rows keep their recorded kind — they are auditable history, not
+ *  rewritten. Idempotent: a no-op once the widened CHECK is in place. */
+function provenanceCloudVisionKind(db: Database.Database): void {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'extraction_provenance'").get() as { sql: string } | undefined;
+  const sql = row?.sql ?? "";
+  if (!sql || /'cloud_vision'/.test(sql)) return;
+  if (!/source_kind[^)]*'gemini_vision'/.test(sql)) return; // unexpected shape — leave untouched
+  rebuildConstraint(db, "extraction_provenance", sql.replace("'image_ocr','gemini_vision'", "'image_ocr','gemini_vision','cloud_vision'"));
+}
+
 function tenantConstraints(db: Database.Database): void {
   const caseSql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'applicants'").get() as { sql: string }).sql;
   const obsolete = /UNIQUE\s*\(\s*"?email_address"?\s*,\s*"?thread_id"?\s*\)/i;
@@ -1317,6 +1332,7 @@ function migrate(db: Database.Database): void {
   db.prepare("DELETE FROM gemini_cache WHERE sha256 NOT LIKE 'org:%'").run();
   dropObsolete(db);
   tenantConstraints(db);
+  provenanceCloudVisionKind(db);
   // Attribute legacy dead letters only when an existing email row proves the
   // tenant. Unlinked fetch failures remain unassigned instead of being guessed
   // into the primary workspace.

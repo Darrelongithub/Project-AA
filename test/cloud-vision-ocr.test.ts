@@ -294,8 +294,8 @@ describe("CloudVisionAdapter (stubbed provider boundary)", () => {
     repo.db.close();
   });
 
-  it("HTTP fidelity: 500 = uncertain (counted), 400/429 = released (zero units)", async () => {
-    for (const [mode, status, code] of [["http500", "uncertain", "http_500"], ["http400", "released", "http_400"], ["http429", "released", "http_429"]] as const) {
+  it("HTTP fidelity: 500/429 = uncertain (counted conservatively), 400 = released (provider rejected before processing)", async () => {
+    for (const [mode, status, code] of [["http500", "uncertain", "http_500"], ["http400", "released", "http_400"], ["http429", "uncertain", "http_429"]] as const) {
       const { repo, orgId, config } = optedInRepo();
       const { calls, fetchFn } = stubFetch(mode);
       const adapter = new CloudVisionAdapter(repo, config, fetchFn);
@@ -389,8 +389,8 @@ describe("CloudVisionAdapter (stubbed provider boundary)", () => {
     const { fetchFn } = stubFetch("ok", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     const adapter = new CloudVisionAdapter(repo, config, fetchFn);
     const att = { filename: "scan.pdf", mimeType: "application/pdf", content: await makeScannedPdf(["anything"]) };
-    const result = await extractAttachment(att, { cloudVision: adapter, organizationId: orgId });
-    expect(result.method).toBe("gemini_vision");
+    const result = await extractAttachment(att, { cloudVision: adapter, visionProvider: "cloud_vision", organizationId: orgId });
+    expect(result.method).toBe("cloud_vision");
     expect(result.vision_provider).toBe("cloud_vision");
     expect(result.confidence_score ?? 0).toBeLessThan(75);
     repo.db.close();
@@ -485,7 +485,7 @@ describe("pipeline unclear-document policies", () => {
     const docs = repo.listDocuments(applicantIdOf(result), { activeOnly: true });
     const doc = docs.find((d) => d.extracted_text.includes("ALICE EXAMPLE"));
     expect(doc).toBeDefined();
-    expect(doc!.extraction_method).toBe("gemini_vision");
+    expect(doc!.extraction_method).toBe("cloud_vision");
     expect(usageRows(repo)[0]).toMatchObject({ organization_id: orgId, status: "settled", customer_charge_minor: 0 });
     repo.db.close();
   });

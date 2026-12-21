@@ -3,7 +3,13 @@
 Status: implemented in this PR, **dormant by default**. No deployment, no
 credentials provisioned by this change, no live calls in tests (provider
 HTTP boundary is stubbed). Paid Cloud Vision remains **disabled** until an
-owner funding/collection policy is approved.
+owner funding/collection policy is approved. Pre-merge review corrections
+are included: explicit single-provider Tier-3 selection (no fall-through,
+no provider under hold/clearer policies), generative dispatch fail-closed
+pending its data-sharing approval track, correct `cloud_vision`
+attribution in stored method/provenance (with migration), conservative
+429/uncertain ledger accounting, and held-draft UI labelling — see
+`test/cloud-vision-policy-gates.test.ts`.
 
 ## 1. Gaps found in the existing architecture (pre-implementation report)
 
@@ -35,14 +41,21 @@ owner funding/collection policy is approved.
    (`BudgetedVisionAdapter`), but nothing stops two tenants (or two
    processes) from spending a shared monthly free allowance concurrently,
    and nothing reconciles "we sent it, did Google bill it?".
-6. **Extraction provenance conflates vision providers.**
-   `extraction_provenance.source_kind` has a CHECK list ending in
-   `gemini_vision`; adding a `cloud_vision` kind would need a table rebuild
-   on existing databases. This PR keeps the stored method `gemini_vision`
-   for every vision-tier reading and records the actual provider in the
-   result (`vision_provider`), audit trail, and the usage ledger. Splitting
-   the provenance kind is a possible follow-up migration, deliberately out
-   of scope here.
+6. **Extraction provenance conflated vision providers (fixed in review).**
+   `extraction_provenance.source_kind` had a CHECK list ending in
+   `gemini_vision`, and Cloud Vision readings were initially stamped with
+   method/source_kind `gemini_vision` (true provider only in
+   `vision_provider`/audit/ledger) — misleading attribution for every
+   consumer of the stored method. Fixed in code: `cloud_vision` is now a
+   first-class `ExtractionMethod` and provenance `source_kind`, admitted on
+   existing databases by a `rebuildConstraint` migration at startup
+   (rows copied verbatim, append-only triggers recreated, idempotent).
+   Consumers audited: `documents.extraction_method` (case page now labels
+   it "Cloud Vision OCR"), provenance ledger, confidence scoring (both
+   vision methods capped ≤74), rules facts/flags (score-gated at ≥75, so
+   vision-tier readings of either provider remain excluded from auto-facts
+   and flagged `low_confidence`), matching pass-through, and the pipeline
+   routing-hint tier recomputation (now includes `cloud_vision`).
 7. **No PDF page-image path existed for a non-generative provider.**
    `rasterizePdf` existed for local Tesseract; Cloud Vision's inline API
    takes images, not PDFs (PDF input requires GCS URIs — public document
@@ -50,23 +63,43 @@ owner funding/collection policy is approved.
 
 ## 2. Design (smallest coherent change)
 
-Local PDF text → local Tesseract OCR → **Tier 3: workspace-policy vision**
-unchanged in position (`src/extraction/extract.ts`):
+Local PDF text → local Tesseract OCR → **Tier 3: explicitly selected vision**
+(`src/extraction/extract.ts`, selection resolved by the pipeline per
+workspace in `src/pipeline/index.ts`):
 
-- If the workspace policy is `cloud_vision`, the workspace opted in, the
-  data-sharing acknowledgement is current, a platform credential exists,
-  and a free-allowance reservation succeeds → Cloud Vision
-  `DOCUMENT_TEXT_DETECTION` runs. Submission is **inline base64 inside the
-  encrypted request body** (one request, ≤ configured pages) — no public
-  or GCS URLs. An attempted-but-failed Cloud Vision call does **not** fall
-  through to generative vision; the pipeline applies the configured
-  fallback action instead.
-- Otherwise (not opted in) the existing generative vision tier behaves
-  exactly as before.
-- A successful vision reading of either provider flows through the same
-  code classification, field extraction, confidence scoring and ≤74 cap
-  (never auto-passes), so OCR-derived fields are validated by the same
-  gates as every other tier before downstream use.
+- The pipeline selects **exactly one** provider (or none) per email from
+  the workspace's unclear-document policy + gates, and passes only that
+  provider's adapter. `extract.ts` itself fails closed: with no explicit
+  `visionProvider`, no provider runs.
+- Policy `cloud_vision` + opt-in + current data-sharing acknowledgement +
+  platform credential configured → **Cloud Vision only**
+  (`DOCUMENT_TEXT_DETECTION`, inline base64 inside the encrypted request
+  body, ≤ configured pages — no public or GCS URLs). Its failure, timeout,
+  or decline after selection **never falls through** to generative vision;
+  the configured failure action applies instead. There are no automatic
+  retries (one dispatch per document operation, guarded by the ledger's
+  idempotency key).
+- Policy `hold_review` or `request_clearer` → **no provider runs at all**
+  (neither Cloud Vision nor generative vision). The workspace chose hold /
+  clearer-copy; invoking a provider would be an unintended fallback.
+- Policy `cloud_vision` with gates incomplete (not opted in, stale
+  acknowledgement, no credential) → **no provider runs** (held). Generative
+  vision is never substituted for a missing Cloud opt-in.
+- **Generative vision** would additionally require its OWN workspace
+  enablement + current extra-cost acceptance + provider/data-sharing
+  approval (`generativeDispatchAllowed` in `src/ai/workspace-ai.ts`). The
+  data-sharing approval mechanism has not shipped (separate pending
+  disclosure track), so that predicate is fail-closed and the pipeline
+  never selects generative vision today. Cloud Vision opt-in/ack never
+  substitutes for it, and it is never selected under hold/clearer policies
+  or after a Cloud Vision attempt. Direct `extractAttachment` callers can
+  still select `"generative"` explicitly (used by tests proving the
+  extract-level tier order: local OCR first, generative call last).
+- A successful vision reading flows through the same code classification,
+  field extraction, confidence scoring and ≤74 cap (never auto-passes), so
+  OCR-derived fields are validated by the same gates as every other tier
+  before downstream use. Stored method attribution follows the selected
+  provider (`cloud_vision` vs `gemini_vision`), never an adapter claim.
 
 After extraction, the pipeline applies the workspace's unclear-document
 action to documents that ended unreadable (`failure_kind` of `unreadable`
@@ -75,11 +108,14 @@ hold for review):
 
 - **request_clearer** — selects the existing `missing_documents` reply
   template (it quotes each document's failure reason and asks for a clear
-  re-send). Evidence qualification still holds the draft for staff
-  approval; nothing is auto-sent. Duplicate prevention: byte-identical
-  resubmissions are already deduplicated by document SHA, and if a
-  clearer-copy draft is already queued for the case no second draft is
-  created (`unclear_document_clearer_skipped_duplicate` audit).
+  re-send). This is a **held draft, never an automatic send**: evidence
+  qualification holds it for staff approval, and the case UI labels it
+  accurately — "Clearer-copy request — draft held for approval · not sent"
+  with text stating nothing has been sent to the applicant. Duplicate
+  prevention: byte-identical resubmissions are already deduplicated by
+  document SHA, and if a clearer-copy draft is already queued for the case
+  no second draft is created (`unclear_document_clearer_skipped_duplicate`
+  audit).
 - **hold_review** — current behaviour, now explicit and audited
   (`unclear_document_policy_applied`).
 
@@ -116,13 +152,37 @@ console before configuring any pool; this code never asserts a price).
 - **Rounding:** units are whole images. A PDF page that cannot be prepared
   within byte/Page bounds is simply not submitted and not reserved for.
 - **Settlement states:** `settled` (HTTP 200 — billed = images submitted,
-  even if a page returned no text); `released` (HTTP 4xx definitive
-  rejection, 429, or never-dispatched — billed 0; transport-level
-  provider errors are reconciled against the monthly provider invoice);
-  `uncertain` (timeout/network/5xx after dispatch, invalid 200 body, or a
-  reservation swept after process death — billed = reserved, counted
-  conservatively, **never retried automatically**). Transitions out of
-  `reserved` happen exactly once; replays are no-ops.
+  even if a page returned no text); `released` (billed 0 — **only** when
+  the request provably never dispatched (local validation failures occur
+  before reservation) or the provider explicitly rejected it as invalid
+  with HTTP 4xx other than 429, a response returned before processing that
+  creates no billable units); `uncertain` (timeout/network/5xx/429 after
+  dispatch, invalid 200 body, or a reservation swept after process death —
+  billed = reserved, counted conservatively, **never retried
+  automatically**). A 429 is provider evidence of throttling, not proof
+  the request was unprocessed/unbilled, so it is accounted `uncertain`;
+  revisit only on billing-console evidence. Transitions out of `reserved`
+  happen exactly once; replays are no-ops.
+- **The ledger is an application guard, not a guaranteed Google billing
+  cap.** It bounds usage *originated by this installation* against the
+  configured pool. Assumptions the owner must maintain: (a) the provider
+  credential belongs to a **dedicated project used only by this
+  installation** — usage from consoles, other apps, or other keys in the
+  same project is invisible to the ledger and can exhaust or bill outside
+  it; (b) provider-side free-quota counting/reset (assumed UTC calendar
+  month, 1 unit per image-feature) may differ from the ledger — reconcile
+  monthly against the provider billing console/invoice and treat
+  differences as `uncertain` until explained; (c) **crash recovery**: a
+  reservation whose process died mid-flight is swept to `uncertain`
+  (counted) after `timeout + rasterTimeout + 60s` — safe direction, may
+  over-count vs the provider bill, never under-counts dispatched work;
+  (d) the UTC-month reset is application-side: our counters reset at UTC
+  month start regardless of the provider's own reset instant, so keep the
+  configured pool at or below the provider's current free allowance with
+  headroom for the seam. Paid usage stays disabled, so any provider-side
+  counting difference can at worst consume free allowance early — it
+  cannot create spend through this code path — but external project usage
+  is the owner's billing-console responsibility.
 - **Idempotency:** one usage row per (workspace, SHA-256 of document
   bytes). A settled/uncertain/reserved operation is never dispatched
   twice; a `released` (provably never-dispatched) row may be reclaimed.
@@ -160,11 +220,18 @@ console before configuring any pool; this code never asserts a price).
 
 ## 5. Migration and rollback
 
-- **Migration:** additive only. `cloud_vision_usage` table + indexes are
-  `IF NOT EXISTS` in the existing AI schema bundle, applied by the normal
-  startup `ensureSchema`. No existing table is altered; the provenance
-  CHECK lists are untouched (see gap 6). A newly added platform secret key
-  string (`cloud_vision_api_key`) joins the fail-closed credential store —
+- **Migration:** additive, plus one guarded constraint rebuild.
+  `cloud_vision_usage` table + indexes are `IF NOT EXISTS` in the existing
+  AI schema bundle, applied by the normal startup migration. The
+  `extraction_provenance.source_kind` CHECK is widened to admit
+  `cloud_vision` via the existing `rebuildConstraint` helper
+  (`provenanceCloudVisionKind`): existing rows are copied verbatim
+  (append-only triggers and indexes recreated, AUTOINCREMENT high-water
+  preserved), historical `gemini_vision` rows are **not** rewritten (they
+  are auditable history from when Cloud readings were misattributed — the
+  usage ledger/audit trail identify the true provider for that window),
+  and the step is idempotent. A newly added platform secret key string
+  (`cloud_vision_api_key`) joins the fail-closed credential store —
   existing rows unaffected, and old binaries simply never read it.
 - **Rollback:** deploy the previous binary. The usage table and settings
   rows become inert (ignored), no data loss or corruption. **Keep live AI
@@ -180,12 +247,12 @@ console before configuring any pool; this code never asserts a price).
 
 | Situation | Outcome |
 | --- | --- |
-| Policy ≠ cloud_vision / no opt-in / stale ack | Cloud not attempted; existing tiers + pipeline action |
-| No platform credential | Unavailable (budget); pipeline action; zero calls |
-| Pool or workspace cap exhausted | Unavailable; zero calls; zero spend |
+| Policy hold_review / request_clearer | No provider runs (no Cloud, no generative); hold or held clearer draft |
+| Policy cloud_vision, gates incomplete (no opt-in / stale ack / no credential) | No provider runs; held; generative never substituted |
+| Pool or workspace cap exhausted | Unavailable; zero calls; zero spend; configured failure action |
 | Concurrency limit reached | Unavailable; no reservation burned |
-| HTTP 200, usable text | Settled; text validated by normal extraction gates (≤74, human-held) |
-| HTTP 200, empty/garbage | Settled (or uncertain if unparseable); unreadable → configured action |
-| HTTP 4xx / 429 | Released (0 units); pipeline action |
-| Timeout / network / 5xx | Uncertain (units counted); never retried; pipeline action |
-| Still unreadable after all tiers | Request-clearer draft (held, deduplicated) or hold for review — never a silent pass |
+| HTTP 200, usable text | Settled; method `cloud_vision`; text validated by normal gates (≤74, human-held) |
+| HTTP 200, empty/garbage | Settled (or uncertain if unparseable); unreadable → configured action; no fall-through |
+| HTTP 4xx (≠429) | Released (0 units) — provider rejected before processing; pipeline action |
+| HTTP 429 / timeout / network / 5xx | Uncertain (units counted conservatively); never retried; pipeline action |
+| Still unreadable after all tiers | Held clearer-copy draft (labelled "not sent", deduplicated) or hold for review — never a silent pass |

@@ -1865,14 +1865,14 @@ export class Repo {
         !Number.isSafeInteger(input.attachmentIndex) || input.attachmentIndex < 0 || input.attachmentIndex > 1000 ||
         !/^[a-f0-9]{64}$/i.test(input.contentSha256) ||
         !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(configVersion) ||
-        !["pdf_text", "ocr", "pdf_raster", "gemini_vision", "none"].includes(input.extractionMethod) ||
+        !["pdf_text", "ocr", "pdf_raster", "gemini_vision", "cloud_vision", "none"].includes(input.extractionMethod) ||
         !["staff", "workflow", "system"].includes(input.actorKind)) {
       throw new Error("Invalid extraction provenance identity or version.");
     }
     const metadata = input.provenance;
     if (!metadata || typeof metadata !== "object") throw new Error("Invalid extraction provenance measurements.");
     const expectedKinds: Record<Exclude<ExtractionMethod, "ocr">, ExtractionProvenanceSourceKind> = {
-      pdf_text: "pdf_text", pdf_raster: "page_raster_ocr", gemini_vision: "gemini_vision", none: "none",
+      pdf_text: "pdf_text", pdf_raster: "page_raster_ocr", gemini_vision: "gemini_vision", cloud_vision: "cloud_vision", none: "none",
     };
     const sourceKindValid = input.extractionMethod === "ocr"
       ? metadata.sourceKind === "embedded_ocr" || metadata.sourceKind === "image_ocr"

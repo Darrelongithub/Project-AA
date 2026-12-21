@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS extraction_provenance (
   content_sha256 TEXT NOT NULL,
   extraction_config_version TEXT NOT NULL,
   extraction_method TEXT NOT NULL,
-  source_kind TEXT NOT NULL CHECK (source_kind IN ('pdf_text','embedded_ocr','page_raster_ocr','image_ocr','gemini_vision','none')),
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('pdf_text','embedded_ocr','page_raster_ocr','image_ocr','gemini_vision','cloud_vision','none')),
   page_count INTEGER CHECK (page_count IS NULL OR page_count BETWEEN 0 AND 100000),
   pages_processed INTEGER CHECK (pages_processed IS NULL OR pages_processed BETWEEN 0 AND 100000),
   ocr_elapsed_ms INTEGER CHECK (ocr_elapsed_ms IS NULL OR ocr_elapsed_ms BETWEEN 0 AND 9007199254740991),

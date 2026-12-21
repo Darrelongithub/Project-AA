@@ -68,7 +68,7 @@ describe("image attachments", () => {
       return "1111 llll ???";
     });
 
-    const res = await extractAttachment(photo(), { vision, ocr });
+    const res = await extractAttachment(photo(), { vision, ocr, visionProvider: "generative" });
 
     expect(order).toEqual(["ocr", "gemini"]);
     expect(ocr).toHaveBeenCalledTimes(1);

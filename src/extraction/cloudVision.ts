@@ -21,6 +21,17 @@
  * credits. See docs/cloud-vision-ocr.md for the allocation/reconciliation
  * rule, privacy/retention notes, migration and rollback.
  *
+ * The ledger is an APPLICATION guard against exceeding the configured free
+ * allowance — it is NOT a guaranteed cap on the provider bill. It assumes a
+ * dedicated provider project used only by this installation; usage from
+ * outside this app, provider-side counting differences, and quota resets
+ * not aligned to the UTC month are not controlled by it. Uncertain outcomes
+ * (timeout, network, 5xx, 429, stale reservations after a crash) are always
+ * counted conservatively and never automatically retried. Reservation funds
+ * are released ONLY when the request provably never dispatched (local
+ * validation before reserve) or the provider explicitly rejected it as
+ * invalid (HTTP 4xx other than 429, returned before processing).
+ *
  * Submission privacy: page images are sent inline (base64) inside the
  * encrypted Vision API request body — never as public/GCS URLs. Document
  * contents and the API key are never written to operational logs.
@@ -361,8 +372,11 @@ export function cloudVisionMonthlySummary(repo: Repo, organizationId: number, co
 
 // ── Adapter ───────────────────────────────────────────────────────────────────
 
-/** Thrown when this workspace simply has not opted into Cloud Vision, so the
- *  caller may continue with the regular (generative) vision tier. */
+/** Thrown when the Cloud Vision workspace gates do not permit an attempt.
+ *  Under explicit single-provider selection, a decline after Cloud Vision
+ *  was selected ends the vision tier — there is NO generative fall-through.
+ *  Thrown only before any image preparation/reservation, so no provider
+ *  request was dispatched and no ledger units were consumed. */
 export class CloudVisionNotAttemptedError extends VisionUnavailableError {
   constructor(message: string) {
     super("budget", message);
@@ -499,10 +513,18 @@ export class CloudVisionAdapter implements VisionAdapter {
         return { document_type: "unknown", text: joined, fields: {}, confidence: "medium", provider: "cloud_vision" };
       }
       if (response.status === 429) {
-        releaseCloudVisionUsage(this.repo, organizationId!, operationKey, "http_429");
-        throw new VisionUnavailableError("budget", "Cloud Vision rate limit reached; no charge was made and the document was kept for human review.");
+        // Conservative accounting: a 429 is provider evidence of throttling,
+        // not proof the request was unprocessed/unbilled. Count the reserved
+        // units as uncertain and never retry automatically. Revisit only on
+        // billing-console evidence that 429s are never billed.
+        markCloudVisionUncertain(this.repo, organizationId!, operationKey, "http_429");
+        log(`cloudvision: org #${organizationId} uncertain http=429 units=${images.length}`, "warn");
+        throw new VisionUnavailableError("budget", "Cloud Vision rate limit reached; the request was counted conservatively against the free allowance, was not retried, and the document was kept for human review.");
       }
       if (response.status >= 400 && response.status < 500) {
+        // The provider explicitly rejected the request as invalid before
+        // processing (no billable units are created for such responses), so
+        // releasing the reservation is justified by the response itself.
         releaseCloudVisionUsage(this.repo, organizationId!, operationKey, `http_${response.status}`);
         throw new VisionUnavailableError("api", `Cloud Vision rejected the request (HTTP ${response.status}); document kept for human review.`);
       }
