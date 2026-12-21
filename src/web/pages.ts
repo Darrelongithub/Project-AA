@@ -22,7 +22,7 @@ import type { OnboardingChecklist } from "../onboarding/progress";
 import type { WorkflowPreview, WorkflowReferences, WorkflowVersion } from "../ai/workflow";
 import {
   avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge, gaugeRow,
-  icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme,
+  icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme, type Mode,
 } from "./views";
 
 export interface Ctx {
@@ -31,6 +31,7 @@ export interface Ctx {
   unread: number;
   csrf: string;
   theme?: Theme;
+  mode?: Mode;
   /** Organization-owned name and theme; case intake remains a configuration, not a code identity. */
   institution: string;
   brand?: { primary: string; accent: string; logo?: string | null; tagline?: string };
@@ -144,7 +145,7 @@ export function head(c: Ctx, title: string, active: string, content: string): st
   const homeOrganizationId = c.user.can_switch_org ? c.repo.getStaff(c.user.id)?.organization_id : undefined;
   const aiUsageAvailable = !(homeOrganizationId !== undefined && (c.user.organization_id ?? 1) !== homeOrganizationId);
   return layout({
-    title, content, user: c.user, unread: c.unread, active, csrf: c.csrf, theme: c.theme,
+    title, content, user: c.user, unread: c.unread, active, csrf: c.csrf, theme: c.theme, mode: c.mode,
     institution: c.institution, brand: c.brand, notice: deliveryNotice(c),
     // PPR P0-2: the Cases entry appears only for organizations that
     // actually run an generic-module profile.
@@ -172,16 +173,17 @@ export function kindLabel(kind: string): string {
 
 // ── Login ──────────────────────────────────────────────────────────────────
 
-export function loginPage(error?: string, theme?: Theme, institution = "Organization", loginCsrf?: string, okMsg?: string, googleEnabled = false): string {
+export function loginPage(error?: string, theme?: Theme, institution = "Organization", loginCsrf?: string, okMsg?: string, googleEnabled = false, mode?: Mode): string {
   return layout({
     title: `Enter the workspace | ${institution}`,
     institution,
     publicPage: true,
     theme,
+    mode,
     content: `
 <div class="loginbox card">
   ${crest(58)}
-  <div class="brand-lockup"><span>PROJECT</span><b>a<sup>a</sup></b></div>
+  <div class="brand-lockup"><span>Project</span><b>ARS</b></div>
   <h1 class="center">Enter the workspace</h1>
   <p class="sub center">${esc(institution)} · Case operations, considered clearly</p>
   ${okMsg ? `<div class="flash ok" style="position:static;margin-bottom:14px">${esc(okMsg)}</div>` : ""}
@@ -202,16 +204,17 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
 }
 
 /** Forgot-password: redeem an admin-issued single use reset code. Anonymous. */
-export function resetPasswordPage(error?: string, theme?: Theme, institution = "Organization", loginCsrf?: string): string {
+export function resetPasswordPage(error?: string, theme?: Theme, institution = "Organization", loginCsrf?: string, mode?: Mode): string {
   return layout({
     title: `Restore access | ${institution}`,
     institution,
     publicPage: true,
     theme,
+    mode,
     content: `
 <div class="loginbox card">
   ${crest(58)}
-  <div class="brand-lockup"><span>PROJECT</span><b>a<sup>a</sup></b></div>
+  <div class="brand-lockup"><span>Project</span><b>ARS</b></div>
   <h1 class="center">Restore access</h1>
   <p class="sub center">Enter your username and the single use code issued by your administrator. The code expires after thirty minutes.</p>
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
@@ -234,16 +237,17 @@ export function resetPasswordPage(error?: string, theme?: Theme, institution = "
 
 
 /** OR-1: single use first run screen | the owner creates their own admin account. */
-export function setupPage(token: string, error?: string, theme?: Theme, institution = "Organization"): string {
+export function setupPage(token: string, error?: string, theme?: Theme, institution = "Organization", mode?: Mode): string {
   return layout({
     title: `First-run setup — ${institution}`,
     institution,
     publicPage: true,
     theme,
+    mode,
     content: `
 <div class="loginbox card">
   ${crest(58)}
-  <div class="brand-lockup"><span>PROJECT</span><b>a<sup>a</sup></b></div>
+  <div class="brand-lockup"><span>Project</span><b>ARS</b></div>
   <h1 class="center">Welcome to ${esc(institution)}</h1>
   <p class="sub center">This workspace is ready to be established. Create the administrator account. This page will not appear again.</p>
   ${error ? `<div class="flash err" style="position:static;margin-bottom:14px">${esc(error)}</div>` : ""}
@@ -480,6 +484,7 @@ function adminDashboard(c: Ctx): string {
     "dashboard",
     `
 ${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+${queueSection(c)}
 <div class="dashboard-content">
 ${setupCard}
 
@@ -500,7 +505,7 @@ ${setupCard}
     { n: stage.awaiting_review, label: "Awaiting review", href: "/cases?stage=awaiting_review" },
     { n: stage.verification, label: "Verification", href: "/cases?stage=verification" },
     { n: stage.completed, label: "Completed", tone: "green", href: "/cases?stage=completed" },
-].map(g=> gauge(g as any)).join("")}</div></section>
+].map((g) => gauge({ ...(g as any), total: stage.application_received + stage.documents_received + stage.documents_checked + stage.awaiting_review + stage.verification + stage.completed, caption: `${g.n} of ${stage.application_received + stage.documents_received + stage.documents_checked + stage.awaiting_review + stage.verification + stage.completed}` })).join("")}</div></section>
 
 <section class="card nopad" id="alerts">
   <div class="card-head"><h2>Notices${c.unread ? ` <span class="badge b-purple">${c.unread} new</span>` : ""}</h2>
@@ -701,6 +706,7 @@ function officerDashboard(c: Ctx): string {
     "dashboard",
     `
 ${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+${queueSection(c)}
 <div class="dashboard-content">
 ${setupCard}
 
@@ -721,7 +727,7 @@ ${setupCard}
     { n: stage.awaiting_review, label: "Awaiting review", href: "/cases?stage=awaiting_review" },
     { n: stage.verification, label: "Verification", href: "/cases?stage=verification" },
     { n: stage.completed, label: "Completed", tone: "green", href: "/cases?stage=completed" },
-].map(g=> gauge(g as any)).join("")}</div></section>
+].map((g) => gauge({ ...(g as any), total: stage.application_received + stage.documents_received + stage.documents_checked + stage.awaiting_review + stage.verification + stage.completed, caption: `${g.n} of ${stage.application_received + stage.documents_received + stage.documents_checked + stage.awaiting_review + stage.verification + stage.completed}` })).join("")}</div></section>
 
 <section class="card nopad" id="alerts">
   <div class="card-head"><h2>Notices${c.unread ? ` <span class="badge b-purple">${c.unread} new</span>` : ""}</h2>
@@ -859,7 +865,7 @@ export function casesPage(c: Ctx, stage: string): string {
         <td><div class="case-person">${avatar(a.full_name ?? a.ref_number, 34)}<span><b>${esc(a.full_name ?? "Unknown")}</b><span class="muted small">${esc(a.email_address)}</span></span></div></td>
         <td>${a.case_type_code ? `<b>${esc(a.case_type_code)}</b>` : `<span class="muted">Not recorded</span>`}<br><span class="muted small">${esc(a.intake ?? "awaiting intake")}</span></td>
         <td><span class="queue-state"><i class="state-dot" aria-hidden="true"></i>${esc(LIFECYCLE_LABELS[a.lifecycle])}</span></td>
-        <td class="small nowrap muted" title="Received">${esc(fmtDate(a.created_at))}</td>
+        <td class="small nowrap muted" title="Received">${tsCell(a.created_at)}</td>
         <td class="small">${owner ? esc(owner) : legacyOwner ? `<span class="muted">case owner: ${esc(legacyOwner)}</span>` : `<span class="muted">unassigned</span>`}</td>
         <td class="nowrap">
           <a class="btn small ghost" href="/case/${a.id}">Open</a>
@@ -879,10 +885,10 @@ export function casesPage(c: Ctx, stage: string): string {
 
 <div style="margin-bottom:26px">
   ${gaugeRow([
-    { n: counts.finished, label: "Finished", tone: "green", href: "/cases?stage=completed" },
-    { n: counts.unfinished, label: "In progress", tone: "orange", href: "/cases?stage=unfinished" },
-    { n: counts.pending, label: "Awaiting review", tone: "purple", href: "/cases?stage=pending" },
-    { n: enquiriesToday.length, label: "Enquiries today", tone: "blue", href: "/cases?stage=enquiries" },
+    { n: counts.finished, label: "Finished", tone: "green", href: "/cases?stage=completed", total: counts.finished + counts.unfinished },
+    { n: counts.unfinished, label: "In progress", tone: "orange", href: "/cases?stage=unfinished", total: counts.finished + counts.unfinished },
+    { n: counts.pending, label: "Awaiting review", tone: "purple", href: "/cases?stage=pending", total: counts.finished + counts.unfinished },
+    { n: enquiriesToday.length, label: "Enquiries today", tone: "blue", href: "/cases?stage=enquiries", total: counts.finished + counts.unfinished },
   ])}
 </div>
 
@@ -930,6 +936,96 @@ function resultBadge(result: string | null): string {
 function decisionBadge(decision: string): string {
   const [label, cls] = DECISION_BADGES[decision] ?? [decision, "b-gray"];
   return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+
+/** Actual proportion of all placed cases (0–1) shown by a queue ring arc. */
+export function ringFrac(n: number, total: number): number {
+  return total > 0 ? Math.min(1, Math.max(0, n / total)) : 0;
+}
+
+/** A case opened more than 24 hours ago gets the subtle amber timestamp. */
+export function isStale24h(iso: string | null | undefined, now: Date = new Date()): boolean {
+  if (!iso) return false;
+  const t = new Date(iso).getTime();
+  return !Number.isNaN(t) && now.getTime() - t > 24 * 60 * 60 * 1000;
+}
+
+/** Compact relative age: "just now", "5h ago", "2d ago". */
+export function ageLabel(iso: string | null | undefined, now: Date = new Date()): string {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "";
+  const mins = Math.max(0, Math.floor((now.getTime() - t) / 60000));
+  if (mins < 60) return mins <= 1 ? "just now" : `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+/** Timestamp cell: muted within a day, subtle amber once older than 24h. */
+function tsCell(iso: string | null | undefined): string {
+  const stale = isStale24h(iso);
+  const rel = ageLabel(iso);
+  return `<span class="ts ${stale ? "ts-old" : "ts-fresh"}" title="Opened ${esc(fmtDate(iso))}">${esc(fmtDate(iso))}${rel ? ` · ${esc(rel)}` : ""}</span>`;
+}
+
+const QUEUE_RING_TONE = ["k1", "k2", "k3", "k4", "k5"] as const;
+
+/** The five queue rings. Every ring is the same size; the arc is each queue's
+ * actual share of all placed cases. The active queue gets a subtle card
+ * treatment only — no scaling games, labels share one baseline. */
+function queueRings(counts: Map<QueueKey, number>, total: number, activeKey: QueueKey, hrefFor: (k: QueueKey) => string): string {
+  return `<div class="qrings">${QUEUES.map((qm, i) => {
+    const n = counts.get(qm.key) ?? 0;
+    const frac = ringFrac(n, total);
+    const isActive = qm.key === activeKey;
+    return `<a class="qring ${QUEUE_RING_TONE[i]}${isActive ? " f" : ""}" href="${esc(hrefFor(qm.key))}"${isActive ? ' aria-current="true"' : ""} aria-label="${esc(qm.label)}: ${n} of ${total} cases" title="${esc(qm.caption)}"><span class="ringbox"><svg viewBox="0 0 140 140" aria-hidden="true"><circle class="bg" cx="70" cy="70" r="60"/><circle class="fg" cx="70" cy="70" r="60" style="--v:${frac.toFixed(4)}"/></svg><span class="it">${n}</span></span><span class="nm">${esc(qm.label)}</span></a>`;
+  }).join("")}</div>`;
+}
+
+/** Classify every in-scope case into its queue, exactly as the Queues page does. */
+function placedCases(c: Ctx): Array<{ row: ReturnType<Repo["searchApplicants"]>[number]; place: ReturnType<typeof queueOf> }> {
+  const rows = c.repo.searchApplicants({ demo: c.user.demo, caseTypes: c.repo.caseScopeFor(c.user) });
+  const ids = rows.map((r) => r.id);
+  const directions = c.repo.lastEmailDirections(ids);
+  const docCounts = c.repo.docCounts(ids);
+  return rows.map((r) => ({
+    row: r,
+    place: queueOf(r, { lastDirection: directions.get(r.id) ?? null, hasDocuments: (docCounts.get(r.id) ?? 0) > 0 }),
+  }));
+}
+
+/** Dashboard queues section: proportional rings + a live preview of the
+ * human-review queue. Rings and sub-filter pills link to the real Queues
+ * page, which applies the same filter server-side. */
+function queueSection(c: Ctx): string {
+  const placed = placedCases(c);
+  const total = placed.length;
+  const counts = new Map<QueueKey, number>();
+  for (const p of placed) counts.set(p.place.queue, (counts.get(p.place.queue) ?? 0) + 1);
+  const activeKey: QueueKey = "human_review";
+  const active = QUEUES.find((qm) => qm.key === activeKey)!;
+  const inActive = placed.filter((p) => p.place.queue === activeKey);
+  const subCounts = new Map<string, number>();
+  for (const p of inActive) subCounts.set(p.place.sub, (subCounts.get(p.place.sub) ?? 0) + 1);
+  const chips = active.subs.map((s) => `<a class="chip subpill" href="/applicants?queue=${activeKey}&amp;sub=${s.key}"><i aria-hidden="true"></i>${esc(s.label)} <b>(${subCounts.get(s.key) ?? 0})</b></a>`).join("");
+  const rowsHtml = inActive.slice(0, 6).map(({ row: r, place }, idx) => `<div class="qrow" style="--i:${idx}">
+      <span class="bar" aria-hidden="true"></span>
+      <span class="ref mono">${esc(r.ref_number)}</span>
+      <span class="who">${avatar(r.full_name ?? r.ref_number, 34)}<span><b>${esc(r.full_name ?? "Not recorded")}</b><small>${esc(r.email_address)}</small></span></span>
+      <span class="qstate"><span class="queue-state"><i class="state-dot" aria-hidden="true"></i>${esc(SUB_LABELS[place.sub] ?? place.sub)}</span></span>
+      <span class="wait">${tsCell(r.created_at)}</span>
+      <a class="btn small ghost" href="/case/${r.id}">Open</a>
+    </div>`).join("");
+  return `<section class="card gauges-card" aria-label="Case queues">
+    ${queueRings(counts, total, activeKey, (k) => `/applicants?queue=${k}`)}
+    <div class="subs" style="--k:var(--k3)">${chips}</div>
+  </section>
+
+  <section class="card queue-preview" style="--k:var(--k3)" aria-label="${esc(active.label)} preview">
+    <div class="qh"><h2><i aria-hidden="true"></i>${esc(active.label)} <small>${esc(active.caption)}</small></h2><a class="clear" href="/applicants?queue=${activeKey}">Open queue →</a></div>
+    ${inActive.length ? `<div class="qrows">${rowsHtml}</div>` : `<div class="empty"><p>This queue is presently clear.</p></div>`}
+  </section>`;
 }
 
 export function applicantsPage(
@@ -1005,16 +1101,12 @@ export function applicantsPage(
       ? inActive.filter((p) => p.place.sub === q.sub)
       : inActive;
 
-  const tabs = visibleQueues.map((qm) => `
-    <a class="stat-mini ${qm.key === activeKey ? "sel" : ""}" href="/applicants?queue=${qm.key}">
-      <span class="n">${queueTotals.get(qm.key) ?? 0}</span>
-      <span class="l">${esc(qm.label)}</span>
-    </a>`).join("");
+  const tabs = `<section class="card gauges-card">${queueRings(queueTotals, placed.length, activeKey, (k) => `/applicants?queue=${k}`)}</section>`;
 
   const chips = [
-    `<a class="chip ${!q.sub ? "sel" : ""}" href="/applicants?queue=${activeKey}">All (${inActive.length})</a>`,
+    `<a class="chip subpill ${!q.sub ? "sel" : ""}" href="/applicants?queue=${activeKey}">${q.sub ? `← Complete queue (${inActive.length})` : `All (${inActive.length})`}</a>`,
     ...active.subs.map((s) =>
-      `<a class="chip ${q.sub === s.key ? "sel" : ""}" href="/applicants?queue=${activeKey}&sub=${s.key}">${esc(s.label)} (${subCounts.get(s.key) ?? 0})</a>`
+      `<a class="chip subpill ${q.sub === s.key ? "sel" : ""}" href="/applicants?queue=${activeKey}&sub=${s.key}"><i aria-hidden="true"></i>${esc(s.label)} <b>(${subCounts.get(s.key) ?? 0})</b></a>`
     ),
   ].join("");
 
@@ -1034,7 +1126,7 @@ export function applicantsPage(
       <td class="small"><span class="queue-state"><i class="state-dot" aria-hidden="true"></i>${esc(SUB_LABELS[place.sub] ?? place.sub)}</span><br><span class="muted">${why}</span></td>
       <td>${resultBadge(r.req_result)}</td>
       <td>${decisionBadge(r.outcome ?? "undecided")}</td>
-      <td class="small muted nowrap">${esc(fmtDate(r.created_at))}</td>
+      <td class="small muted nowrap">${tsCell(r.created_at)}</td>
       <td><a class="btn small" href="/case/${r.id}">Open</a></td>
     </tr>`;
     })
@@ -1053,7 +1145,7 @@ export function applicantsPage(
     ? `${shown.length} match${shown.length === 1 ? "" : "es"} across all queues.`
     : `${esc(active.caption)} — the subcategory says why a case is here.`}</div>
 
-<div class="queue-tabs">${tabs}</div>
+${tabs}
 
 <form class="inline" method="get" action="/applicants">
   <input type="hidden" name="queue" value="${esc(activeKey)}">
@@ -1066,7 +1158,7 @@ export function applicantsPage(
 </form>
 
 <section class="card">
-  ${searchMode ? "" : `<div class="chips">${chips}</div>`}
+  ${searchMode ? "" : `<div class="chips" style="--k:var(--k${visibleQueues.findIndex((qm) => qm.key === activeKey) + 1})">${chips}</div>`}
   ${shown.length
     ? `<table>
         <tr><th>Ref</th><th>Correspondent</th><th>Case type</th><th>Reason for placement</th><th>Requirement assessment</th><th>Outcome</th><th>Opened</th><th></th></tr>
@@ -1075,7 +1167,31 @@ export function applicantsPage(
     : searchMode
       ? `<div class="empty"><h3>No matching records</h3><p>No record answers that search.</p></div>`
       : `<div class="empty"><h3>This queue is presently clear</h3><p>Matters enter this queue as their circumstances change.</p></div>`}
-</section>`
+</section>
+
+<p class="small muted keys-hint"><span><span class="kbd">1</span>–<span class="kbd">5</span> switch queue</span> <span><span class="kbd">J</span><span class="kbd">K</span> move between cases</span> <span><span class="kbd">↵</span> open case</span> <span><span class="kbd">/</span> search</span></p>
+<script>
+(function () {
+  var rows = Array.prototype.slice.call(document.querySelectorAll('tr.case-row'));
+  var sel = -1;
+  function mark(i) {
+    rows.forEach(function (r, j) { r.classList.toggle('row-focus', j === i); });
+    if (rows[i]) rows[i].scrollIntoView({ block: 'nearest' });
+    sel = i;
+  }
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    var queues = ['completed', 'waiting_documents', 'human_review', 'decision', 'enquiries'];
+    if (e.key >= '1' && e.key <= '5') { location.href = '/applicants?queue=' + queues[Number(e.key) - 1]; }
+    else if (e.key === 'j' || e.key === 'J') { mark(Math.min(sel + 1, rows.length - 1)); }
+    else if (e.key === 'k' || e.key === 'K') { mark(Math.max(sel - 1, 0)); }
+    else if (e.key === 'Enter' && sel >= 0 && rows[sel]) { var a = rows[sel].querySelector('a.case-ref'); if (a) location.href = a.href; }
+    else if (e.key === '/') { var q = document.querySelector('form.inline input[name="q"]'); if (q) { e.preventDefault(); q.focus(); } }
+  });
+})();
+</script>`
   );
 }
 
@@ -2923,12 +3039,13 @@ ${msg ? `<div class="flash ok" style="position:static;margin-bottom:16px">${esc(
 
 <div class="card" id="appearance">
   <h2>Appearance</h2>
-  <p class="small muted" style="margin-top:-6px">Choose how the console looks. You can also flip it at any time with the sun/moon button in the top bar.</p>
+  <p class="small muted" style="margin-top:-6px">Choose how the console looks. You can also switch at any time with the appearance dots in the sidebar.</p>
   <form method="post" action="/account/theme" class="formrow" style="align-items:end">
     <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
     <div><label>Theme</label><select name="theme">
-      <option value="light" ${theme === "light" ? "selected" : ""}>Light</option>
-      <option value="dark" ${theme === "dark" ? "selected" : ""}>Dark</option>
+      <option value="paper" ${(c.mode ?? (theme === "dark" ? "obsidian" : "paper")) === "paper" ? "selected" : ""}>Paper (light)</option>
+      <option value="obsidian" ${(c.mode ?? (theme === "dark" ? "obsidian" : "paper")) === "obsidian" ? "selected" : ""}>Obsidian (dark)</option>
+      <option value="ember" ${c.mode === "ember" ? "selected" : ""}>Ember (warm dark)</option>
     </select></div>
     <div style="flex:0"><button class="btn">Apply theme</button></div>
   </form>

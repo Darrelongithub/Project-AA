@@ -298,7 +298,8 @@ describe("web console", () => {
     expect(home).toContain('class="overview-header"');
     expect(home).toContain('class="card overview-counts"');
     expect(home).toContain('class="automation-summary"');
-    expect(home).toContain('aria-label="Switch to dark mode"');
+    expect(home).toContain('aria-label="Obsidian appearance"');
+    expect(home).toContain('data-mode="paper"');
     expect(home).toContain('id="palette"');
     expect(home).toContain("Example Service Cooperative");
     expect(home).toContain("CASE OPERATIONS WORKSPACE"); // shell descriptor
@@ -308,7 +309,8 @@ describe("web console", () => {
     // to the self-hosted Manrope and no Instrument Serif is served any more.
     expect(home).toContain("/assets/fonts/manrope.woff2");
     expect(home).toContain('--display: var(--font-display)');
-    expect(home).toContain("aᵃ");
+    expect(home).toContain("Project ARS");
+    expect(home).toContain("M13.2 36 24 12l10.8 24"); // supplied ARS mark
     expect(home).not.toContain("Instrument Serif");
     const font = await fetch(`${base}/assets/fonts/manrope.woff2`);
     expect(font.status).toBe(200);
@@ -490,21 +492,21 @@ describe("production-readiness pass", () => {
   it("applicants page shows the five operational queues with live counts", async () => {
     const { cookie } = await loginAs("jane", "jane123");
     const page = await (await fetch(`${base}/applicants`, { headers: { cookie } })).text();
-    expect(page).toContain('class="queue-tabs"');
+    expect(page).toContain('class="qrings"');
     for (const label of [
-      "Completed / Verification",
-      "Waiting for Documents",
-      "Human Review Required",
-      "Outcomes",
-      "Enquiries &amp; Communication",
+      "Completed &amp; verified",
+      "Waiting for documents",
+      "Human review",
+      "Decision",
+      "Enquiries",
     ]) {
       expect(page).toContain(label);
     }
     // The Human Review queue is the default landing; subchips say "why".
     expect(page).toContain("/applicants?queue=human_review");
-    expect(page).toMatch(/Evidence requires verification|Ready for review|Escalated/);
+    expect(page).toMatch(/Needs verification|Ready for review|Escalated/);
     const filtered = await (await fetch(`${base}/applicants?queue=waiting_documents`, { headers: { cookie } })).text();
-    expect(filtered).toContain("Missing information");
+    expect(filtered).toContain("Missing documents");
   });
 
   it("keeps a staff draft queued and writes no outbound email when mail is disconnected", async () => {

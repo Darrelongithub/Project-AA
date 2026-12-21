@@ -237,6 +237,110 @@ body { animation: none; }
 @keyframes vtOut { to { opacity: 0; } }
 @keyframes vtIn { from { opacity: 0; transform: translateY(4px); } }
 
+/* ── Appearance modes ───────────────────────────────────────────────────
+   data-theme (light/dark) keeps the token contract older screens rely on;
+   data-mode refines the surface: paper = light, obsidian = cool dark,
+   ember = warm dark. Tokens mirror the supplied design. */
+[data-mode="paper"] {
+  --bg: #f4f4f1; --bg2: #eceee9; --card: #ffffff; --card2: #f6f6f2; --card-raised: #ffffff;
+  --ink: #15151f; --ink2: #34343f; --ink3: #5c5c6a; --muted: #6b6b7a;
+  --line: #e5e7eb; --line2: #eef0f2; --card-edge: #e5e7eb; --card-side: #e5e7eb;
+  --shell-bg: #fbfbf9; --shell-line: #e5e7eb; --shell-hover: #f1f1ee;
+  --logo-acc: #5b4bff; --logo-on: #ffffff;
+  --k1: #059669; --k2: #0284c7; --k3: #d97706; --k4: #7c3aed; --k5: #db2777;
+}
+[data-mode="obsidian"] {
+  --bg: #08080d; --bg2: #0c0d13; --card: #0f0f17; --card2: #161620; --card-raised: #161620;
+  --ink: #f0f0f6; --ink2: #c9c9d4; --ink3: #a5a5b5; --muted: #9292a6;
+  --line: rgba(255,255,255,.09); --line2: rgba(255,255,255,.06); --card-edge: rgba(255,255,255,.09); --card-side: rgba(255,255,255,.09);
+  --shell-bg: #0b0b12; --shell-line: rgba(255,255,255,.08); --shell-hover: rgba(255,255,255,.05);
+  --shell-active: rgba(139,141,255,.16);
+  --logo-acc: #8b8dff; --logo-on: #0a0b1c;
+  --k1: #34d399; --k2: #38bdf8; --k3: #fbbf24; --k4: #a78bfa; --k5: #f472b6;
+  color-scheme: dark;
+}
+[data-mode="ember"] {
+  --bg: #0b0807; --bg2: #120d0a; --card: #150f0c; --card2: #1f1612; --card-raised: #1f1612;
+  --ink: #f6eee7; --ink2: #ddd0c4; --ink3: #b6a695; --muted: #a29488;
+  --line: rgba(255,235,215,.10); --line2: rgba(255,235,215,.06); --card-edge: rgba(255,235,215,.10); --card-side: rgba(255,235,215,.10);
+  --shell-bg: #100b08; --shell-line: rgba(255,235,215,.09); --shell-hover: rgba(255,235,215,.05);
+  --shell-active: rgba(255,138,76,.16);
+  --logo-acc: #ff8a4c; --logo-on: #1c0b02;
+  --k1: #a3e635; --k2: #2dd4bf; --k3: #ffb347; --k4: #c084fc; --k5: #fb7185;
+  color-scheme: dark;
+}
+
+/* Brand mark: the supplied ARS square, tinted by the active appearance. */
+.ars-mark svg { display: block; border-radius: 22%; transition: transform var(--t-fast) var(--ease-out); }
+.head-brand:hover .ars-mark svg { transform: translateY(-1px); }
+
+/* Appearance dots: active mode carries a 1.5px ring at a 2px offset. */
+.mode-dots { display: inline-flex; align-items: center; gap: 6px; padding: 4px; border-radius: 99px; background: var(--card2); border: 1px solid var(--line); margin-right: 2px; }
+.mode-dot { width: 18px; height: 18px; min-width: 18px; min-height: 18px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; transition: transform var(--t-fast) var(--ease-out), box-shadow var(--t-fast) ease; }
+.mode-dot:hover { transform: scale(1.15); }
+.mode-dot.on { box-shadow: 0 0 0 2px var(--card2), 0 0 0 3.5px var(--ink); }
+.mode-dot:focus-visible { outline: 2px solid var(--plum-mid); outline-offset: 2px; }
+
+/* ── Queue rings: identical size; active differs by line work, not size ─
+   The arc is each queue's actual share of all placed cases (--v). */
+.k1 { --k: var(--k1); } .k2 { --k: var(--k2); } .k3 { --k: var(--k3); } .k4 { --k: var(--k4); } .k5 { --k: var(--k5); }
+.gauges-card { margin-bottom: 20px; }
+.qrings { display: flex; justify-content: center; align-items: flex-start; gap: clamp(10px, 3vw, 34px); flex-wrap: wrap; padding: 10px 0 4px; }
+.qring { width: 124px; text-align: center; text-decoration: none; display: block; border-radius: 14px; padding: 8px 6px 6px; transition: background var(--t-fast) ease; }
+.qring .ringbox { position: relative; display: block; width: 124px; height: 124px; margin: 0 auto; transition: transform .45s var(--ease-out), opacity var(--t-base) ease; }
+.qring svg { width: 100%; height: 100%; display: block; transform: rotate(-90deg); overflow: visible; }
+.qring circle { fill: none; stroke-width: 10; stroke-linecap: round; }
+.qring .bg { stroke: color-mix(in srgb, var(--k) 16%, var(--line)); }
+.qring .fg { stroke: var(--k); stroke-dasharray: 377; stroke-dashoffset: calc(377 - 377 * var(--v, 0)); animation: qringIn 1.3s .25s var(--ease-out) both; filter: drop-shadow(0 0 3px color-mix(in srgb, var(--k) 30%, transparent)); }
+@keyframes qringIn { from { stroke-dashoffset: 377; } }
+.qring .it { position: absolute; inset: 0; display: grid; place-content: center; font: 600 34px/1 var(--mono); letter-spacing: -.04em; color: var(--ink); font-variant-numeric: tabular-nums; }
+.qring .nm { display: flex; align-items: flex-start; justify-content: center; min-height: 36px; margin-top: 10px; font-weight: 600; font-size: 13px; line-height: 1.3; color: var(--muted); transition: color var(--t-base) ease; }
+.qring:not(.f) .ringbox { opacity: .82; }
+.qring:hover .ringbox { opacity: 1; }
+.qring:hover .nm { color: var(--ink); }
+.qring.f { background: color-mix(in srgb, var(--k) 7%, var(--card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--k) 38%, var(--line)); }
+.qring.f .ringbox { transform: scale(1.04); }
+.qring.f .nm { color: var(--k); }
+.qring:focus-visible { outline: 2px solid var(--k); outline-offset: 2px; }
+@media (max-width: 760px) { .qrings { gap: 6px; } .qring { width: 104px; } .qring .ringbox { width: 104px; height: 104px; } .qring .it { font-size: 28px; } }
+
+/* ── Sub-filter pills ─────────────────────────────────────────────────── */
+.subs { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 14px; }
+.chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.chip.subpill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 13px; border-radius: 99px; border: 1px solid var(--line); background: var(--card2); color: var(--ink2); text-decoration: none; font-size: 12.5px; font-weight: 600; transition: border-color var(--t-fast) ease, background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) var(--ease-out); }
+.chip.subpill i { width: 6px; height: 6px; border-radius: 50%; background: var(--k, var(--plum-fill)); flex: none; }
+.chip.subpill b { font-family: var(--mono); font-weight: 500; opacity: .8; }
+.chip.subpill:hover { border-color: var(--k, var(--ink3)); color: var(--ink); transform: translateY(-1px); }
+.chip.subpill.sel { border-color: var(--k, var(--plum-fill)); background: color-mix(in srgb, var(--k, var(--plum-fill)) 14%, var(--card)); color: var(--ink); }
+.chip.subpill:focus-visible { outline: 2px solid var(--k, var(--plum-mid)); outline-offset: 2px; }
+
+/* ── Dashboard queue preview card ─────────────────────────────────────── */
+.queue-preview .qh { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+.queue-preview .qh h2 { margin: 0; display: flex; align-items: center; gap: 10px; font-size: 19px; }
+.queue-preview .qh h2 i { width: 9px; height: 9px; border-radius: 50%; background: var(--k); flex: none; }
+.queue-preview .qh h2 small { font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.queue-preview .clear { color: var(--muted); font-size: 13px; font-weight: 600; text-decoration: none; }
+.queue-preview .clear:hover { color: var(--ink); }
+.qrow { display: grid; grid-template-columns: 5px 118px minmax(180px, 1.3fr) 190px 175px auto; align-items: center; gap: 14px; padding: 10px 12px 10px 0; margin-bottom: 8px; border-radius: 10px; background: var(--card2); border: 1px solid var(--line2); animation: qrowIn .5s var(--ease-out) both; animation-delay: calc(var(--i, 0) * 55ms); transition: border-color var(--t-fast) ease, transform var(--t-base) var(--ease-out); }
+.qrow:hover { border-color: color-mix(in srgb, var(--k) 45%, var(--line)); transform: translateX(3px); }
+.qrow .bar { align-self: stretch; margin: -10px 0; border-radius: 10px 0 0 10px; background: var(--k); }
+.qrow .ref { font-size: 12px; }
+.qrow .who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.qrow .who b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qrow .who small { display: block; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qrow .wait { font-family: var(--mono); font-size: 12px; }
+@keyframes qrowIn { from { opacity: 0; transform: translateY(10px); } }
+@media (max-width: 950px) { .qrow { grid-template-columns: 5px 1fr auto; } .qrow .ref, .qrow .qstate, .qrow .wait { display: none; } }
+
+/* ── Timestamps, badge alignment, keyboard focus row ─────────────────── */
+.ts-old { color: #b45309; }
+[data-theme="dark"] .ts-old { color: #fbbf24; }
+td .badge { display: inline-flex; align-items: center; justify-content: center; min-width: 118px; text-align: center; }
+tr.case-row.row-focus td { background: var(--plum-wash); }
+tr.case-row.row-focus { outline: 2px solid color-mix(in srgb, var(--plum-fill) 45%, transparent); outline-offset: -2px; }
+.keys-hint { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; }
+.keys-hint span { display: inline-flex; gap: 5px; align-items: center; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
@@ -263,6 +367,30 @@ export const DESIGN_JS = `
   // Coming back via the back button must not leave buttons stuck in progress.
   window.addEventListener('pageshow', function (e) {
     if (e.persisted) document.querySelectorAll('[aria-busy="true"]').forEach(function (b) { b.removeAttribute('aria-busy'); });
+  });
+  // Appearance dots: swap data-mode/data-theme in place and persist via /theme.
+  // Without scripting the same dots are plain forms and reload the page.
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('[data-set-mode]') : null;
+    if (!b) return;
+    var mode = b.dataset.setMode;
+    var form = b.closest('form');
+    if (!mode) return;
+    if (mode === document.documentElement.dataset.mode) { e.preventDefault(); return; }
+    e.preventDefault();
+    var body = new URLSearchParams();
+    if (form) form.querySelectorAll('input').forEach(function (i) { body.set(i.name, i.value); });
+    fetch('/theme', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(), credentials: 'same-origin' })
+      .then(function () {
+        document.documentElement.dataset.mode = mode;
+        document.documentElement.dataset.theme = mode === 'paper' ? 'light' : 'dark';
+        document.querySelectorAll('.mode-dot').forEach(function (d) {
+          var on = d.dataset.setMode === mode;
+          d.classList.toggle('on', on);
+          d.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+      })
+      .catch(function () { if (form) form.submit(); });
   });
 })();
 `;
