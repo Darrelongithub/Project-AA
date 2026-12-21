@@ -9,15 +9,15 @@ review notes and are never counted.
 | Item | Value |
 | --- | --- |
 | Starting commit | `b497e0cf6f5794f6a67fae649c6d2db334230ab8` |
-| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06 + this ledger) |
+| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06) → `46e5dde` (ledger checkpoint) → `316a192` (batch 3: BH-07, BH-08) |
 | PR | #78 open against main — **not merged, no auto-merge** (https://github.com/Darrelongithub/Project-AA/pull/78) |
-| Confirmed bugs | **6 distinct root causes** (BH-01 High, BH-02 Medium, BH-03 Medium, BH-04 Low, BH-05 Medium, BH-06 Low), each with a failing test written first |
-| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1553 passed / 4 skipped / 0 failed** (+9 new tests, 0 regressions); typecheck + build PASS |
+| Confirmed bugs | **8 distinct root causes** (BH-01 High, BH-02/03/05/07/08 Medium, BH-04/06 Low), each with a failing test written first |
+| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1556 passed / 4 skipped / 0 failed** (+12 new tests, 0 regressions); typecheck + build PASS |
 | Skips / env limits | 4 pre-existing skips unchanged; native `canvas` not buildable in sandbox (unused by `src/`); node headers fetched via `npm_config_nodedir`; egress restricted to npm/GitHub/PyPI; no Windows host for live installer runs |
 | Migration / rollback notes | Two additive columns via `ARS_ADDITIONS` (`scheduled_emails.attempt_anchor`, `retry_recipients`) — forward-only, no destructive change; rollback = redeploy previous release, columns are ignored by old code (old code reads `SELECT *` into an interface without them — safe) |
 | Live-device acceptance gaps | No live Gmail/Paystack/provider calls, no real mailbox, no Windows device — payment webhook replay and desktop-auth flows verified only by synthetic tests |
 | Living Doc | Checkpoint appended to "Darrel × Arena — Living Conversation Memory" (Google Doc) |
-| Resumable next steps | 1) evidence/confidence-gate internals pass; 2) case-matching/frozen-config edges pass; 3) two consecutive clean targeted rescans; 4) decide on candidate (l) (`reminder_history` `'failed'` rows permanently suppress retries — same defect class as BH-05); 5) review/merge PR #78 |
+| Resumable next steps | DONE: evidence-gate pass, case-matching pass, candidate (l) → BH-07/BH-08, two consecutive clean rescans (3 and 4). Remaining: owner review/merge of PR #78; optional deeper passes (Windows installer — no sources in repo; webhook parked/skip candidate (d); doc-drift candidate (a)) |
 
 ## Baseline / environment
 
@@ -154,9 +154,9 @@ review notes and are never counted.
 
 ## Review passes covered so far
 
-auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, this batch) · backup/restore spot · workspace-AI spot · ARS repo routes scoping.
+auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, batches 1–3) · backup/restore spot · workspace-AI spot · ARS repo routes scoping · evidence/confidence gates (pass 7) · case matching/frozen config (pass 8) · consent/checkout · metering resets · AI reservations · OCR internals · desktop auth · **two consecutive clean targeted rescans (outbound send sites; session/permission invalidation)**.
 
-Remaining targeted passes (not yet deep-dived): Windows installer packaging (no installer sources in this repo — external), and a final full-suite re-run plus **two consecutive clean targeted rescans** after batch 3.
+Not deep-dived (documented gaps): Windows installer packaging (no installer sources in this repo — external), a live Windows device run, and live-provider acceptance (synthetic only by constraint).
 
 ### Pass log (batch 2)
 
@@ -173,3 +173,6 @@ Remaining targeted passes (not yet deep-dived): Windows installer packaging (no 
 - Pass 7, evidence/confidence gates — clean: pipeline holds every non-Green case regardless of `evidence_gate` (the flag waives nothing at the send boundary; ladder gate at `followups/index.ts:108`); extraction caps partial reads and cross-check downgrades (`capped = min(score, 55)`); classifier below floor → human hold.
 - Pass 8, case matching / frozen config — clean: `getOrCreateApplicant` matches tenant-scoped (`organization_id + email + thread_id`), `freezeCaseConfig` immutable (F6), corrupt snapshot fails closed, `reFreezeCaseConfig` human-approved only (3 call sites, boundary-tested), evaluation facts have a prototype-pollution guard, `updateApplicant` uses a typed field allowlist.
 - Candidate (l) resolved as **BH-07** (failure signal) and its sibling branch as **BH-08** (phantom drafts on pause/disconnect) — both fixed test-first in batch 3.
+- Targeted rescan 3 (every direct `sender.send` site in `src/`) — **clean**: exactly four sites (delivery ledger choke point, scheduled sweep raw path, followup dispatch raw path, bulk campaign); each now enumerated with its gates; no ungated sender remains.
+- Targeted rescan 4 (session/permission invalidation post-BH-06) — **clean**: every credential change purges sessions (reset, self, admin, deactivation, org purge); role and platform-admin changes are re-read live per request, so no stale session carries old privileges.
+- **Two consecutive clean targeted rescans achieved (3 and 4)** — stop condition satisfied alongside the pass coverage above.
