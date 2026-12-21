@@ -3,9 +3,14 @@
  *
  *   PDFs:   pdfjs text layer → Tesseract on embedded images → full-page rasterise
  *           (free)             (free)                          + Tesseract (free)
- *                                                 → Gemini vision (last resort)
- *   Images: preprocessed local Tesseract OCR → Gemini vision only when OCR
+ *                                                 → vision tier (last resort)
+ *   Images: preprocessed local Tesseract OCR → vision tier only when OCR
  *           does not clear the document-type quality gate.
+ *
+ * The vision tier is Gemini generative vision, except that a workspace
+ * which opted into Cloud Vision OCR (policy + opt-in + data-sharing
+ * acknowledgement + free-allowance reservation) gets Cloud Vision OCR
+ * instead — see src/extraction/cloudVision.ts. Local tiers always first.
  *
  * Each tier's output is quality-checked (against thresholds that fit the
  * document TYPE) before it is accepted. Code (not AI) does the final
@@ -25,7 +30,7 @@
  * the whole file, not one attachment).
  */
 import * as crypto from "crypto";
-import type { Attachment, Confidence, DocType, ExtractionProvenanceMetadata, ExtractionResult, ExtractedFields } from "../types";
+import type { Attachment, Confidence, DocType, ExtractionFailureKind, ExtractionProvenanceMetadata, ExtractionResult, ExtractedFields } from "../types";
 import { classifyDocumentType } from "./classify";
 import { extractFields } from "./fields";
 import { isGoodText, assessTextQuality, thresholdsFor } from "./quality";
@@ -34,10 +39,16 @@ import { countPdfImageXObjects, extractPdfImages, MAX_EMBEDDED_PDF_IMAGES, pdfCo
 import { rasterizePdf, preprocessImage, RASTER_DEFAULTS } from "./rasterize";
 import type { VisionAdapter } from "./gemini";
 import { VisionUnavailableError } from "./gemini";
+import { CloudVisionNotAttemptedError } from "./cloudVision";
 import { log, logField } from "../util/log";
 
 export interface ExtractDeps {
   vision?: VisionAdapter;
+  /** Optional Cloud Vision OCR (Tier 3b). Consulted before `vision` ONLY
+   *  when the workspace opted in (policy + opt-in + acknowledgement, all
+   *  checked inside the adapter); a not-attempted outcome falls through to
+   *  `vision`, an attempted-but-failed outcome does not. */
+  cloudVision?: VisionAdapter;
   /** Organization id threads tenant-scoped AI usage and cache entries. */
   organizationId?: number;
   /** OCR tier; pass undefined to disable (e.g. DISABLE_OCR=1). */
@@ -208,7 +219,8 @@ function unreadable(
   filename: string,
   sha256: string,
   reason: string,
-  score = 15
+  score = 15,
+  kind: ExtractionFailureKind = "unreadable"
 ): ExtractionResult {
   return {
     filename,
@@ -219,6 +231,7 @@ function unreadable(
     confidence: "low",
     confidence_score: score,
     failure_reason: reason,
+    failure_kind: kind,
     sha256,
   };
 }
@@ -241,7 +254,8 @@ async function extractAttachmentInternal(
     return unreadable(
       att.filename,
       sha256,
-      `File is larger than the ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB limit — please re-send a smaller scan.`
+      `File is larger than the ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB limit — please re-send a smaller scan.`,
+      15, "oversized"
     );
   }
 
@@ -264,22 +278,48 @@ async function extractAttachmentInternal(
   let safeImageForVision: Buffer | null = null;
   let unsafeImageInput = false;
   const runVision = async (): Promise<ExtractionResult | null> => {
-    if (!deps.vision || visionTried || unsafeImageInput) return null;
+    if (visionTried || unsafeImageInput) return null;
+    if (!deps.vision && !deps.cloudVision) return null;
     visionTried = true;
     let v: Awaited<ReturnType<VisionAdapter["extractDocument"]>> = null;
-    try {
-      const ext = att.filename.match(/\.(png|jpe?g|tiff?|webp|heic|heif)$/i)?.[1]?.toLowerCase();
-      const inferredMime = ext
-        ? ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "tif" || ext === "tiff" ? "image/tiff" : `image/${ext}`
-        : att.mimeType;
-      const safeImage = safeImageForVision ? { ...att, mimeType: "image/png", content: safeImageForVision } : null;
-      const visionAttachment = safeImage ?? (/^image\//i.test(att.mimeType) ? att : { ...att, mimeType: inferredMime });
-      v = await deps.vision.extractDocument(visionAttachment, { organizationId: deps.organizationId ?? 1 });
-    } catch (e) {
-      if (e instanceof VisionUnavailableError) visionError = e;
-      else throw e;
+    const ext = att.filename.match(/\.(png|jpe?g|tiff?|webp|heic|heif)$/i)?.[1]?.toLowerCase();
+    const inferredMime = ext
+      ? ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "tif" || ext === "tiff" ? "image/tiff" : `image/${ext}`
+      : att.mimeType;
+    const safeImage = safeImageForVision ? { ...att, mimeType: "image/png", content: safeImageForVision } : null;
+    const visionAttachment = safeImage ?? (/^image\//i.test(att.mimeType) ? att : { ...att, mimeType: inferredMime });
+    const organizationId = deps.organizationId ?? 1;
+    // Tier 3b — Cloud Vision OCR, only when the workspace opted in (all
+    // gates checked inside the adapter). An opted-in attempt that fails
+    // (quota, timeout, empty read) does NOT fall through to generative
+    // vision: the pipeline applies the workspace's configured
+    // request-clearer/review action instead. A not-attempted outcome
+    // (workspace not opted in) continues to the regular vision tier.
+    let cloudAttempted = false;
+    if (deps.cloudVision) {
+      try {
+        v = await deps.cloudVision.extractDocument(visionAttachment, { organizationId });
+        cloudAttempted = true;
+      } catch (e) {
+        if (e instanceof CloudVisionNotAttemptedError) {
+          cloudAttempted = false;
+        } else if (e instanceof VisionUnavailableError) {
+          visionError = e;
+          return null;
+        } else throw e;
+      }
+      if (cloudAttempted && !v) return null;
+    }
+    if (!v && deps.vision) {
+      try {
+        v = await deps.vision.extractDocument(visionAttachment, { organizationId });
+      } catch (e) {
+        if (e instanceof VisionUnavailableError) visionError = e;
+        else throw e;
+      }
     }
     if (!v) return null;
+    const visionProvider = v.provider === "cloud_vision" ? "cloud_vision" : v.provider === "gemini" ? "gemini" : undefined;
     // Code classifies; the model's guess is a fallback signal only.
     const codeType: DocType = classifyDocumentType(v.text || "");
     const document_type = codeType !== "unknown" ? codeType : v.document_type;
@@ -293,7 +333,7 @@ async function extractAttachmentInternal(
       method: "gemini_vision",
       tier,
     });
-    log(`extraction: ${fileTag} → Gemini vision (${verdict.confidence} confidence, score ${verdict.score})`);
+    log(`extraction: ${fileTag} → ${visionProvider === "cloud_vision" ? "Cloud Vision OCR" : "Gemini vision"} (${verdict.confidence} confidence, score ${verdict.score})`);
     // A successful HTTP response is not necessarily a useful reading. Some
     // vision responses contain an empty/unknown JSON object; treating that as
     // authoritative used to skip OCR and lose a perfectly readable photo.
@@ -315,6 +355,7 @@ async function extractAttachmentInternal(
       confidence: verdict.confidence,
       confidence_score: verdict.score,
       failure_reason: null,
+      vision_provider: visionProvider,
       sha256,
     };
   };
@@ -329,7 +370,8 @@ async function extractAttachmentInternal(
       return unreadable(
         att.filename,
         sha256,
-        "The PDF is password-protected. Please remove the password and send it again."
+        "The PDF is password-protected. Please remove the password and send it again.",
+        15, "encrypted"
       );
     }
     if (inspection.status === "corrupt") {
@@ -337,7 +379,8 @@ async function extractAttachmentInternal(
       return unreadable(
         att.filename,
         sha256,
-        "The file appears to be damaged or incomplete. Please re-export the PDF and send it again."
+        "The file appears to be damaged or incomplete. Please re-export the PDF and send it again.",
+        15, "corrupt"
       );
     }
     if (inspection.status === "timeout") {
@@ -345,7 +388,8 @@ async function extractAttachmentInternal(
       return unreadable(
         att.filename,
         sha256,
-        "The file took too long to read, so it was not processed. Please send a simpler or smaller PDF — a person will look at this one."
+        "The file took too long to read, so it was not processed. Please send a simpler or smaller PDF — a person will look at this one.",
+        15, "timeout"
       );
     }
     if (inspection.status === "empty") {
@@ -353,7 +397,8 @@ async function extractAttachmentInternal(
       return unreadable(
         att.filename,
         sha256,
-        "The PDF has no readable pages. Please re-scan the document and send it again."
+        "The PDF has no readable pages. Please re-scan the document and send it again.",
+        15, "empty"
       );
     }
     const truncNote = inspection.truncated
@@ -484,7 +529,7 @@ async function extractAttachmentInternal(
   const verr = visionError as VisionUnavailableError | null;
   if (verr) {
     log(`extraction: ${fileTag} → vision model unavailable (${verr.kind}: ${logField(verr.message)})`, "warn");
-    return unreadable(att.filename, sha256, `Vision model unavailable (${verr.kind}). The document is preserved for human review.`);
+    return unreadable(att.filename, sha256, `Vision model unavailable (${verr.kind}). The document is preserved for human review.`, 15, "vision_unavailable");
   }
   log(`extraction: ${fileTag} → unreadable by all tiers`, "warn");
   const handwrittenHint = !isPdf
@@ -513,6 +558,22 @@ export async function extractAttachment(att: Attachment, deps: ExtractDeps): Pro
       extractDocument: async (attachment, context) => {
         telemetry.aiUsed = true;
         return deps.vision!.extractDocument(attachment, context);
+      },
+    };
+  }
+  if (deps.cloudVision) {
+    wrappedDeps.cloudVision = {
+      extractDocument: async (attachment, context) => {
+        try {
+          const result = await deps.cloudVision!.extractDocument(attachment, context);
+          telemetry.aiUsed = true;
+          return result;
+        } catch (e) {
+          // A not-attempted outcome (workspace not opted in) is not AI use;
+          // the generative tier that may follow accounts for itself.
+          if (!(e instanceof CloudVisionNotAttemptedError)) telemetry.aiUsed = true;
+          throw e;
+        }
       },
     };
   }

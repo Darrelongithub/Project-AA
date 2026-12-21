@@ -218,7 +218,7 @@ export const ORGANIZATION_SETTING_DEFAULTS: Record<string, string> = {
 };
 
 /** PPR P0-1: the only keys that may live in the secrets store. */
-export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "gmail_client_secret", "gmail_refresh_token", WEBHOOK_KEY_SECRET];
+export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "cloud_vision_api_key", "gmail_client_secret", "gmail_refresh_token", WEBHOOK_KEY_SECRET];
 
 /**
  * Secrets that belong to the SERVICE rather than to one customer's mailbox —
@@ -226,7 +226,7 @@ export const SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key",
  * tenant (organization 1), and are readable as "unset" during the one window
  * where no tenant exists yet: before first-run setup creates the first one.
  */
-export const PLATFORM_SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key"];
+export const PLATFORM_SECRET_KEYS: readonly string[] = ["gemini_api_key", "groq_api_key", "cloud_vision_api_key"];
 export const GENERIC_STAGE_PRESET: Array<{ id: string; label: string }> = [
   { id: "application_received", label: "Received" },
   { id: "documents_received", label: "Information received" },

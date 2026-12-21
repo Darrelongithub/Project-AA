@@ -436,7 +436,18 @@ export interface VisionExtraction {
   text: string;
   fields: ExtractedFields;
   confidence: Confidence;
+  /** Which vision provider produced this reading, when known. The stored
+   *  extraction method stays "gemini_vision" for every vision-tier reading
+   *  (existing provenance CHECK/archive compatibility); provider-level cost
+   *  tracking lives elsewhere (e.g. the Cloud Vision usage ledger). */
+  provider?: "gemini" | "cloud_vision" | "mock";
 }
+
+/** Why an attachment ended unreadable — drives the workspace unclear-document
+ *  policy (request clearer copy / hold for review) without string matching. */
+export type ExtractionFailureKind =
+  | "oversized" | "encrypted" | "corrupt" | "timeout" | "empty"
+  | "vision_unavailable" | "unreadable";
 
 export type ExtractionProvenanceSourceKind = "pdf_text" | "embedded_ocr" | "page_raster_ocr" | "image_ocr" | "gemini_vision" | "none";
 
@@ -470,6 +481,10 @@ export interface ExtractionResult {
    * and quoted, in friendly words, in applicant replies.
    */
   failure_reason?: string | null;
+  /** Machine-readable unreadable kind (see ExtractionFailureKind). */
+  failure_kind?: ExtractionFailureKind;
+  /** Vision provider that produced a vision-tier reading, when known. */
+  vision_provider?: "gemini" | "cloud_vision" | "mock";
   /**
    * True when only PART of the file could be read (pages beyond the cap, a
    * rendering time budget, pages too large to rasterise). The score is capped

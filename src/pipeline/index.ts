@@ -33,6 +33,7 @@ import { recordDocuments } from "../matching";
 import { envInt } from "../util/envnum";
 import { resolveIdentity } from "../matching/identity";
 import { computeConfidence, extractAttachment, EXTRACTION_CONFIG_VERSION, MIN_AUTO_PASS_SCORE } from "../extraction/extract";
+import { resolveUnclearDocumentPlan } from "../extraction/cloudVision";
 import { consistencyCheck } from "../extraction/crosscheck";
 import { readBackText, documentIssuesText, internalNote } from "../extraction/feedback";
 import { decide, docLabel, normalizeName } from "../rules";
@@ -599,7 +600,7 @@ async function processEmailInner(
   const extractions = [];
   const duplicateFlags: DerivedFlag[] = [];
   for (const [attachmentIndex, att] of email.attachments.entries()) {
-    const res = await extractAttachment(att, { vision: adapters.vision, ocr: adapters.ocr, organizationId: intakeOrganizationId });
+    const res = await extractAttachment(att, { vision: adapters.vision, cloudVision: adapters.cloudVision, ocr: adapters.ocr, organizationId: intakeOrganizationId });
     if (!res.provenance) throw new Error("Extraction completed without required provenance metadata.");
     repo.recordExtractionProvenance({
       organizationId: intakeOrganizationId,
@@ -1049,6 +1050,47 @@ async function processEmailInner(
     autoKind = activeDocs.length === 0 ? "docs_request" : "missing_docs";
   } else {
     queueForHuman = true;
+  }
+
+  // ── Unclear-document policy (workspace-configured) ───────────────────────
+  // A document that every OCR tier (local text, local OCR, and — when the
+  // workspace opted in — Cloud Vision) could not read never silently passes:
+  // the case stays held for a person, and the configured action decides the
+  // applicant-facing follow-up. "request_clearer" selects the existing
+  // missing-documents reply (which quotes each document's failure reason);
+  // evidence qualification below still holds that draft for staff approval,
+  // and a queued clearer-copy request is never drafted twice. Encrypted,
+  // corrupt, oversized or empty files are not "unclear" — a clearer copy
+  // cannot fix them, so they always hold for review.
+  {
+    const unreadableNew = extractions.filter((e) => e.method === "none"
+      && (e.failure_kind === "unreadable" || e.failure_kind === "vision_unavailable"));
+    if (unreadableNew.length > 0 && !humanTriageOnly) {
+      const unclearPlan = resolveUnclearDocumentPlan(repo, intakeOrganizationId);
+      // The explicit workspace policy overrides only the generic factual
+      // status-answer suggestion (chain or default rule); a workflow rule's
+      // custom template still stands and the case remains held either way.
+      const statusSuggestionOnly = autoKind === "status_answer"
+        && (ruleTemplateKey === null || ruleTemplateKey === "status_answer");
+      if (unclearPlan.effectiveAction === "request_clearer" && classifierHold === null
+        && (autoKind === null || statusSuggestionOnly)
+        && (ruleTemplateKey === null || ruleTemplateKey === "status_answer")) {
+        const alreadyQueued = repo.queuedOutbox(applicant.id)?.template_key === "missing_documents";
+        if (alreadyQueued) {
+          repo.audit(applicant.id, "system", "unclear_document_clearer_skipped_duplicate",
+            `unclear-document policy=request_clearer: a clearer-copy request is already queued for this case; no duplicate drafted (${unreadableNew.length} unreadable document(s))`);
+        } else {
+          autoKind = "missing_docs";
+          ruleTemplateKey = null;
+          queueForHuman = true;
+          repo.audit(applicant.id, "system", "unclear_document_clearer_requested",
+            `unclear-document policy=${unclearPlan.policy} action=request_clearer: ${unreadableNew.length} unreadable document(s) — clearer copy requested via the held missing-documents draft`);
+        }
+      } else {
+        repo.audit(applicant.id, "system", "unclear_document_policy_applied",
+          `unclear-document policy=${unclearPlan.policy} action=${unclearPlan.effectiveAction}: ${unreadableNew.length} unreadable document(s) held for review`);
+      }
+    }
   }
 
   // ── Draft-first mode (v3 feature 17): a global or per-category setting can
