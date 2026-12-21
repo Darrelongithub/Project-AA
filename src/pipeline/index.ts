@@ -69,7 +69,7 @@ import { storeInboundAttachments, associateInboundAttachments } from "../intake/
 export interface PipelineOptions {
   autoMissingDocsEmails: boolean;
   autoStatusAnswers: boolean;
-  /** Testable UTC clock for processing admission and monthly reset semantics. */
+  /** Testable UTC clock for processing intake and monthly reset semantics. */
   now?: Date;
 }
 

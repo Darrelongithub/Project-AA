@@ -1287,12 +1287,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--plum-light); box
  .workspace.preferences { display:block; }
  .sitehead.sidebar { position:sticky; inset:0 0 auto; width:100%; height:auto; max-height:none; overflow:visible; border-right:0; border-bottom:1px solid var(--plum-line); }
  .sitehead.sidebar::before { inset:auto 0 0; width:auto; height:2px; }
- .sidebar .head-in { min-height:0; height:auto; padding:var(--space-2) var(--space-3) 0; display:grid; grid-template-columns:1fr auto; gap:var(--space-1); }
- .sidebar .head-brand { padding:0 var(--space-1) var(--space-2); }
+ .sidebar .head-in { min-height:0; height:auto; padding:var(--space-2) var(--space-3) 0; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-1); }
+ .sidebar .head-brand { padding:0 var(--space-1) var(--space-2); min-width:0; }
  .sidebar .head-brand .aa-mark svg { width:34px; height:34px; }
- .brand-copy { display:flex; }
- .brand-copy b { font-size:11px; }
- .brand-copy small { font-size:7px; }
+ /* The brand copy is nowrap: without a zero floor on the 1fr track its
+    min-content width pinned the grid open (153px brand + 228px action
+    buttons > the 360px viewport), scrolling EVERY page sideways at phone
+    widths (OR-3). Let the track shrink and the copy ellipsize instead. */
+ .brand-copy { display:flex; min-width:0; overflow:hidden; }
+ .brand-copy b { font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+ .brand-copy small { font-size:7px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
  .nav-kicker,.sidebar .userchip { display:none; }
  .sidebar .head-nav { grid-column:1/-1; grid-row:2; flex-direction:row; gap:var(--space-1); overflow-x:auto; padding-bottom:var(--space-2); scrollbar-width:none; }
  .sidebar .head-nav::-webkit-scrollbar { display:none; }
