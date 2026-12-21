@@ -25,12 +25,15 @@
  * allowance — it is NOT a guaranteed cap on the provider bill. It assumes a
  * dedicated provider project used only by this installation; usage from
  * outside this app, provider-side counting differences, and quota resets
- * not aligned to the UTC month are not controlled by it. Uncertain outcomes
- * (timeout, network, 5xx, 429, stale reservations after a crash) are always
- * counted conservatively and never automatically retried. Reservation funds
- * are released ONLY when the request provably never dispatched (local
- * validation before reserve) or the provider explicitly rejected it as
- * invalid (HTTP 4xx other than 429, returned before processing).
+ * not aligned to the UTC month are not controlled by it. EVERY dispatched
+ * request counts against the local free pool — including all HTTP 4xx
+ * responses — unless official provider billing documentation proves that
+ * specific response is non-billable (no such proof is relied upon here).
+ * Uncertain outcomes (timeout, network, 5xx, 429, other 4xx, stale
+ * reservations after a crash) are therefore always counted conservatively
+ * and never automatically retried. A reservation is released ONLY when the
+ * request was provably never dispatched (local validation before reserve —
+ * in the adapter those paths throw before any row exists).
  *
  * Submission privacy: page images are sent inline (base64) inside the
  * encrypted Vision API request body — never as public/GCS URLs. Document
@@ -522,11 +525,16 @@ export class CloudVisionAdapter implements VisionAdapter {
         throw new VisionUnavailableError("budget", "Cloud Vision rate limit reached; the request was counted conservatively against the free allowance, was not retried, and the document was kept for human review.");
       }
       if (response.status >= 400 && response.status < 500) {
-        // The provider explicitly rejected the request as invalid before
-        // processing (no billable units are created for such responses), so
-        // releasing the reservation is justified by the response itself.
-        releaseCloudVisionUsage(this.repo, organizationId!, operationKey, `http_${response.status}`);
-        throw new VisionUnavailableError("api", `Cloud Vision rejected the request (HTTP ${response.status}); document kept for human review.`);
+        // Every dispatched request counts against the local free pool,
+        // including all HTTP 4xx responses, unless official provider
+        // billing documentation proves that specific response is
+        // non-billable. No such proof is relied upon here, so count the
+        // reserved units as uncertain and never retry automatically.
+        // Reservations are released only when a request was provably never
+        // dispatched (local validation before reserve — no row exists).
+        markCloudVisionUncertain(this.repo, organizationId!, operationKey, `http_${response.status}`);
+        log(`cloudvision: org #${organizationId} uncertain http=${response.status} units=${images.length}`, "warn");
+        throw new VisionUnavailableError("api", `Cloud Vision rejected the request (HTTP ${response.status}); it was counted conservatively against the free allowance, was not retried, and the document was kept for human review.`);
       }
       markCloudVisionUncertain(this.repo, organizationId!, operationKey, `http_${response.status}`);
       log(`cloudvision: org #${organizationId} uncertain http=${response.status} units=${images.length}`, "warn");

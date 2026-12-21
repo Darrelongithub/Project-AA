@@ -294,8 +294,8 @@ describe("CloudVisionAdapter (stubbed provider boundary)", () => {
     repo.db.close();
   });
 
-  it("HTTP fidelity: 500/429 = uncertain (counted conservatively), 400 = released (provider rejected before processing)", async () => {
-    for (const [mode, status, code] of [["http500", "uncertain", "http_500"], ["http400", "released", "http_400"], ["http429", "uncertain", "http_429"]] as const) {
+  it("HTTP fidelity: every dispatched response counts — 500/400/429 all uncertain (counted, never released, never retried)", async () => {
+    for (const [mode, status, code] of [["http500", "uncertain", "http_500"], ["http400", "uncertain", "http_400"], ["http429", "uncertain", "http_429"]] as const) {
       const { repo, orgId, config } = optedInRepo();
       const { calls, fetchFn } = stubFetch(mode);
       const adapter = new CloudVisionAdapter(repo, config, fetchFn);
@@ -303,7 +303,7 @@ describe("CloudVisionAdapter (stubbed provider boundary)", () => {
       const row = usageRows(repo)[0];
       expect(row.status).toBe(status);
       expect(row.error_code).toBe(code);
-      expect(row.billed_units).toBe(status === "uncertain" ? 1 : 0);
+      expect(row.billed_units).toBe(1); // dispatched => counted against the free pool, incl. all 4xx
       expect(row.customer_charge_minor).toBe(0);
       expect(calls).toHaveLength(1);
       repo.db.close();

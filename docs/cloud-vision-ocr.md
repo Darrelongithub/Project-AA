@@ -8,7 +8,8 @@ are included: explicit single-provider Tier-3 selection (no fall-through,
 no provider under hold/clearer policies), generative dispatch fail-closed
 pending its data-sharing approval track, correct `cloud_vision`
 attribution in stored method/provenance (with migration), conservative
-429/uncertain ledger accounting, and held-draft UI labelling — see
+counting every dispatched request (incl. all HTTP 4xx) against the free
+pool, and held-draft UI labelling — see
 `test/cloud-vision-policy-gates.test.ts`.
 
 ## 1. Gaps found in the existing architecture (pre-implementation report)
@@ -152,17 +153,19 @@ console before configuring any pool; this code never asserts a price).
 - **Rounding:** units are whole images. A PDF page that cannot be prepared
   within byte/Page bounds is simply not submitted and not reserved for.
 - **Settlement states:** `settled` (HTTP 200 — billed = images submitted,
-  even if a page returned no text); `released` (billed 0 — **only** when
-  the request provably never dispatched (local validation failures occur
-  before reservation) or the provider explicitly rejected it as invalid
-  with HTTP 4xx other than 429, a response returned before processing that
-  creates no billable units); `uncertain` (timeout/network/5xx/429 after
-  dispatch, invalid 200 body, or a reservation swept after process death —
-  billed = reserved, counted conservatively, **never retried
-  automatically**). A 429 is provider evidence of throttling, not proof
-  the request was unprocessed/unbilled, so it is accounted `uncertain`;
-  revisit only on billing-console evidence. Transitions out of `reserved`
-  happen exactly once; replays are no-ops.
+  even if a page returned no text); `uncertain` (billed = reserved,
+  counted conservatively, **never retried automatically** — timeout,
+  network error, **every HTTP 4xx including 400 and 429**, 5xx, invalid
+  200 body, or a reservation swept after process death); `released`
+  (billed 0 — **only** when the request was provably never dispatched;
+  local validation failures occur before reservation, so in the adapter
+  those paths create no row at all). **Every dispatched request counts
+  against the local free pool, including all HTTP 4xx responses**, unless
+  official provider billing documentation proves that specific response
+  is non-billable. No such proof is relied upon in this code — if the
+  owner later obtains it for a specific status, that status alone may be
+  reclassified `released` with the documentation cited in code and here.
+  Transitions out of `reserved` happen exactly once; replays are no-ops.
 - **The ledger is an application guard, not a guaranteed Google billing
   cap.** It bounds usage *originated by this installation* against the
   configured pool. Assumptions the owner must maintain: (a) the provider
@@ -253,6 +256,6 @@ console before configuring any pool; this code never asserts a price).
 | Concurrency limit reached | Unavailable; no reservation burned |
 | HTTP 200, usable text | Settled; method `cloud_vision`; text validated by normal gates (≤74, human-held) |
 | HTTP 200, empty/garbage | Settled (or uncertain if unparseable); unreadable → configured action; no fall-through |
-| HTTP 4xx (≠429) | Released (0 units) — provider rejected before processing; pipeline action |
-| HTTP 429 / timeout / network / 5xx | Uncertain (units counted conservatively); never retried; pipeline action |
+| HTTP 4xx (incl. 400/429) / timeout / network / 5xx after dispatch | Uncertain — every dispatched request counted against the free pool; never retried; pipeline action |
+| Provably never dispatched (local validation, before reservation) | No reservation made (nothing to release); pipeline action |
 | Still unreadable after all tiers | Held clearer-copy draft (labelled "not sent", deduplicated) or hold for review — never a silent pass |
