@@ -1,0 +1,212 @@
+# Deployment artifact packaging (owner-directed, 2026-12-21).
+#
+# Builds the production artifact on a disposable Ubuntu 24.04 x64 GitHub-hosted
+# runner with Node 22.24.0, from npm ci against the lockfile, after typecheck,
+# the full test suite and the production build have all passed. The candidate
+# commit is pinned by input (full SHA) and checked out inside the job; this
+# workflow file itself may live on any branch used to dispatch it.
+#
+# The artifact contains compiled output (dist/), production dependencies
+# installed fresh on the runner (so every native module is an Ubuntu/glibc
+# build for Node 22's ABI — never a Fedora/Windows copy), package.json +
+# lockfile, and a MANIFEST.json. It must never contain secrets, databases,
+# .env files or the uploaded redesign ZIP; the job fails if it finds any.
+#
+# Building here is evidence the gates pass on the target-class environment.
+# It is NOT runtime acceptance on the deployment host: the first boot there
+# must still pass the isolated migration dry-run and native-module smoke
+# checks in docs/deployment-artifact.md. Nothing deploys automatically.
+name: Package deployment artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Full commit SHA to package (pinned candidate)"
+        required: true
+        default: "b497e0cf6f5794f6a67fae649c6d2db334230ab8"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out pinned candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+
+      - name: Use Node 22.24.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.24.0"
+          cache: npm
+
+      - name: Build evidence (environment)
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          uname -a
+          grep PRETTY_NAME /etc/os-release
+          ldd --version | head -1
+          node -p "process.versions.modules + ' ABI'"
+          test "$(node -p "process.version")" = "v22.24.0"
+          test "$(git rev-parse HEAD)" = "${{ inputs.source_sha }}"
+
+      - name: Install from lockfile
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test (full suite)
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee /tmp/test-output.log
+          echo "TEST_SUMMARY=$(grep -E 'Tests +[0-9]+ passed' /tmp/test-output.log | tail -1)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: npm run build
+
+      - name: Stage runtime artifact
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/.artifact/project-aa"
+          mkdir -p "$STAGE"
+          cp -r dist "$STAGE"/dist
+          cp package.json package-lock.json "$STAGE"/
+          cd "$STAGE"
+          npm ci --omit=dev --no-audit --no-fund
+          echo "--- stage contents (top level) ---"
+          ls -la
+          echo "--- forbidden-file scan (must be empty) ---"
+          HITS=$(find . \( -name ".env*" -o -name "*.sqlite" -o -name "*.sqlite3" -o -name "*.zip" \) -print)
+          if [ -n "$HITS" ]; then echo "$HITS"; echo "Forbidden file in artifact stage"; exit 1; fi
+          echo "clean"
+
+      - name: Verify native and runtime dependencies load
+        working-directory: .artifact/project-aa
+        run: |
+          cat > ./smoke.cjs <<'EOF'
+          const assert = require('node:assert');
+          const fs = require('node:fs');
+          (async () => {
+            // SQLite (better-sqlite3): real in-memory round trip.
+            const Database = require('better-sqlite3');
+            const db = new Database(':memory:');
+            db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+            db.prepare('INSERT INTO t (v) VALUES (?)').run('ok');
+            assert.strictEqual(db.prepare('SELECT v FROM t').get().v, 'ok');
+            db.close();
+            console.log('better-sqlite3: OK');
+            // sharp: render a tiny PNG through libvips.
+            const sharp = require('sharp');
+            const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#ffffff' } }).png().toBuffer();
+            assert.ok(png.length > 50);
+            console.log('sharp: OK (' + png.length + ' bytes png)');
+            // canvas + @napi-rs/canvas: create a 2d context.
+            const { createCanvas } = require('canvas');
+            assert.ok(createCanvas(2, 2).getContext('2d'));
+            console.log('canvas: OK');
+            const napi = require('@napi-rs/canvas');
+            assert.ok(napi.createCanvas(2, 2).getContext('2d'));
+            console.log('@napi-rs/canvas: OK');
+            // tesseract.js: WASM build — module resolves and core assets ship.
+            require.resolve('tesseract.js');
+            const coreDir = require('node:path').join(__dirname, 'node_modules', 'tesseract.js-core');
+            const coreFiles = fs.existsSync(coreDir) ? fs.readdirSync(coreDir) : [];
+            assert.ok(coreFiles.some((f) => f.endsWith('.wasm') || f.endsWith('.wasm.gz')), 'tesseract core wasm missing');
+            console.log('tesseract.js: OK (core: ' + coreFiles.filter((f) => f.includes('wasm')).slice(0, 2).join(', ') + ')');
+            // pdfjs-dist: package and legacy build present for the extractor.
+            require.resolve('pdfjs-dist/package.json');
+            console.log('pdfjs-dist: OK');
+            console.log('SMOKE: all native/runtime dependency checks passed');
+          })().catch((e) => { console.error('SMOKE FAILED:', e); process.exit(1); });
+          EOF
+          node ./smoke.cjs && rm -f ./smoke.cjs
+
+      - name: Manifest, tarball and checksum
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          SHORT="$(echo "$SOURCE_SHA" | cut -c1-7)"
+          ARTIFACT="project-aa-${SHORT}-ubuntu24.04-node22.24.0.tar.gz"
+          export ARTIFACT_NAME="$ARTIFACT"
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execSync } = require('node:child_process');
+          const stage = process.env.GITHUB_WORKSPACE + '/.artifact/project-aa';
+          const walk = (dir, base, out) => {
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, e.name);
+              if (e.isDirectory()) walk(p, base, out);
+              else out.push({ path: path.relative(base, p), bytes: fs.statSync(p).size });
+            }
+            return out;
+          };
+          const files = walk(stage, stage, []);
+          const native = files.filter((f) => f.path.endsWith('.node')).map((f) => f.path).sort();
+          const osRelease = fs.readFileSync('/etc/os-release', 'utf8');
+          const pretty = (osRelease.match(/^PRETTY_NAME="?([^"\n]+)"?/m) || [])[1] || 'unknown';
+          const manifest = {
+            artifact: process.env.ARTIFACT_NAME,
+            generatedAt: new Date().toISOString(),
+            sourceSha: process.env.SOURCE_SHA,
+            sourceShaShort: process.env.SOURCE_SHA.slice(0, 7),
+            buildEnvironment: {
+              runner: 'ubuntu-24.04 (GitHub-hosted, disposable)',
+              os: pretty,
+              arch: execSync('uname -m').toString().trim(),
+              glibc: execSync('ldd --version | head -1').toString().trim(),
+              node: process.version,
+              nodeModuleVersion: process.versions.modules,
+              npm: execSync('npm --version').toString().trim(),
+            },
+            gates: {
+              install: 'npm ci (untouched lockfile)',
+              typecheck: 'passed',
+              test: process.env.TEST_SUMMARY || 'passed (see run log)',
+              build: 'passed',
+              productionInstall: 'npm ci --omit=dev in staging dir',
+              nativeSmoke: 'better-sqlite3, sharp, canvas, @napi-rs/canvas, tesseract.js core, pdfjs-dist — all loaded',
+            },
+            runtime: {
+              start: 'node dist/src/cli/serve.js',
+              requiresOnTarget: 'Linux x64 with glibc >= 2.39 (Ubuntu 24.04+) and Node 22.x (ABI 127) on PATH; no build tools needed',
+            },
+            contents: {
+              topLevel: fs.readdirSync(stage).sort(),
+              fileCount: files.length,
+              uncompressedBytes: files.reduce((a, f) => a + f.bytes, 0),
+              nativeBindings: native,
+            },
+            exclusions: ['.env*', '*.sqlite*', '*.zip (incl. uploaded redesign ZIP)', '.git', 'src/', 'test/'],
+            acceptance: 'Build evidence only. Runtime acceptance on the target host still requires the isolated migration dry-run and smoke checks in docs/deployment-artifact.md.',
+          };
+          fs.writeFileSync(stage + '/MANIFEST.json', JSON.stringify(manifest, null, 2) + '\n');
+          fs.copyFileSync(stage + '/MANIFEST.json', process.env.GITHUB_WORKSPACE + '/MANIFEST.json');
+          console.log(JSON.stringify(manifest, null, 2));
+          EOF
+          tar -czf "$ARTIFACT" -C .artifact project-aa
+          sha256sum "$ARTIFACT" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "--- tarball listing: forbidden scan (must be empty) ---"
+          HITS=$(tar -tzf "$ARTIFACT" | grep -E "(^|/)\.env|\.sqlite3?$|\.zip$" || true)
+          if [ -n "$HITS" ]; then echo "$HITS"; exit 1; fi
+          echo "clean; files in tarball: $(tar -tzf "$ARTIFACT" | wc -l)"
+          ls -lh "$ARTIFACT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-aa-deployment-${{ inputs.source_sha }}
+          path: |
+            ${{ github.workspace }}/project-aa-*-ubuntu24.04-node22.24.0.tar.gz
+            ${{ github.workspace }}/SHA256SUMS.txt
+            ${{ github.workspace }}/MANIFEST.json
+          if-no-files-found: error
