@@ -2612,8 +2612,14 @@ export class Repo {
   }
 
   /** End every live session of a member (always run after their password changes). */
-  purgeStaffSessions(staffId: number): number {
-    const r = this.db.prepare("DELETE FROM sessions WHERE staff_id = ?").run(staffId);
+  /** End a member's sessions. `exceptToken` keeps one session alive — used by
+   *  the self-service password change, which must end every OTHER session
+   *  (a password change is the remedy when a token may be compromised)
+   *  without logging out the member who just made the change. */
+  purgeStaffSessions(staffId: number, exceptToken?: string): number {
+    const r = exceptToken
+      ? this.db.prepare("DELETE FROM sessions WHERE staff_id = ? AND token <> ?").run(staffId, exceptToken)
+      : this.db.prepare("DELETE FROM sessions WHERE staff_id = ?").run(staffId);
     return Number(r.changes);
   }
 

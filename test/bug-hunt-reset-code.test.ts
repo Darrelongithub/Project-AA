@@ -73,6 +73,39 @@ async function publicResetPost(fields: Record<string, string>): Promise<{ status
 
 const GENERIC = /verify that username and code|check the|invalid|try again/i;
 
+describe("BH-06: a self-service password change ends the member's other sessions", () => {
+  it("sessions opened before the change die; the session that made the change survives", async () => {
+    await startServer();
+    // Two independent sessions for the same member (e.g. a stolen one).
+    const a = await webLogin(base, "jane", "officer123");
+    const b = await webLogin(base, "jane", "officer123");
+    const alive = async (cookie: string): Promise<number> =>
+      (await fetch(`${base}/`, { headers: { cookie }, redirect: "manual" })).status;
+    expect(await alive(a.cookie)).toBe(200);
+    expect(await alive(b.cookie)).toBe(200);
+
+    // Jane changes her own password from session A — the standard remedy
+    // when a session token may have been compromised.
+    const res = await fetch(`${base}/account/password`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: a.cookie },
+      body: new URLSearchParams({
+        _csrf: a.csrf, current: "officer123", next: "newpassword9", confirm: "newpassword9",
+      }).toString(),
+      redirect: "manual",
+    });
+    expect(res.status).toBe(302);
+
+    // The other session must not outlive the password change…
+    expect(await alive(b.cookie)).toBe(302);
+    // …while the session that made the change stays usable.
+    expect(await alive(a.cookie)).toBe(200);
+    // And the new password works, the old one does not.
+    expect((await webLogin(base, "jane", "newpassword9")).status).toBe(302);
+    expect((await webLogin(base, "jane", "officer123")).status).toBe(401);
+  });
+});
+
 describe("BH-04: a username typo does not burn a valid reset code", () => {
   it("the code still works for its owner after a wrong-username refusal", async () => {
     await startServer();

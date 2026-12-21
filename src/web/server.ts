@@ -2399,7 +2399,12 @@ export function createApp(deps: WebDeps): Express {
     if (next.length < 8) return res.redirect(accountMsg("New password must be at least 8 characters."));
     if (next !== confirm) return res.redirect(accountMsg("New passwords did not match."));
     repo.setStaffPassword(me.id, hashPassword(next));
-    repo.audit(null, me.username, "account_password_changed", "self-service password change");
+    // End every OTHER session for this member: a password change is the
+    // remedy when a session token may be compromised, so a stolen session
+    // must not outlive it — the same rule every other credential-change
+    // path already follows. The session that made the change survives.
+    const ended = repo.purgeStaffSessions(me.id, req.sessionId);
+    repo.audit(null, me.username, "account_password_changed", `self-service password change; ${ended} other session(s) ended`);
     res.redirect(accountMsg("Password changed."));
   });
 

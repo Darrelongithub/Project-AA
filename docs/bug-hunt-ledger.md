@@ -88,6 +88,19 @@ review notes and are never counted.
 - **Fix**: defer without recording (log + return), identical to the sibling sweep's deferral; the `already` guard then re-evaluates on the next sweep. The same rule applies to BH-01's billing skip (deferred, not recorded).
 - **Verification**: typecheck PASS; BH-05 test PASS; `ars-sweeps-and-reliability` PASS.
 
+### BH-06 — Low — self-service password change leaves the member's other sessions alive
+
+- **Commit / location**: `b497e0cf` — `src/web/server.ts` `POST /account/password` (pre-fix ~2401).
+- **Violated invariant**: every other credential-change path in the product ends sessions — admin password reset (`purgeStaffSessions`), admin-issued reset code (purges + test pins "existing sessions are ended"), admin changing a member's password, account deactivation, suspension. The self-service change (the path a user reaches for when a token may be compromised) did not, so a stolen session survived the remedy for up to the 8-hour session TTL.
+- **Minimal repro**: log in as the same member in two browsers; change the password in one; the second session still loads the dashboard.
+- **Expected**: the change ends every session except the one that made it (mirroring the other paths; ASVS session invalidation on credential change).
+- **Actual (pre-fix)**: all sessions, including the pre-existing one, remain valid for up to 8 hours.
+- **Impact**: a password change does not lock out an attacker holding a stolen session cookie — the primary remediation is ineffective until natural expiry. No privilege gain, requires a pre-stolen session ⇒ Low.
+- **Regression test**: `test/bug-hunt-reset-code.test.ts` → "BH-06: a self-service password change ends the member's other sessions" (failing pre-fix: session B returned 200 instead of 302).
+- **Root cause**: the route updated the hash and audited but never called the session purge its siblings use.
+- **Fix**: `purgeStaffSessions(staffId, exceptToken?)` — purge all sessions except `req.sessionId` after the hash update; audit reports how many other sessions ended.
+- **Verification**: typecheck PASS; BH-06 test PASS; `web` (51), `forgot-password` (12), `auth-cookies`, `desktop-auth` (14) all PASS.
+
 ## Resolved / not a bug (recorded so they are not re-hunted)
 
 - **Candidate (f)** `updateSupportTicket WHERE id=?` — caller is `ars-routes.ts:1147` under `requirePlatformAdmin` (platform console scope); not a tenant-isolation defect.
@@ -100,10 +113,20 @@ review notes and are never counted.
 
 ## Score
 
-**5 distinct confirmed root causes** (BH-01 … BH-05), each with a failing regression test written first and passing after the fix.
+**6 distinct confirmed root causes** (BH-01 … BH-06), each with a failing regression test written first and passing after the fix.
 
 ## Review passes covered so far
 
 auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, this batch) · backup/restore spot · workspace-AI spot · ARS repo routes scoping.
 
-Remaining targeted passes (not yet deep-dived): OCR/extraction internals, evidence/confidence gates, case-matching/frozen config, subscription consent/checkout, payment webhook replay, processed-email metering/resets, AI reservations/quotas, Windows installer/desktop auth, full integration re-run after this batch.
+Remaining targeted passes (not yet deep-dived): evidence/confidence-gate internals, case-matching/frozen-config edge cases, Windows installer packaging (no installer sources in this repo — external), and a final full-suite re-run + two clean targeted rescans after batch 2.
+
+### Pass log (batch 2)
+
+- Subscription consent / Paystack checkout & webhook replay — clean (consent snapshot wins for renewals, unknown terms fail closed, signed webhooks are wakeups re-verified against provider truth).
+- Processed-email metering / resets — clean (calendar-month display counter via SQLite `start of month`; no charge coupling).
+- AI reservations/quotas — clean (reserve/settle in immediate transactions; mailbox-capacity writes race-safe).
+- Extraction/OCR internals — clean (temp-file `try/finally`, serialised worker chain, timeout kills worker, hardening tests present); local-tmp symlink angle noted as out-of-scope hypothesis for a single-user install.
+- Desktop auth / installer — covered by `desktop-auth` suite (14 PASS); no installer sources in repo.
+- Targeted rescan 1 (ARS send/record cluster) — clean; known candidate (l) narrowed: the `'failed'`-record burn additionally requires a pre-wire throw race (suspension/offline between gate and send).
+- Targeted rescan 2 (reset/auth cluster) — **found BH-06**; fixed as above.
