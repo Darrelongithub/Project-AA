@@ -170,12 +170,16 @@ export function processingExhaustionOutcome(db: Database.Database, org: number, 
   return db.transaction(() => {
     pinTerms(db, terms);
     const used = processingUsage(db, org, now);
-    if (used.messages < terms.monthlyMessages && used.attachments < terms.monthlyAttachments) return null;
-    const meter = used.messages >= terms.monthlyMessages ? "messages" : "attachments";
-    const reset = markProcessingExhausted(db, org, terms, used, now, meter);
-    const detail = meter === "messages"
-      ? `${used.messages} of ${terms.monthlyMessages} messages`
-      : `${used.attachments} of ${terms.monthlyAttachments} attachments`;
-    return `The monthly ${meter === "messages" ? "email-processing" : "attachment-processing"} allowance is exhausted (${detail}). Mail remains in Gmail; processing resumes automatically at ${reset}.`;
+    // ONLY the message meter may stop the whole mailbox sync: when it is
+    // full, every future message is unadmittable, so listing and fetching
+    // would be pure waste. The attachment meter is deliberately per-message
+    // (admitProcessing admits attachment-free mail past a full attachment
+    // meter, and the operator notice says messages THAT NEED ATTACHMENTS
+    // "remain in Gmail" while the rest keep processing) — gating the sync on
+    // it too froze the entire inbox until the monthly reset (BH-10). Case
+    // capacity is likewise per-message and never reaches this gate.
+    if (used.messages < terms.monthlyMessages) return null;
+    const reset = markProcessingExhausted(db, org, terms, used, now, "messages");
+    return `The monthly email-processing allowance is exhausted (${used.messages} of ${terms.monthlyMessages} messages). Mail remains in Gmail; processing resumes automatically at ${reset}.`;
   }).immediate();
 }
