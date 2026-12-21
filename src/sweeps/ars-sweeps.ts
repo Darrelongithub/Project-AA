@@ -472,7 +472,22 @@ export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: P
               return;
             }
           } catch (err) {
-            ars.recordReminderHistory(org.id, { rule_id: rule.id, applicant_id: opts.applicantId, payment_status_id: opts.paymentStatusId, recipient: opts.recipient, trigger_type: rule.trigger_type, dedupe_key: opts.dedupeKey, status: "failed", subject, detail: err instanceof Error ? err.message : String(err) });
+            const detail = err instanceof Error ? err.message : String(err);
+            ars.recordReminderHistory(org.id, { rule_id: rule.id, applicant_id: opts.applicantId, payment_status_id: opts.paymentStatusId, recipient: opts.recipient, trigger_type: rule.trigger_type, dedupe_key: opts.dedupeKey, status: "failed", subject, detail });
+            // A failure must reach a person (BH-07): the feature-13 ladder
+            // holds EVERY failed reminder as a staff draft, and the
+            // scheduled-email sweep notifies on final failure. With a case we
+            // hold the draft exactly like the ladder (a throw here is a
+            // pre-wire refusal, and the ledger blocks the draft while any
+            // attempt is unresolved). A payment contact has no case to hold a
+            // draft on, so the failure is raised as a notification instead of
+            // being dropped silently behind the dedupe guard.
+            if (opts.applicantId) {
+              repo.addOutbox({ applicant_id: opts.applicantId, to_address: opts.recipient, subject, body, mode: "queued", template_key: rule.template_key || "followup_rule" });
+              repo.audit(opts.applicantId, "system", "followup_send_failed", `reminder "${subject}" to ${opts.recipient} failed, held as draft (${detail})`);
+            } else {
+              repo.notify("error", `Automated reminder "${subject}" to ${opts.recipient} failed and was not sent: ${detail}`, null, rule.created_by, org.id);
+            }
             return;
           }
         }
@@ -486,6 +501,20 @@ export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: P
             template_key: rule.template_key || "followup_rule",
             needs_approval: rule.action_mode === "approve" ? 1 : 0,
           });
+        } else if (paused || !senderDeliversFor(ctx.adapters.sender, org.id)) {
+          // No case to hold a draft on, and the condition is transient
+          // (automation paused / mailbox disconnected): DEFER without
+          // recording (BH-08). A 'drafted' row here would burn the dedupe
+          // key while claiming a draft that does not exist, so the reminder
+          // would never fire after resume or reconnect — the scheduled-email
+          // sweep defers these same conditions the same way.
+          log(`followup: ${rule.name} — deferred for ${opts.recipient} (${paused ? "automation paused" : "no delivering mail connection"})`, "warn");
+          return;
+        } else {
+          // Draft/approve mode for a recipient with no case: the history row
+          // is the only review surface, so a person is told as well instead
+          // of the row silently standing in for a draft that cannot exist.
+          repo.notify("review_needed", `A ${rule.action_mode === "approve" ? "reminder awaits approval" : "reminder draft"} for ${opts.recipient} needs staff action: ${subject}`, null, rule.created_by, org.id);
         }
         ars.recordReminderHistory(org.id, {
           rule_id: rule.id,

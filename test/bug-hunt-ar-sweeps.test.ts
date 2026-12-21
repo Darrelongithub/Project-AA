@@ -27,7 +27,7 @@ import {
   runAutomatedFollowupSweep, runBulkCampaignSweep,
   runJobQueueSweep, runScheduledEmailSweep,
 } from "../src/sweeps/ars-sweeps";
-import { recordOutboundSend } from "../src/ops/automation-controls";
+import { recordOutboundSend, setAutomationPaused } from "../src/ops/automation-controls";
 
 function makeHarness() {
   const db = openDb(":memory:");
@@ -211,6 +211,94 @@ describe("bug hunt: ARS sweep lockouts, idempotency and crash recovery", () => {
     expect(h.sentMessages.map((m) => m.to)).toEqual(["member@example.org"]);
     const status = (h.repo.db.prepare("SELECT status FROM bulk_campaigns WHERE id = ?").get(camp.id) as { status: string }).status;
     expect(status).toBe("sent");
+  });
+
+  it("BH-07: a failed reminder reaches a person instead of being dropped silently", async () => {
+    h.ars.createFollowupRule(h.org1, {
+      name: "Due reminder", trigger_type: "payment_due", delay_hours: 1,
+      subject_template: "Reminder", body_template: "Dear {{name}}, please pay.",
+      action_mode: "send", created_by: null,
+    });
+    h.ars.upsertPaymentStatus(h.org1, {
+      reference: "INV-BH07", contact_email: "payer7@example.org", contact_name: "Pat",
+      label: "Term 3", amount_due: 2500, amount_paid: 0, currency: "KES",
+      due_date: new Date(Date.now() + 86400_000).toISOString().slice(0, 10),
+      status: "unpaid", source: "manual",
+    });
+
+    // The provider rejects the send (network blip / 5xx). The recipient is a
+    // payment contact with no case, so no outbox draft can carry the failure
+    // — like the feature-13 ladder (draft + audit) and the scheduled-email
+    // sweep (notify on final failure), the failure MUST reach a person.
+    const sender = h.ctx.adapters.sender as MockSender;
+    const origSend = sender.send.bind(sender);
+    sender.send = async (to, subject, body, threadId, extras, orgId) => {
+      if (to === "payer7@example.org") throw new Error("simulated provider outage");
+      return origSend(to, subject, body, threadId, extras, orgId);
+    };
+
+    const blocked = await runAutomatedFollowupSweep(h.repo, h.ars, h.ctx);
+    expect(blocked).toBe(0);
+    expect(h.sentMessages).toHaveLength(0);
+
+    const history = h.ars.listReminderHistory(h.org1);
+    expect(history.map((r) => r.status)).toContain("failed");
+
+    // The failure must surface as an in-app notification for the org —
+    // pre-fix nothing but the history row existed, so a transient outage
+    // silently and permanently dropped a payment reminder.
+    const notes = h.repo.db.prepare("SELECT kind, message FROM notifications WHERE organization_id = ?").all(h.org1) as Array<{ kind: string; message: string }>;
+    expect(notes.some((n) => n.kind === "error" && /reminder/i.test(n.message) && n.message.includes("payer7@example.org"))).toBe(true);
+  });
+
+  async function seedRawReminder(contact: string): Promise<void> {
+    h.ars.createFollowupRule(h.org1, {
+      name: "Due reminder", trigger_type: "payment_due", delay_hours: 1,
+      subject_template: "Reminder", body_template: "Dear {{name}}, please pay.",
+      action_mode: "send", created_by: null,
+    });
+    h.ars.upsertPaymentStatus(h.org1, {
+      reference: `INV-${contact}`, contact_email: contact, contact_name: "Pat",
+      label: "Term 4", amount_due: 2500, amount_paid: 0, currency: "KES",
+      due_date: new Date(Date.now() + 86400_000).toISOString().slice(0, 10),
+      status: "unpaid", source: "manual",
+    });
+  }
+
+  it("BH-08: pausing automation defers a no-case reminder instead of burning it as a phantom draft", async () => {
+    await seedRawReminder("pause8@example.org");
+    setAutomationPaused(h.repo, h.org1, true, "test");
+
+    // While paused there is no case to save a draft on: nothing may be
+    // recorded, or the dedupe key burns claiming "saved as draft" for a
+    // draft that does not exist — and the reminder would never fire after
+    // resume. The scheduled-email sweep defers pause the same way.
+    await runAutomatedFollowupSweep(h.repo, h.ars, h.ctx);
+    expect(h.sentMessages).toHaveLength(0);
+    expect(h.ars.listReminderHistory(h.org1)).toHaveLength(0);
+
+    setAutomationPaused(h.repo, h.org1, false, "test");
+    const delivered = await runAutomatedFollowupSweep(h.repo, h.ars, h.ctx);
+    expect(delivered).toBe(1);
+    expect(h.sentMessages.map((m) => m.to)).toEqual(["pause8@example.org"]);
+    expect(h.ars.listReminderHistory(h.org1).map((r) => r.status)).toEqual(["sent"]);
+  });
+
+  it("BH-08b: a disconnected mailbox defers a no-case reminder instead of burning it", async () => {
+    await seedRawReminder("offline8@example.org");
+    const sender = h.ctx.adapters.sender as MockSender;
+    const originalProbe = sender.deliversFor.bind(sender);
+    sender.deliversFor = () => false;
+
+    await runAutomatedFollowupSweep(h.repo, h.ars, h.ctx);
+    expect(h.sentMessages).toHaveLength(0);
+    expect(h.ars.listReminderHistory(h.org1)).toHaveLength(0);
+
+    sender.deliversFor = originalProbe;
+    const delivered = await runAutomatedFollowupSweep(h.repo, h.ars, h.ctx);
+    expect(delivered).toBe(1);
+    expect(h.sentMessages.map((m) => m.to)).toEqual(["offline8@example.org"]);
+    expect(h.ars.listReminderHistory(h.org1).map((r) => r.status)).toEqual(["sent"]);
   });
 
   it("BH-05: a rate-limited reminder defers instead of being dropped as a permanent skip", async () => {

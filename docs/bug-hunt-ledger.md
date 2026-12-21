@@ -116,6 +116,28 @@ review notes and are never counted.
 - **Fix**: `purgeStaffSessions(staffId, exceptToken?)` — purge all sessions except `req.sessionId` after the hash update; audit reports how many other sessions ended.
 - **Verification**: typecheck PASS; BH-06 test PASS; `web` (51), `forgot-password` (12), `auth-cookies`, `desktop-auth` (14) all PASS.
 
+### BH-07 — Medium — a failed no-case reminder is dropped with no signal to anyone
+
+- **Commit / location**: `b497e0cf` — `src/sweeps/ars-sweeps.ts` `dispatchReminder` catch branch (pre-fix ~453).
+- **Violated invariant**: the feature-13 ladder (`src/followups/index.ts` catch + every non-sent branch) holds **every** failed reminder as a staff-visible outbox draft with audit; the scheduled-email sweep `repo.notify`s on final failure. The ARS reminder catch recorded a `failed` history row and returned — for a payment contact (no case) there is no draft to hold, no notification, no audit: a transient provider outage silently and permanently burned a payment reminder behind the dedupe guard.
+- **Minimal repro**: raw-recipient `payment_due` rule; sender throws once; sweep → 0 sends, `failed` history row, **nothing else**; sender recovers; sweep → still 0 (guard blocks).
+- **Expected**: the failure reaches a person — draft + audit when a case exists (ladder parity), notification when it does not (scheduled-sweep parity).
+- **Actual (pre-fix)**: silent permanent drop.
+- **Impact**: money-critical reminders lost on transient outages with no operator signal.
+- **Regression test**: `test/bug-hunt-ar-sweeps.test.ts` → "BH-07: a failed reminder reaches a person instead of being dropped silently" (asserts the `error` notification; failing pre-fix).
+- **Fix**: catch now holds a draft + `followup_send_failed` audit for case recipients (exactly the ladder's wording/behaviour) and raises an `error` notification for no-case recipients.
+
+### BH-08 — Medium — pausing/disconnecting burns no-case reminders as phantom "drafts"
+
+- **Commit / location**: `b497e0cf` — `src/sweeps/ars-sweeps.ts` `dispatchReminder` fall-through (pre-fix ~486–505).
+- **Violated invariant**: an outcome row must correspond to an artifact (sent mail, a real draft, a notification), and transient conditions must defer rather than consume (BH-05 rule; the scheduled-email sweep defers pause and missing-connection **before** claiming, recording nothing). The fall-through recorded `drafted`/`awaiting_approval` with detail "Automation paused; saved as draft" / "Queued for staff review" for recipients that cannot have drafts: with automation paused or the mailbox disconnected, a raw-recipient reminder burned its dedupe key claiming a draft that does not exist — after resume/reconnect it never fired. (Case recipients genuinely get the outbox draft and are unaffected.)
+- **Minimal repro**: raw `payment_due` rule; `setAutomationPaused(org, true)`; sweep → `drafted` row recorded, no artifact; resume; sweep → 0 sends forever. Same with `sender.deliversFor → false`.
+- **Expected**: defer without recording (scheduled-sweep parity); after resume/reconnect the reminder sends.
+- **Actual (pre-fix)**: phantom `drafted` row + permanent loss.
+- **Impact**: any pause or mailbox outage silently destroys upcoming payment reminders for no-case contacts — an ordinary operator workflow (pause during an incident) corrupts the queue.
+- **Regression tests**: `test/bug-hunt-ar-sweeps.test.ts` → BH-08 (pause) and BH-08b (disconnected mailbox); both failing pre-fix.
+- **Fix**: in the fall-through, a no-case recipient under a transient condition (paused or no delivering connection) defers with a log and no record; draft/approve-mode no-case recipients get a `review_needed` notification in addition to the honest history row. Applicant paths unchanged (real drafts).
+
 ## Resolved / not a bug (recorded so they are not re-hunted)
 
 - **Candidate (f)** `updateSupportTicket WHERE id=?` — caller is `ars-routes.ts:1147` under `requirePlatformAdmin` (platform console scope); not a tenant-isolation defect.
@@ -124,17 +146,17 @@ review notes and are never counted.
 - **Backup/restore spot check** — `RestoreSourceIsTargetError` guard and RESTORE_DRILL messaging correct.
 - **`src/ai/workspace-ai.ts` spot check** — fail-closed enablement intact; `generativeDataSharingApproved` is structurally always false (fail-closed), no defect.
 - **Bulk-campaign + manual-send billing gap** — staff-initiated sends match the feature-13 manual-send design; not a lockout bypass. (Only the *automated* sweep was confirmed as BH-01.)
-- **Unconfirmed / deprioritized candidates** (not counted): (a) `requirePlatformOwner` ≡ `requirePlatformAdmin` doc drift; (b) `csrfCheck` non-constant-time compare; (c) delivery-ledger duplicate-key race labeling; (d) webhook claim released on parked/skip paths; (e) 0-attachment admission asymmetry; (g) `markUncertain` multi-statement txn; (h) `assertBudgets` counts stale uncertain ops (conservative); (i) suspension guard exempts only `is_platform_admin`; (j) followup rung silently skipped when template missing; (l) `reminder_history` `'failed'` rows also permanently suppress retries (related to BH-05, same "recorded outcome as guard" pattern — worth a follow-up).
+- **Unconfirmed / deprioritized candidates** (not counted): (a) `requirePlatformOwner` ≡ `requirePlatformAdmin` doc drift; (b) `csrfCheck` non-constant-time compare; (c) delivery-ledger duplicate-key race labeling; (d) webhook claim released on parked/skip paths; (e) 0-attachment admission asymmetry; (g) `markUncertain` multi-statement txn; (h) `assertBudgets` counts stale uncertain ops (conservative); (i) suspension guard exempts only `is_platform_admin`; (j) followup rung silently skipped when template missing. ~~(l) `reminder_history` `'failed'` rows~~ — promoted to **BH-07**.
 
 ## Score
 
-**6 distinct confirmed root causes** (BH-01 … BH-06), each with a failing regression test written first and passing after the fix.
+**8 distinct confirmed root causes** (BH-01 … BH-08), each with a failing regression test written first and passing after the fix.
 
 ## Review passes covered so far
 
 auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, this batch) · backup/restore spot · workspace-AI spot · ARS repo routes scoping.
 
-Remaining targeted passes (not yet deep-dived): evidence/confidence-gate internals, case-matching/frozen-config edge cases, Windows installer packaging (no installer sources in this repo — external), and a final full-suite re-run + two clean targeted rescans after batch 2.
+Remaining targeted passes (not yet deep-dived): Windows installer packaging (no installer sources in this repo — external), and a final full-suite re-run plus **two consecutive clean targeted rescans** after batch 3.
 
 ### Pass log (batch 2)
 
@@ -145,3 +167,9 @@ Remaining targeted passes (not yet deep-dived): evidence/confidence-gate interna
 - Desktop auth / installer — covered by `desktop-auth` suite (14 PASS); no installer sources in repo.
 - Targeted rescan 1 (ARS send/record cluster) — clean; known candidate (l) narrowed: the `'failed'`-record burn additionally requires a pre-wire throw race (suspension/offline between gate and send).
 - Targeted rescan 2 (reset/auth cluster) — **found BH-06**; fixed as above.
+
+### Pass log (batch 3)
+
+- Pass 7, evidence/confidence gates — clean: pipeline holds every non-Green case regardless of `evidence_gate` (the flag waives nothing at the send boundary; ladder gate at `followups/index.ts:108`); extraction caps partial reads and cross-check downgrades (`capped = min(score, 55)`); classifier below floor → human hold.
+- Pass 8, case matching / frozen config — clean: `getOrCreateApplicant` matches tenant-scoped (`organization_id + email + thread_id`), `freezeCaseConfig` immutable (F6), corrupt snapshot fails closed, `reFreezeCaseConfig` human-approved only (3 call sites, boundary-tested), evaluation facts have a prototype-pollution guard, `updateApplicant` uses a typed field allowlist.
+- Candidate (l) resolved as **BH-07** (failure signal) and its sibling branch as **BH-08** (phantom drafts on pause/disconnect) — both fixed test-first in batch 3.
