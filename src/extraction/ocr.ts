@@ -3,8 +3,9 @@
  * caller first pulls embedded images out (see pdfImages.ts).
  *
  * If Tesseract can't initialise (e.g. no network to fetch its language
- * data), this tier reports failure and the fixed fallback chain continues
- * to Gemini. The chain order itself never changes.
+ * data), this tier reports failure (null) and the caller continues down
+ * the local chain. Tier 3 runs only when explicitly selected by the
+ * pipeline — never as an automatic OCR fallback.
  */
 import * as fs from "fs";
 import { envInt } from "../util/envnum";
@@ -31,7 +32,29 @@ async function getWorker(): Promise<any> {
   return workerPromise;
 }
 
+/**
+ * Concurrency bound for the small VM: ONE shared Tesseract worker serves
+ * every caller, so jobs are serialised through a promise chain. Without
+ * this, concurrent callers queue inside the worker while their per-call
+ * timeout clocks run from CALL time — a queued job "times out" without
+ * starting, and the timeout handler terminates the shared worker out from
+ * under the job that is actually running, cascading failures. Serialised,
+ * each job's timeout starts when it starts, and a kill affects only the
+ * active job (the next job recreates the worker).
+ */
+let ocrChain: Promise<void> = Promise.resolve();
+
 export async function ocrImage(image: Buffer, ext: "png" | "jpg" = "png"): Promise<string | null> {
+  const run = (): Promise<string | null> => ocrImageExclusive(image, ext);
+  const result = ocrChain.then(run, run);
+  ocrChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+async function ocrImageExclusive(image: Buffer, ext: "png" | "jpg" = "png"): Promise<string | null> {
   let tmpFile: string | null = null;
   try {
     const worker = await getWorker();

@@ -23,9 +23,25 @@ export interface ExtractedImage {
 export const MAX_EMBEDDED_IMAGE_PIXELS = 16_000_000;
 export const MAX_EMBEDDED_PDF_IMAGES = 3;
 
-/** Detect image XObjects even when their codec or dimensions are unsupported. */
+/**
+ * Object numbers referenced as `/SMask` — alpha masks, not page content.
+ * Scanned/photo PDFs routinely carry one SMask per image (e.g. every
+ * pdfkit-embedded PNG with transparency). Feeding a blank alpha mask to
+ * OCR as if it were a page would poison coverage accounting ("page
+ * unread") and waste a capped extraction slot, so masks are never counted
+ * or extracted as images.
+ */
+function smaskObjectRefs(s: string): Set<number> {
+  const refs = new Set<number>();
+  for (const m of s.matchAll(/\/SMask\s+(\d+)\s+\d+\s+R/g)) refs.add(parseInt(m[1], 10));
+  return refs;
+}
+
+/** Detect content image XObjects (SMasks excluded) even when their codec or dimensions are unsupported. */
 export function countPdfImageXObjects(pdfBuf: Buffer): number {
-  return [...pdfBuf.toString("latin1").matchAll(/\/Subtype\s*\/Image\b/g)].length;
+  const s = pdfBuf.toString("latin1");
+  const total = [...s.matchAll(/\/Subtype\s*\/Image\b/g)].length;
+  return Math.max(0, total - smaskObjectRefs(s).size);
 }
 
 export function pdfContainsImageXObjects(pdfBuf: Buffer): boolean {
@@ -40,12 +56,17 @@ function num(dict: string, re: RegExp): number | undefined {
 export function extractPdfImages(pdfBuf: Buffer, maxImages = MAX_EMBEDDED_PDF_IMAGES): ExtractedImage[] {
   const s = pdfBuf.toString("latin1");
   const out: ExtractedImage[] = [];
+  const smasks = smaskObjectRefs(s);
   const re = /\/Subtype\s*\/Image/g;
   let m: RegExpExecArray | null;
 
   while ((m = re.exec(s)) !== null && out.length < maxImages) {
     const objStart = s.lastIndexOf(" obj", m.index);
     if (objStart < 0) continue;
+    // Skip alpha masks (see smaskObjectRefs): they are not page content.
+    // objStart sits on the space before "obj", so the header reads "<num> <gen>".
+    const numMatch = s.slice(0, objStart).match(/(\d+)\s+\d+\s*$/);
+    if (numMatch && smasks.has(parseInt(numMatch[1], 10))) continue;
     const dictStart = s.indexOf("<<", objStart);
     const streamStart = s.indexOf("stream", m.index);
     const endobj = s.indexOf("endobj", m.index);

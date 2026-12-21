@@ -22,6 +22,14 @@ export interface PdfInspection {
   truncated: boolean;
   /** Raw error text for logs (never shown to applicants). */
   error?: string;
+  /**
+   * 1-based page numbers (within the page cap) whose text layer produced no
+   * text at all — scanned/image-only pages inside an otherwise text-born
+   * PDF. Populated by `pdfRead` only; `pdfInspect` leaves it unset. This is
+   * what lets the caller tell "page had no text layer" (unread, needs OCR)
+   * from "page was read and the field simply isn't there".
+   */
+  pagesWithoutText?: number[];
 }
 
 export const PDF_MAX_PAGES = 25;
@@ -60,6 +68,8 @@ export async function pdfInspect(buf: Buffer): Promise<PdfInspection> {
 export interface PdfTextResult {
   text: string | null;
   inspection: PdfInspection;
+  /** Per-page text-layer text (index = page − 1), pages beyond the cap absent. */
+  pageTexts: string[];
 }
 
 /**
@@ -78,6 +88,7 @@ export async function pdfRead(buf: Buffer): Promise<PdfTextResult> {
     return {
       text: null,
       inspection: { status: c.status, numPages: 0, truncated: false, error: c.error },
+      pageTexts: [],
     };
   }
 
@@ -85,10 +96,12 @@ export async function pdfRead(buf: Buffer): Promise<PdfTextResult> {
   const numPages = doc.numPages;
   const inspection: PdfInspection =
     numPages === 0
-      ? { status: "empty", numPages: 0, truncated: false }
-      : { status: "ok", numPages, truncated: numPages > PDF_MAX_PAGES };
+      ? { status: "empty", numPages: 0, truncated: false, pagesWithoutText: [] }
+      : { status: "ok", numPages, truncated: numPages > PDF_MAX_PAGES, pagesWithoutText: [] };
 
   const lines: string[] = [];
+  const pageTexts: string[] = [];
+  const pagesWithoutText: number[] = [];
   try {
     const remaining = PDF_PARSE_TIMEOUT_MS - (Date.now() - started);
     if (remaining <= 0) throw new PdfTimeoutError(PDF_PARSE_TIMEOUT_MS);
@@ -98,7 +111,10 @@ export async function pdfRead(buf: Buffer): Promise<PdfTextResult> {
         const page = await doc.getPage(p);
         try {
           const content = await page.getTextContent();
-          lines.push(itemsToLines(content.items as TextItem[]));
+          const pageText = itemsToLines(content.items as TextItem[]);
+          lines.push(pageText);
+          pageTexts.push(pageText);
+          if (!pageText.trim()) pagesWithoutText.push(p);
         } finally {
           page.cleanup();
         }
@@ -111,13 +127,16 @@ export async function pdfRead(buf: Buffer): Promise<PdfTextResult> {
       text: null,
       inspection: {
         ...inspection,
+        pagesWithoutText,
         status: timedOut ? "timeout" : "corrupt",
         error: String((e as Error)?.message || e),
       },
+      pageTexts,
     };
   }
   await close();
-  return { text: lines.join("\n"), inspection };
+  inspection.pagesWithoutText = pagesWithoutText;
+  return { text: lines.join("\n"), inspection, pageTexts };
 }
 
 /** Legacy signature kept for callers that only want the text. */

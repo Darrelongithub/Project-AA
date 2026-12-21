@@ -393,7 +393,7 @@ async function extractAttachmentInternal(
 
   if (isPdf) {
     // ── Inspect first: WHY a PDF fails matters ───────────────────────────
-    const { text: rawText, inspection } = await pdfRead(att.content);
+    const { text: rawText, inspection, pageTexts } = await pdfRead(att.content);
     telemetry.pageCount = inspection.numPages;
     telemetry.pagesProcessed = inspection.status === "empty" ? 0 : null;
     if (inspection.status === "encrypted") {
@@ -446,14 +446,61 @@ async function extractAttachmentInternal(
     if (rawText) {
       const t1Type = classifyDocumentType(rawText);
       if (isGoodText(rawText, t1Type)) {
-        telemetry.pagesProcessed = Math.min(inspection.numPages, PDF_MAX_PAGES);
+        const inCapPages = Math.min(inspection.numPages, PDF_MAX_PAGES);
+        const textlessPages = (inspection.pagesWithoutText ?? []).filter((p) => p <= inCapPages);
+        const embeddedImageNote = pdfContainsImageXObjects(att.content)
+          ? "The PDF also contains embedded images not covered by its native text layer."
+          : undefined;
+
+        // Mixed text/scanned PDF: some pages have a text layer, others are
+        // images only. OCR just the textless pages (page-selective render)
+        // and merge in page order — so scanned-page fields are READ, not
+        // silently absent. The merged document is still partial evidence
+        // (part native text, part OCR) and never auto-passes. If OCR is
+        // unavailable or cannot cover every textless page, keep the
+        // text-only result below WITH an explicit uncovered-pages note and
+        // partial flag: "page not read" must stay distinguishable from
+        // "field genuinely missing" downstream.
+        if (textlessPages.length > 0 && deps.ocr && deps.rasterize !== false) {
+          const ocrTextByPage = new Map<number, string>();
+          try {
+            await rasterizePdf(
+              att.content,
+              { onlyPages: textlessPages, maxPages: RASTER_DEFAULTS.maxPages },
+              async (pg) => {
+                const t = await deps.ocr!(pg.buffer, "png");
+                if (t?.trim()) ocrTextByPage.set(pg.pageNumber, t);
+              }
+            );
+          } catch (e) {
+            log(`extraction: ${fileTag} — OCR of textless pages failed (${logField((e as Error).message)})`, "warn");
+          }
+          const mergedText = Array.from({ length: inCapPages }, (_, i) => {
+            const p = i + 1;
+            const native = pageTexts[p - 1];
+            return native?.trim() ? native : (ocrTextByPage.get(p) ?? "");
+          }).join("\n").trim();
+          const coveredAll = textlessPages.every((p) => ocrTextByPage.has(p));
+          if (coveredAll && mergedText && isGoodText(mergedText, classifyDocumentType(mergedText))) {
+            telemetry.pagesProcessed = inCapPages;
+            const notes = truncNote ? [truncNote] : [];
+            notes.push(`Page(s) ${textlessPages.join(", ")} had no text layer and were read by OCR.`);
+            if (embeddedImageNote) notes.push(embeddedImageNote);
+            log(`extraction: ${fileTag} → embedded text layer + OCR of page(s) ${textlessPages.join(", ")} (partial; human review required)`);
+            return { ...finish(att.filename, mergedText, "pdf_raster", "medium", notes.join(" "), true), sha256 };
+          }
+          log(`extraction: ${fileTag} → text layer covers ${inCapPages - textlessPages.length} of ${inCapPages} page(s); textless page(s) could not be OCR-read`, "warn");
+        }
+
+        telemetry.pagesProcessed = inCapPages - textlessPages.length;
         const notes = truncNote ? [truncNote] : [];
+        if (textlessPages.length > 0) {
+          notes.push(`Page(s) ${textlessPages.join(", ")} had no text layer and could not be read automatically.`);
+        }
         // Native text extraction does not include text drawn into image
         // XObjects. Keep the readable layer, but do not treat a mixed PDF as
         // complete evidence without a reviewer checking those images.
-        if (pdfContainsImageXObjects(att.content)) {
-          notes.push("The PDF also contains embedded images not covered by its native text layer.");
-        }
+        if (embeddedImageNote) notes.push(embeddedImageNote);
         const note = notes.length ? notes.join(" ") : undefined;
         log(`extraction: ${fileTag} → embedded text layer${note ? " (partial; human review required)" : " (high confidence)"}`);
         return { ...finish(att.filename, rawText, "pdf_text", "high", note, notes.length > 0), sha256 };
@@ -468,17 +515,31 @@ async function extractAttachmentInternal(
       const imageCoverageComplete = discovered.length <= MAX_EMBEDDED_PDF_IMAGES
         && images.length === imageObjectCount
         && (inspection.numPages === 1 || images.length === inspection.numPages);
-      telemetry.pagesProcessed = imageCoverageComplete ? Math.min(inspection.numPages, images.length) : null;
       const parts: string[] = [];
+      let ocrCoveredAll = images.length > 0;
       for (const img of images) {
-        const t = await deps.ocr(img.buffer, img.kind === "jpeg" ? "jpg" : "png");
-        if (t) parts.push(t);
+        // Same bounded normalisation as photo attachments (EXIF rotation,
+        // resize, pixel cap) before OCR: embedded phone-scan JPEGs are
+        // routinely sideways, and raw streams must not bypass the input
+        // bounds. An image that cannot be prepared or yields no text makes
+        // coverage incomplete — its page is UNREAD, not "field missing".
+        const prepared = await preprocessImage(img.buffer);
+        if (!prepared) {
+          ocrCoveredAll = false;
+          log(`extraction: ${fileTag} → embedded image could not be normalised for OCR (page unread)`, "warn");
+          continue;
+        }
+        const t = await deps.ocr(prepared, "png");
+        if (t?.trim()) parts.push(t);
+        else ocrCoveredAll = false;
       }
+      const coverageComplete = imageCoverageComplete && ocrCoveredAll;
+      telemetry.pagesProcessed = coverageComplete ? Math.min(inspection.numPages, images.length) : null;
       const joined = parts.join("\n");
       if (joined && isGoodText(joined, classifyDocumentType(joined))) {
         log(`extraction: ${fileTag} → Tesseract OCR on embedded images`);
         const notes = truncNote ? [truncNote] : [];
-        if (!imageCoverageComplete) {
+        if (!coverageComplete) {
           notes.push("Embedded images could not be mapped to every PDF page; later or additional page content may be unread.");
         }
         return { ...finish(att.filename, joined, "ocr", "medium", notes.length ? notes.join(" ") : undefined, notes.length > 0), sha256 };
@@ -499,12 +560,16 @@ async function extractAttachmentInternal(
       try {
         const ocr = deps.ocr;
         const parts: string[] = [];
+        let pagesWithText = 0;
         const report = await rasterizePdf(
           att.content,
           { maxPages: Math.min(RASTER_DEFAULTS.maxPages, inspection.numPages || RASTER_DEFAULTS.maxPages) },
           async (pg) => {
             const t = await ocr(pg.buffer, "png");
-            if (t) parts.push(t);
+            if (t?.trim()) {
+              parts.push(t);
+              pagesWithText++;
+            }
           }
         );
         telemetry.pagesProcessed = Math.max(telemetry.pagesProcessed ?? 0, report.rendered);
@@ -520,6 +585,9 @@ async function extractAttachmentInternal(
           }
           if (report.skipped > 0) notes.push(`${report.skipped} page(s) were too large to render.`);
           if (report.timedOut) notes.push("Rendering stopped at the time limit; later pages were not read.");
+          if (report.rendered > 0 && pagesWithText < report.rendered) {
+            notes.push(`${report.rendered - pagesWithText} rendered page(s) produced no readable text.`);
+          }
           return { ...finish(att.filename, joined, "pdf_raster", "medium", notes.length ? notes.join(" ") : undefined, notes.length > 0), sha256 };
         }
       } catch (e) {
