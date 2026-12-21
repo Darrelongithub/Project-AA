@@ -26,9 +26,11 @@ export const REGISTER_CSS = `
    and body — scoping them inside .regapp would leave the browser's default
    8px body margin in place and shift the entire layout. */
 html.reg-shell, body.reg-shell{
-  margin:0; padding:0; background:#F5F3EE;
+  margin:0; padding:0; background:var(--reg-bg,#F5F3EE);
   font-family:"Geist",system-ui,sans-serif; font-size:14px; line-height:1.45;
 }
+html.reg-shell[data-theme="dark"]{ background:#0B0B10; }
+html.reg-shell[data-mode="ember"]{ background:#0E0906; }
 .regapp *{ box-sizing:border-box; margin:0; padding:0; }
 .regapp{
   font-family:var(--sans); background:var(--bg); color:var(--ink);
@@ -354,6 +356,29 @@ html.reg-shell, body.reg-shell{
   .regapp .foot{ flex-wrap:wrap; }
   .regapp .pg{ margin-left:0; }
 }
+/* ── Appearance modes ───────────────────────────────────────────────────
+   Paper (light) is the reference above. Obsidian and ember map the two dark
+   appearances onto the same token names so the register follows the theme
+   chosen everywhere else in the console. */
+[data-theme="dark"] .regapp{
+  --bg:#0B0B10; --surface:#15151D; --sunken:#1C1C25; --line:#2A2A34; --line-soft:#22222B;
+  --ink:#F2F2F5; --ink-2:#C6C6CF; --ink-3:#9C9CA8;
+  --primary:#9AA7FF; --primary-ink:#0B0B18; --side:#101017; --accent-bg:#1D1F33; --accent-line:#343851;
+  --red:#FF8A80; --red-bg:#3A201D; --amber:#FFC46B; --amber-bg:#3A2C14; --green:#7BD99A; --green-bg:#17301F;
+}
+[data-mode="ember"] .regapp{
+  --bg:#0E0906; --surface:#1A120C; --sunken:#241811; --line:#38271A; --line-soft:#2A1D13;
+  --ink:#F7EFE6; --ink-2:#DECFC0; --ink-3:#B09B87;
+  --primary:#FFAB73; --primary-ink:#241106; --side:#140D08; --accent-bg:#33200F; --accent-line:#59371C;
+  --red:#FF9D8A; --red-bg:#3D1E16; --amber:#FFC46B; --amber-bg:#3D2A10; --green:#A8D97A; --green-bg:#22300F;
+}
+.regapp .brand .crest svg{ width:34px; height:34px; border-radius:8px; display:block; }
+.regapp .mode-dots{ display:inline-flex; align-items:center; gap:6px; padding:4px; border-radius:99px; background:var(--sunken); border:1px solid var(--line); margin-left:auto; }
+.regapp .mode-dots form{ display:inline; margin:0; }
+.regapp .mode-dot{ width:18px; height:18px; min-width:18px; min-height:18px; border-radius:50%; border:0; padding:0; cursor:pointer; transition:transform .15s ease, box-shadow .15s ease; }
+.regapp .mode-dot:hover{ transform:scale(1.15); }
+.regapp .mode-dot.on{ box-shadow:0 0 0 2px var(--sunken), 0 0 0 3.5px var(--ink); }
+.regapp .mode-dot:focus-visible{ outline:2px solid var(--primary); outline-offset:2px; }
 @media (prefers-reduced-motion:reduce){
   .regapp *{ transition:none !important; }
 }

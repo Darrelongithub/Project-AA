@@ -458,7 +458,12 @@ export function createApp(deps: WebDeps): Express {
 
   app.use((req, res, next) => {
     const publicSignup = ["/signup", "/auth/google/signup", "/auth/google/callback", "/auth/desktop/exchange"].includes(req.path);
-    if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
+    // Staff sign-in stays reachable even before first-run setup is finished:
+    // a fresh install must never assume every visitor is the person creating
+    // the administrator account. Everything else funnels to /setup until the
+    // first staff account exists.
+    const staffSignIn = ["/login", "/reset-password", "/auth/google"].includes(req.path);
+    if (repo.staffCount() === 0 && req.path !== "/setup" && !publicSignup && !staffSignIn && req.path !== "/healthz" && req.path !== "/theme" && !ownsOwnBody(req)) {
       res.redirect("/setup");
       return;
     }
@@ -636,10 +641,9 @@ export function createApp(deps: WebDeps): Express {
   };
 
   app.get("/login", (req, res) => {
-    if (repo.staffCount() === 0) {
-      res.redirect("/setup");
-      return;
-    }
+    // Staff sign-in renders even before first-run setup completes: a fresh
+    // install must not assume every visitor is creating the administrator.
+    // (The setup screen stays one click away from here, and vice versa.)
     setNoStore(res);
     const returnPath = parseDesktopMailboxStartPath(req.query.next) ?? undefined;
     res.send(loginPage(undefined, req.theme, authName(), newLoginCsrf(returnPath), req.query.msg ? String(req.query.msg) : undefined, googleConfigured(), req.mode));
@@ -2197,7 +2201,7 @@ export function createApp(deps: WebDeps): Express {
   app.get("/cases", requireLogin, (req, res) => {
     const ctx = c(req);
     res.send(registerPage({
-      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf, theme: ctx.theme,
+      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf, theme: ctx.theme, mode: ctx.mode,
       mailDelivers: ctx.mailDelivers, gmailConfigured: ctx.gmailConfigured,
     }, {
       stage: req.query.stage ? String(req.query.stage) : undefined,

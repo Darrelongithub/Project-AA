@@ -61,10 +61,12 @@ describe("OR-1: the product contains no mock data", () => {
     const { repo, ctx } = freshCtx();
     const { base, server } = await startServer(repo, ctx);
     try {
-      // The login page redirects a first-run install to the setup screen.
+      // Staff sign-in is reachable before setup finishes (a fresh install
+      // must not assume every visitor is creating the administrator), and
+      // the login page links into first-run setup for the person who needs it.
       const loginPage = await fetch(`${base}/login`, { redirect: "manual" });
-      expect(loginPage.status).toBe(302);
-      expect(loginPage.headers.get("location")).toBe("/setup");
+      expect(loginPage.status).toBe(200);
+      expect(await loginPage.text()).toContain('href="/setup"');
 
       const setupPage = await fetch(`${base}/setup`);
       expect(setupPage.status).toBe(200);
@@ -73,10 +75,9 @@ describe("OR-1: the product contains no mock data", () => {
       expect(token.length).toBeGreaterThan(10);
 
       // Old hard-coded defaults must never grant a session — on a fresh
-      // install the sign-in page itself bounces to the setup screen and no
-      // session cookie is ever minted.
+      // install the sign-in page renders but no session cookie is minted.
       const bad = await fetch(`${base}/login`, { redirect: "manual" });
-      expect(bad.headers.get("location")).toBe("/setup");
+      expect(bad.status).toBe(200);
       expect(bad.headers.get("set-cookie") ?? "").not.toContain("sid=");
 
       // Create the admin through the setup form.

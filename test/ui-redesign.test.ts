@@ -154,6 +154,60 @@ describe("appearance modes", () => {
   });
 });
 
+describe("fresh install: staff sign-in reachable before setup", () => {
+  let server2: Server;
+  let base2 = "";
+
+  beforeAll(async () => {
+    const repo2 = new Repo(openDb(":memory:"));
+    seedDefaults(repo2); // no organization, no staff accounts at all
+    const ctx2: PipelineContext = {
+      repo: repo2,
+      adapters: { vision: new MockVisionAdapter(), watcher: makeHeuristicWatcher(), sender: new MockSender(true) },
+    };
+    const app2 = createApp({ repo: repo2, ctx: ctx2 });
+    await new Promise<void>((resolve) => {
+      server2 = app2.listen(0, "127.0.0.1", () => resolve());
+    });
+    base2 = `http://127.0.0.1:${(server2.address() as { port: number }).port}`;
+  });
+
+  afterAll(() => {
+    server2?.close();
+  });
+
+  it("GET /login renders the staff sign-in page instead of assuming an administrator", async () => {
+    const res = await fetch(`${base2}/login`, { redirect: "manual" });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Sign in");
+    expect(html).toContain('href="/setup"');
+  });
+
+  it("the workspace root still funnels to setup, which now offers staff sign-in", async () => {
+    const root = await fetch(`${base2}/`, { redirect: "manual" });
+    expect(root.status).toBe(302);
+    expect(root.headers.get("location")).toBe("/setup");
+    const setup = await (await fetch(`${base2}/setup`)).text();
+    expect(setup).toContain('href="/login"');
+    expect(setup).toContain("Staff sign in");
+  });
+
+  it("login follows the saved theme on a fresh install; logged-out dots persist", async () => {
+    const emberPage = await (await fetch(`${base2}/login`, { headers: { cookie: "theme=ember" } })).text();
+    expect(emberPage).toContain('data-mode="ember"');
+    expect(emberPage).toContain('data-theme="dark"');
+    const post = await fetch(`${base2}/theme`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded", referer: `${base2}/login` },
+      body: new URLSearchParams({ theme: "ember" }).toString(),
+    });
+    expect(post.status).toBe(302);
+    expect(post.headers.get("set-cookie") || "").toContain("theme=ember");
+  });
+});
+
 describe("queues: rings, labels, sub-filters", () => {
   it("dashboard rings carry actual proportions and sentence-case labels", async () => {
     const { cookie } = await login();
@@ -197,6 +251,22 @@ describe("queues: rings, labels, sub-filters", () => {
 });
 
 describe("supplied ARS logo", () => {
+  it("login page follows the saved mode while logged out and labels staff sign-in", async () => {
+    const page = await (await fetch(`${base}/login`, { headers: { cookie: "theme=ember" } })).text();
+    expect(page).toContain('data-mode="ember"');
+    expect(page).toContain('data-theme="dark"');
+    expect(page).toContain("Staff sign in with the username");
+  });
+
+  it("register (cases) page follows the mode and carries the new brand", async () => {
+    const { cookie } = await login();
+    const page = await (await fetch(`${base}/cases`, { headers: { cookie: `${cookie}; theme=ember` } })).text();
+    expect(page).toContain('data-mode="ember"');
+    expect(page).toContain('data-set-mode="ember"');
+    expect(page).toContain("<b>Project ARS</b>");
+    expect(page).not.toContain('class="mark">aa<');
+  });
+
   it("login and shell render the new mark, not the retired aᵃ", async () => {
     const loginPage = await (await fetch(`${base}/login`)).text();
     expect(loginPage).toContain("Project ARS");

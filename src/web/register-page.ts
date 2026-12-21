@@ -12,7 +12,7 @@ import type { ApplicantRow, CaseType, StaffUser } from "../types";
 import { LIFECYCLE_LABELS, LIFECYCLE_ORDER } from "../types";
 import { organizationName } from "../branding";
 import { REGISTER_CSS } from "./register-css";
-import { esc } from "./views";
+import { crest, esc, modeForTheme, type Mode } from "./views";
 
 export interface RegisterCtx {
   repo: Repo;
@@ -20,6 +20,7 @@ export interface RegisterCtx {
   institution: string;
   csrf: string;
   theme?: "light" | "dark";
+  mode?: Mode;
   /** Does this installation actually deliver mail, or only record drafts? */
   mailDelivers?: boolean;
   gmailConfigured?: boolean;
@@ -142,9 +143,15 @@ function sidebar(c: RegisterCtx, active: "desk" | "register", counts: {
   const name = c.user.display_name;
   const role = c.user.role === "admin" ? "Administrator" : "Case officer";
   const isAdmin = c.user.role === "admin";
+  const currentMode = modeForTheme(c.theme ?? "light", c.mode);
+  const modeDots = `<span class="mode-dots" role="group" aria-label="Appearance">${([
+    { mode: "obsidian" as Mode, label: "Obsidian", bg: "linear-gradient(135deg,#43435c,#0f0f17)" },
+    { mode: "ember" as Mode, label: "Ember", bg: "linear-gradient(135deg,#ff8a4c,#3a1c0d)" },
+    { mode: "paper" as Mode, label: "Paper", bg: "linear-gradient(135deg,#ffffff,#dfe3ea)" },
+  ]).map((d) => `<form method="post" action="/theme"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="theme" value="${d.mode}"><button class="mode-dot${d.mode === currentMode ? " on" : ""}" type="submit" data-set-mode="${d.mode}" aria-pressed="${d.mode === currentMode}" aria-label="${d.label} appearance" title="${d.label} appearance" style="background:${d.bg}"></button></form>`).join("")}</span>`;
   return `
 <aside class="side">
-  <div class="brand"><div class="mark">aa</div><div><b>Project AA</b><span>Case operations</span></div></div>
+  <div class="brand">${crest(34)}<div><b>Project ARS</b><span>Case operations</span></div></div>
   <nav class="nav">
     <h6>Work</h6>
     <a href="/">${ICONS.desk}The desk${counts.overdue ? `<span class="n alert">${counts.overdue}</span>` : ""}</a>
@@ -168,7 +175,8 @@ function sidebar(c: RegisterCtx, active: "desk" | "register", counts: {
   <div class="user">
     <div class="av">${esc(initials(name))}</div>
     <div><b>${esc(name)}</b><span>${esc(role)}</span></div>
-    <form method="post" action="/logout" style="margin:0 0 0 auto">
+    ${modeDots}
+    <form method="post" action="/logout" style="margin:0">
       <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
       <button class="iconbtn" aria-label="Sign out" title="Sign out">${ICONS.signout}</button>
     </form>
@@ -477,21 +485,24 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
     body,
     pageScript: REGISTER_JS,
     theme: c.theme,
+    mode: c.mode,
   });
 }
 
 /** Minimal page wrapper: the register owns the viewport, so no console chrome. */
-function shell(opts: { title: string; csrf: string; body: string; pageScript: string; theme?: "light" | "dark" }): string {
+function shell(opts: { title: string; csrf: string; body: string; pageScript: string; theme?: "light" | "dark"; mode?: Mode }): string {
+  const mode = modeForTheme(opts.theme === "light" ? "light" : "dark", opts.mode);
+  const regBg = mode === "paper" ? "#F5F3EE" : mode === "ember" ? "#0E0906" : "#0B0B10";
   return `<!doctype html>
-<html lang="en" class="reg-shell" data-theme="${opts.theme === "light" ? "light" : "dark"}">
+<html lang="en" class="reg-shell" data-theme="${mode === "paper" ? "light" : "dark"}" data-mode="${mode}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="/assets/favicon?v=5">
+<link rel="icon" type="image/svg+xml" href="/assets/favicon?v=6">
 <title>${esc(opts.title)}</title>
 <style>${REGISTER_CSS}</style>
 </head>
-<body class="reg-shell" style="--reg-bg:#F5F3EE">
+<body class="reg-shell" style="--reg-bg:${regBg}">
 ${opts.body}
 <script>${opts.pageScript}</script>
 </body>
@@ -528,5 +539,28 @@ const REGISTER_JS = `
   });
   var nb = document.getElementById('notifbtn');
   if (nb) nb.addEventListener('click', function(){ window.location.href = '/notifications'; });
+  // Appearance dots: swap data-mode/data-theme in place and persist via /theme.
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('[data-set-mode]') : null;
+    if (!b) return;
+    var mode = b.dataset.setMode;
+    var form = b.closest('form');
+    if (!mode) return;
+    if (mode === document.documentElement.dataset.mode) { e.preventDefault(); return; }
+    e.preventDefault();
+    var body = new URLSearchParams();
+    if (form) form.querySelectorAll('input').forEach(function (i) { body.set(i.name, i.value); });
+    fetch('/theme', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(), credentials: 'same-origin' })
+      .then(function () {
+        document.documentElement.dataset.mode = mode;
+        document.documentElement.dataset.theme = mode === 'paper' ? 'light' : 'dark';
+        document.querySelectorAll('.mode-dot').forEach(function (d) {
+          var on = d.dataset.setMode === mode;
+          d.classList.toggle('on', on);
+          d.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+      })
+      .catch(function () { if (form) form.submit(); });
+  });
 })();
 `;

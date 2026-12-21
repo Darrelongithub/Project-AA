@@ -195,9 +195,11 @@ export function loginPage(error?: string, theme?: Theme, institution = "Organiza
     <input id="login-username" type="text" name="username" autofocus autocomplete="username" placeholder="your.username" required>
     <label for="login-password">Password</label>
     <input id="login-password" type="password" name="password" autocomplete="current-password" placeholder="••••••••" required>
-    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Enter the workspace</button></p>
+    <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Sign in</button></p>
   </form>
   <p class="small center" style="margin-top:14px"><a href="/reset-password">Forgot your password? Request a new access code from your administrator.</a></p>
+  <p class="small muted center" style="margin-top:10px">Staff sign in with the username your administrator issued.</p>
+  <p class="small center" style="margin-top:4px">Setting up a new workspace? <a href="/setup">Create it here</a>.</p>
   <p class="small muted center">${googleEnabled ? `Or type your Gmail — if it\'s linked, Google will sign you right in.` : `Access is entrusted by your administrator.`}</p>
 </div>`,
   });
@@ -264,6 +266,8 @@ export function setupPage(token: string, error?: string, theme?: Theme, institut
     <input id="setup-confirm" type="password" name="confirm" autocomplete="new-password" placeholder="••••••••" minlength="8" required>
     <p style="margin-top:18px"><button class="btn" type="submit" style="width:100%">Establish administrator access</button></p>
   </form>
+  <p class="small muted center" style="margin-top:20px">Already have a staff account for this workspace?</p>
+  <p class="center" style="margin-top:6px"><a class="btn ghost" href="/login" style="width:100%">Staff sign in</a></p>
 </div>`,
   });
 }
