@@ -1037,9 +1037,12 @@ export function createApp(deps: WebDeps): Express {
     // burn the one-time code.
     if (password.length < 8) return refuse("The new password must be at least 8 characters.");
     if (password !== confirm) return refuse("The two new passwords do not match — nothing was changed.");
-    // Atomic claim: racing redemptions can't both win.
-    const ownerId = repo.consumeResetCode(code);
-    if (ownerId === null || ownerId !== member.id) {
+    // Atomic claim, scoped to this member: racing redemptions can't both
+    // win, and a submission that pairs the code with a different (existing)
+    // username cannot burn the owner's one-time code — the member match is
+    // part of the claim, so a typo costs only this refusal (BH-04).
+    const ownerId = repo.consumeResetCode(code, member.id);
+    if (ownerId === null) {
       resetThrottle.recordFail(ip); // credential guess — count it
       return refuse(GENERIC);
     }

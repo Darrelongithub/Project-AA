@@ -1,0 +1,109 @@
+# Bug Hunt Ledger — Project-AA
+
+Sustained multi-pass bug hunt against latest `main`. Findings are only recorded
+once demonstrated with a failing repro (test-first) — hypotheses stay in the
+review notes and are never counted.
+
+## Baseline / environment
+
+| Item | Value |
+| --- | --- |
+| Starting commit | `b497e0cf6f5794f6a67fae649c6d2db334230ab8` (= origin/main at session start) |
+| Branch | `arena/5d7e64a3-project-aa` |
+| Node / npm | v22.22.3 / 10.9.8, Linux x86_64 |
+| Install | `npm_config_nodedir=/usr/local npm ci --ignore-scripts` + manual `npx node-gyp rebuild --release` for better-sqlite3 (nodejs.org headers not reachable from sandbox); `@napi-rs/canvas` prebuilt; native `canvas` not required by `src/` |
+| Typecheck | PASS (`npm run typecheck`) |
+| Build | PASS (`npm run build`) |
+| Baseline full suite | **PASS — 169 files, 1544 passed, 4 skipped, 0 failed, 291.75s** (process `full-test-suite-baseline-196121d6`, started 12:48:57) |
+| Open PRs / issues at start | none |
+| Egress | npm registry, GitHub, PyPI only; synthetic data + MockSenders throughout; no live sends, payments, or provider calls |
+
+## Findings
+
+### BH-01 — High — automated ARS reminders bypass `BILLING_ENFORCEMENT=enforce`
+
+- **Commit / location**: `b497e0cf` — `src/sweeps/ars-sweeps.ts`, `runAutomatedFollowupSweep` → `dispatchReminder` (send branch), pre-fix lines ~436–445.
+- **Violated invariant**: `docs/saas-billing-blueprint.md:149` — "no queued mail may bypass a billing lockout". Every other outbound worker gates on the mode: the feature-13 ladder (`src/followups/index.ts`), the scheduled-email sweep (`ars-sweeps.ts` billing check before claim), manual send checks suspension, bulk campaigns pause via `isAutomationPaused`. The automated follow-up sweep was the only ungated sender.
+- **Minimal repro**: `BILLING_ENFORCEMENT=enforce`; `BillingRepository.ensure(org)` (→ `card_required`); ARS follow-up rule `action_mode=send` + a due `payment_due` status; run `runAutomatedFollowupSweep`.
+- **Expected**: 0 sends; org deferred with `billing_followup_blocked` audit; reminder fires after the lockout lifts.
+- **Actual (pre-fix)**: reminder sent to the payer — a locked-out tenant's mail still left the building; under enforcement this was a fail-open.
+- **Impact**: unauthorized outbound sends for delinquent tenants; violates the billing lockout guarantee the product documents.
+- **Regression test**: `test/bug-hunt-ar-sweeps.test.ts` → "BH-01: billing enforcement defers automated ARS reminders for restricted tenants" (failing pre-fix: 1 send + a burned history row; passes post-fix, includes the control sweep after enforcement is turned off).
+- **Root cause**: the sweep predated the enforcement mode and never gained the gate when it was added to its siblings.
+- **Fix**: org-level gate at the top of the org loop — `billingEnforcementMode(enforce) && billingAccess(...).decision !== "full_access"` ⇒ skip the org's rules entirely (no `reminder_history` row, so nothing is burned) + `billing_followup_blocked` audit, mirroring the ladder.
+- **Verification**: typecheck PASS; BH-01 test PASS; targeted suites PASS (see below). Note: bulk-campaign and manual sends are likewise ungated, but they are staff-initiated by design (same as the feature-13 manual send) — recorded as design-consistent, not part of this finding.
+
+### BH-02 — Medium — partial failure re-sends a multi-recipient scheduled email to recipients who already received it
+
+- **Commit / location**: `b497e0cf` — `src/sweeps/ars-sweeps.ts` `runScheduledEmailSweep` (pre-fix ~262 `key = ${idempotency_key}:${runAt}:${to}` + failure path `next_run_at = retryBackoffIso(...)`), interacting with `src/db/ars-repo.ts` `claimScheduledEmail`.
+- **Violated invariant**: delivery-ledger contract (`src/delivery/ledger.ts` header): "a repeated logical send … is refused — it never creates a second attempt, let alone a second email". The key embedded the **mutable** `next_run_at`, which the failure path rewrites to the backoff time, so every retry looked like a brand-new logical send; the non-applicant path (`applicant_id` null) had no idempotency at all and re-ran the full recipient list.
+- **Minimal repro**: scheduled email to `ok@example.org,bad@example.org`; provider rejects `bad` (definitive 400) on run 1 → row retries with a backoff; run 2 (both deliverable) sends the full list again.
+- **Expected**: run 2 delivers only to `bad@example.org`; `ok` receives exactly one message per occurrence.
+- **Actual (pre-fix)**: `ok` received the message twice (raw path: 2 sends; ledger path: ledger saw a new key and sent again).
+- **Impact**: duplicate outbound mail to already-notified recipients (customer-visible; violates the ledger contract).
+- **Regression tests**: `test/bug-hunt-ar-sweeps.test.ts` → "BH-02" (raw path) and "BH-02b" (ledger path; asserts exactly one `emails` row per recipient too).
+- **Root cause**: occurrence identity was derived from a field the retry path mutates, and the retry loop re-sends the entire recipient list without per-recipient state.
+- **Fix**:
+  1. new column `scheduled_emails.attempt_anchor` (in `ARS_SCHEMA_TABLES` + `ARS_ADDITIONS`) — captured at claim (`COALESCE(attempt_anchor, next_run_at)`), used for every key of the occurrence, cleared when the occurrence resolves (sent / next recurrence); recurrence now derives from the anchor so retries cannot drift the chain;
+  2. new column `scheduled_emails.retry_recipients` — the failure path persists the JSON subset that is still owed; retries (including an operator's retry of a `failed` row) resume exactly that subset; cleared on success and on staff edit (`updateScheduledEmail`).
+- **Verification**: typecheck PASS; BH-02/BH-02b PASS; `delivery-ledger`, `ars-sweeps-and-reliability` PASS.
+- **Residual (documented, not claimed fixed)**: a crash between a raw (non-applicant) send and the row's finalize still re-runs the full list on recovery — closing that window needs per-recipient durable state on the raw path (the ledger covers the applicant-linked path). Extremely narrow window; candidate for a follow-up.
+
+### BH-03 — Medium — a crash mid-send permanently strands in-flight rows (no recovery path)
+
+- **Commit / location**: `b497e0cf` — `src/sweeps/ars-sweeps.ts`: claim of `job_queue.running` (pre-fix ~583), `bulk_campaigns.sending` (pre-fix ~510); `src/db/ars-repo.ts` `claimScheduledEmail` → `scheduled_emails.sending`.
+- **Violated invariant**: every claimed state must be recoverable — `retryJob` refuses `running`; `cancelScheduledEmail`/`retryScheduledEmail` refuse `sending`; due queries select only `pending`/`queued`/`scheduled`; nothing else ever clears these states. A restart after claim-but-before-finalize therefore dropped the work forever (job DLQ never reached, campaign never finishes, scheduled email never sends), with no operator tool to release it.
+- **Minimal repro**: claim a job (`UPDATE job_queue SET status='running'`, aged `updated_at`), then run `runJobQueueSweep` → job never completes. Same for `scheduled_emails.sending` and `bulk_campaigns.sending`.
+- **Expected**: the next sweep recovers past-lease in-flight rows back to a runnable state (and gives up cleanly when the retry budget is spent).
+- **Actual (pre-fix)**: rows sit in the in-flight state forever; sweeps return 0; the campaign/email/job is dead.
+- **Impact**: silent permanent loss of scheduled work after any crash/restart at the wrong moment; operators have no recovery lever.
+- **Regression tests**: `test/bug-hunt-ar-sweeps.test.ts` → BH-03a (job → completes), BH-03b (scheduled email → sent), BH-03c (bulk campaign → finishes).
+- **Root cause**: leases were assumed to be released by the owning process; no restart reconciliation existed.
+- **Fix**: 10-minute `INFLIGHT_LEASE_MS` (≫ the 5s webhook dispatch timeout, so live peers are never robbed); each sweep runs recovery **before** its due SELECT — `running` → `queued` (→ `dead_letter` when `attempts >= max_attempts`), `sending` → `pending` (→ `failed` when the budget is spent), bulk `sending` → `scheduled` (per-recipient `bulk_campaign_recipients.status` makes the resume duplicate-safe); bulk claim now checks `.changes` so two concurrent sweeps cannot both run a campaign.
+- **Verification**: typecheck PASS; BH-03a/b/c PASS; `ars-sweeps-and-reliability` PASS.
+
+### BH-04 — Low — a reset attempt with the wrong (existing) username burns the owner's one-time code
+
+- **Commit / location**: `b497e0cf` — `src/web/server.ts` reset-password POST (pre-fix ~1041) calling `src/db/repo.ts` `consumeResetCode` (~2600).
+- **Violated invariant**: the route's own documented rule — "a typo must not burn the one-time code" (already pinned for weak/mismatched passwords by `test/forgot-password.test.ts`). The code belongs to one member; a submission that names a *different existing* account consumed it anyway, because the claim matched on `code` alone and the `ownerId === member.id` check ran **after** the UPDATE.
+- **Minimal repro**: admin issues a code for `jane`; POST `/reset-password` with `username=admin` + that code → refused (generic); POST again with `username=jane` + the same code → refused — the code is gone.
+- **Expected**: the wrong-username attempt is refused with the identical generic message and the code remains valid for its owner (matching the weak-password invariant).
+- **Actual (pre-fix)**: code consumed on the first attempt; the legitimate member must ask an admin to re-issue.
+- **Impact**: availability of the reset path — a typo (or a malicious actor who knows the code but not the username) can deny the legitimate reset until an admin intervenes. No privilege gain, no enumeration (refusal message unchanged), hence Low.
+- **Regression test**: `test/bug-hunt-reset-code.test.ts` (failing pre-fix: owner's retry got 200/generic instead of 302).
+- **Root cause**: claim and owner-check were two separate steps; the claim wasn't member-scoped.
+- **Fix**: `consumeResetCode(code, staffId)` — the member match moves **inside** the atomic UPDATE (`AND staff_id = ?`); the route treats a null result as the same generic refusal.
+- **Verification**: typecheck PASS; BH-04 test PASS; `forgot-password` (all 12 invariants incl. enumeration/rate-limit) PASS.
+
+### BH-05 — Medium — a rate-limited reminder is recorded as a permanent skip and never retried
+
+- **Commit / location**: `b497e0cf` — `src/sweeps/ars-sweeps.ts` `dispatchReminder` rate-limit branch (pre-fix ~437–439), with `src/db/ars-schema.ts` `reminder_history.dedupe_key UNIQUE` (:184) and `src/db/ars-repo.ts` `recordReminderHistory` `INSERT OR IGNORE` (:668).
+- **Violated invariant**: a guard must not consume the work it defers — `checkSendRateLimit` is a *deferral* (the sibling scheduled-email sweep defers silently and retries later). The reminder path instead wrote a `reminder_history` row with the dedupe key; the `already` guard at the top of `dispatchReminder` blocks on **any** recorded row, and the unique+`INSERT OR IGNORE` key means that row can never be replaced. Once the rate window cleared, the reminder was still permanently dropped.
+- **Minimal repro**: hourly limit 1, one prior send, due `payment_due` reminder → sweep 1 rate-limited (records `skipped`); clear the send log; sweep 2 → 0 sends, 1 history row.
+- **Expected**: sweep 1 records nothing (nothing was sent); sweep 2 delivers the reminder.
+- **Actual (pre-fix)**: sweep 1 burned the dedupe key; sweep 2 never sent.
+- **Impact**: silent permanent loss of a customer reminder after any transient rate-limit — a delivery-reliability defect in an area the runbook explicitly reviews (`docs/saas-billing-logic-review.md` worker coverage).
+- **Regression test**: `test/bug-hunt-ar-sweeps.test.ts` → "BH-05: a rate-limited reminder defers instead of being dropped as a permanent skip".
+- **Root cause**: the rate-limit branch reused the "recorded outcome" helper for a non-outcome.
+- **Fix**: defer without recording (log + return), identical to the sibling sweep's deferral; the `already` guard then re-evaluates on the next sweep. The same rule applies to BH-01's billing skip (deferred, not recorded).
+- **Verification**: typecheck PASS; BH-05 test PASS; `ars-sweeps-and-reliability` PASS.
+
+## Resolved / not a bug (recorded so they are not re-hunted)
+
+- **Candidate (f)** `updateSupportTicket WHERE id=?` — caller is `ars-routes.ts:1147` under `requirePlatformAdmin` (platform console scope); not a tenant-isolation defect.
+- **Candidate (i)** `caseTypeVisibleTo` org predicate — org check present; no cross-tenant leak.
+- **Mailbox-lifecycle leads F-01/F-02** (older hunt P1s) — both fixed in current main (generation transition in `connections.ts`; `revoked_token` re-throw in `ingestion/index.ts`).
+- **Backup/restore spot check** — `RestoreSourceIsTargetError` guard and RESTORE_DRILL messaging correct.
+- **`src/ai/workspace-ai.ts` spot check** — fail-closed enablement intact; `generativeDataSharingApproved` is structurally always false (fail-closed), no defect.
+- **Bulk-campaign + manual-send billing gap** — staff-initiated sends match the feature-13 manual-send design; not a lockout bypass. (Only the *automated* sweep was confirmed as BH-01.)
+- **Unconfirmed / deprioritized candidates** (not counted): (a) `requirePlatformOwner` ≡ `requirePlatformAdmin` doc drift; (b) `csrfCheck` non-constant-time compare; (c) delivery-ledger duplicate-key race labeling; (d) webhook claim released on parked/skip paths; (e) 0-attachment admission asymmetry; (g) `markUncertain` multi-statement txn; (h) `assertBudgets` counts stale uncertain ops (conservative); (i) suspension guard exempts only `is_platform_admin`; (j) followup rung silently skipped when template missing; (l) `reminder_history` `'failed'` rows also permanently suppress retries (related to BH-05, same "recorded outcome as guard" pattern — worth a follow-up).
+
+## Score
+
+**5 distinct confirmed root causes** (BH-01 … BH-05), each with a failing regression test written first and passing after the fix.
+
+## Review passes covered so far
+
+auth/session · roles & platform-owner separation · cross-tenant access · input/filesystem · webhook ingress · delivery ledger · AI gateway/credits/deferred · billing service/policy · PDF/inventory of extraction · pipeline precedence/holds · follow-ups · scheduling · ARS sweeps (deep, this batch) · backup/restore spot · workspace-AI spot · ARS repo routes scoping.
+
+Remaining targeted passes (not yet deep-dived): OCR/extraction internals, evidence/confidence gates, case-matching/frozen config, subscription consent/checkout, payment webhook replay, processed-email metering/resets, AI reservations/quotas, Windows installer/desktop auth, full integration re-run after this batch.
