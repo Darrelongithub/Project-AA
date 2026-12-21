@@ -20,8 +20,9 @@ document wins (see §9 errata).
 | Sandbox artifact (103 MB) | `artifact/project-aa-b497e0c-ubuntu24.04-node22.24.0.tar.gz` in this workspace |
 | Its checksum file | `artifact/project-aa-b497e0c-ubuntu24.04-node22.24.0.tar.gz.sha256` |
 | Manifest (extracted copy) | `artifact/MANIFEST.json` (identical to the copy inside the tarball) |
-| These instructions | `docs/deployment-artifact.md` — https://github.com/Darrelongithub/Project-AA/blob/arena/158c5900-project-aa/docs/deployment-artifact.md |
-| Packaging workflow (file) | `.github/workflows/package-artifact.yml` — https://github.com/Darrelongithub/Project-AA/blob/arena/158c5900-project-aa/.github/workflows/package-artifact.yml |
+| These instructions | `docs/deployment-artifact.md` — https://github.com/Darrelongithub/Project-AA/blob/main/docs/deployment-artifact.md |
+| Packaging workflow (file) | `.github/workflows/package-artifact.yml` — https://github.com/Darrelongithub/Project-AA/blob/main/.github/workflows/package-artifact.yml |
+| **Run the packaging workflow (owner)** | **https://github.com/Darrelongithub/Project-AA/actions/workflows/package-artifact.yml** → “Run workflow” |
 | Pinned source commit | https://github.com/Darrelongithub/Project-AA/commit/b497e0cf6f5794f6a67fae649c6d2db334230ab8 |
 | PR #77 (source of the pin) | https://github.com/Darrelongithub/Project-AA/pull/77 |
 
@@ -34,6 +35,10 @@ document wins (see §9 errata).
 | Source SHA (full) | `b497e0cf6f5794f6a67fae649c6d2db334230ab8` (PR #77 merge commit on `main`) |
 | Size | 103 MB compressed / 7,872 entries |
 | Start command | `node dist/src/cli/serve.js` |
+
+> Note (2026-12-21): the untracked workspace copy of this tarball was lost in an
+> Arena sandbox reset. The checksum above remains its identity; rebuild it with
+> the §5 commands if needed, or supersede it with the §3 CI artifact.
 
 Inside: `dist/` (compiled output incl. `src/extraction/pdfjs-esm.mjs`; fonts are
 base64-inlined in `dist/src/web/fonts.js`), `package.json`, `package-lock.json`,
@@ -50,13 +55,16 @@ runner), then typecheck → full tests → build → forbidden-file scans → na
 smoke → manifest + tarball + checksum, uploaded as a run artifact.
 
 The agent token was denied dispatch (HTTP 403 `workflow_dispatch`, re-confirmed
-2026-12-21). **Owner: please trigger it** — either the Actions UI (run workflow
-**“Package deployment artifact”** from branch `arena/158c5900-project-aa`; the
-workflow file currently lives on that branch, not yet on `main`) or, from a
-terminal signed in as yourself:
+2026-12-21). This workflow is added to `main` by its own small PR (workflow +
+these instructions only — no application code). **Owner: please trigger it** at
+https://github.com/Darrelongithub/Project-AA/actions/workflows/package-artifact.yml
+→ **Run workflow** (leave `source_sha` at its default — the pinned candidate
+`b497e0cf6f5794f6a67fae649c6d2db334230ab8`; the job checks out exactly that
+commit and fails unless `HEAD` matches, so the packaged application is the pin,
+never latest `main`), or from a terminal signed in as yourself:
 
 ```bash
-gh workflow run package-artifact.yml --ref arena/158c5900-project-aa \
+gh workflow run package-artifact.yml \
   -f source_sha=b497e0cf6f5794f6a67fae649c6d2db334230ab8
 ```
 
