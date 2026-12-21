@@ -9,15 +9,15 @@ review notes and are never counted.
 | Item | Value |
 | --- | --- |
 | Starting commit | `b497e0cf6f5794f6a67fae649c6d2db334230ab8` |
-| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06) → `46e5dde` (ledger checkpoint) → `316a192` (batch 3: BH-07, BH-08) → `1845cc4` (ledger batch-3 outcome) → `4f02433` (batch 4: BH-09 + timing-safe CSRF hardening) → `0f37e31` (batch 5: BH-10 attachment-meter sync freeze) |
+| Final commits | `6ee53a4` (batch 1: BH-01…BH-05) → `a125e9f` (batch 2: BH-06) → `46e5dde` (ledger checkpoint) → `316a192` (batch 3: BH-07, BH-08) → `1845cc4` (ledger batch-3 outcome) → `4f02433` (batch 4: BH-09 + timing-safe CSRF hardening) → `0f37e31`/`4eea5f4` (batch 5: BH-10 attachment-meter sync freeze) → `61b442f` (batch 6: BH-11 360px header overflow + BH-12 identity-gate collision) |
 | PR | #78 open against main — **not merged, no auto-merge** (https://github.com/Darrelongithub/Project-AA/pull/78) |
-| Confirmed bugs | **10 distinct root causes** (BH-01 High, BH-02/03/05/07/08/10 Medium, BH-04/06/09 Low), each with a failing test written first |
-| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1558 passed / 4 skipped / 0 failed** (+14 new tests, 0 regressions); typecheck + build PASS |
+| Confirmed bugs | **12 distinct root causes** (BH-01 High, BH-02/03/05/07/08/10/11 Medium, BH-04/06/09/12 Low), each with a failing test written first (BH-11/BH-12: failing OR-3 spec / failing CI gate) |
+| Test results | Baseline 169 files / 1544 passed / 4 skipped / 0 failed → final **171 files / 1562 passed / 0 skipped / 0 failed** with Chromium enabled (CI parity; browserless sandbox shows 1558 passed + 4 browser skips) (+18 new tests, 0 regressions); typecheck + build + eval:synthetic + simulate (409/409) + stress (1000/1000) + boot gate + audit + identity gate + whitespace all PASS |
 | Skips / env limits | 4 pre-existing skips unchanged; native `canvas` not buildable in sandbox (unused by `src/`); node headers fetched via `npm_config_nodedir`; egress restricted to npm/GitHub/PyPI; no Windows host for live installer runs. Mid-session `node_modules` was wiped externally — restored with `npm_config_nodedir=/usr/local npm ci --ignore-scripts` + manual `npm_config_nodedir=/usr/local npx node-gyp rebuild --release` in `node_modules/better-sqlite3`; full suite re-verified green after reinstall |
 | Migration / rollback notes | Two additive columns via `ARS_ADDITIONS` (`scheduled_emails.attempt_anchor`, `retry_recipients`) — forward-only, no destructive change; rollback = redeploy previous release, columns are ignored by old code (old code reads `SELECT *` into an interface without them — safe) |
 | Live-device acceptance gaps | No live Gmail/Paystack/provider calls, no real mailbox, no Windows device — payment webhook replay and desktop-auth flows verified only by synthetic tests |
 | Living Doc | Checkpoint appended to "Darrel × Arena — Living Conversation Memory" (Google Doc) |
-| Resumable next steps | DONE: evidence-gate pass, case-matching pass, candidate (l) → BH-07/BH-08, two consecutive clean rescans (3 and 4), candidate sweep batches 4–5 — **every candidate now resolved**: (e) → BH-10, (c) closed unreachable, (i) → BH-09, (b) hardening, (a)(d)(g)(h)(j) not-a-bug. Remaining: owner review/merge of PR #78; optional deeper passes (Windows installer — no sources in repo; live-device acceptance by constraint) |
+| Resumable next steps | DONE: all 20-pass coverage + two clean rescans; candidate list (a)–(l) fully resolved; CI red at base diagnosed and fixed (BH-11 responsive overflow, BH-12 identity-gate collision) with every CI step verified locally. **Next: push batch 6 → watch CI go green → merge PR #78.** Post-merge leftovers (non-blocking): Windows installer has no sources in this repo; live-device acceptance by constraint |
 
 ## Baseline / environment
 
@@ -160,6 +160,28 @@ review notes and are never counted.
 - **Regression test**: `test/processing-allowance.test.ts` → "BH-10: a full ATTACHMENT allowance keeps processing mail without attachments — only the message cap stops the sync" (fails pre-fix on `pass.outcome` non-null + `processed` 0; passes post-fix with `processed: 1`, per-message denial, no dead-letter, notice still emitted).
 - **Fix**: `processingExhaustionOutcome` now returns a blocking outcome only when the **message** meter is full (the only meter where every future message is unadmittable); attachment exhaustion stays on the per-message path in `admitProcessing` (retryable denial + 80%/100% notices, `exhaustedSince` written at fill time so the widened next-month lookback is unchanged). The unreachable attachment branch of the outcome text was removed with it.
 
+### BH-11 — Medium — every staff page scrolled sideways at 360px (OR-3 red since base)
+
+- **Commit / location**: `61b442f` — `src/web/views.ts`, the NOIR sidebar's `@media (max-width: 700px)` top-strip (pre-fix line ~1290, `grid-template-columns:1fr auto`).
+- **Violated invariant**: OR-3 (`test/responsive.test.ts`) — no horizontal page scroll at any common width (1280/1024/768/480/360) on every staff page, both roles, both themes. The spec shipped with the base and has failed every CI run since; it only *skips* in browserless sandboxes, which hid the failure from local runs.
+- **Minimal repro**: 360×900 viewport, any staff route: `document.documentElement.scrollWidth = 397 > 360` (28/28 matrix entries at 360px; other widths pass).
+- **Expected**: header grid fits the viewport; the nav strip scrolls internally.
+- **Actual (pre-fix)**: the `1fr` track's automatic minimum is `.brand-copy`'s nowrap min-content (153px) and the `auto` track floors at the sidebar action buttons (228px) — 381px of tracks + gaps inside a 335px content box; the row-2 nav spanning `1/-1` measured 385px, pushing root scroll width to 397.
+- **Impact**: horizontal scrolling on every page of the product at phone widths — the exact regression OR-3 exists to prevent; introduced by the base merge together with the spec itself.
+- **Regression test**: the existing `test/responsive.test.ts` OR-3 matrix (28 failures pre-fix with a real Chromium, 0 post-fix); `agent1-browser` also verified green (4/4 together).
+- **Fix**: `grid-template-columns: minmax(0,1fr) auto` + `min-width:0` on the brand + `overflow:hidden`/`text-overflow:ellipsis` on the nowrap brand copy, so the track shrinks and the copy clips instead of pinning the grid open. Nav, buttons and all other styling untouched.
+
+### BH-12 — Low — the base's own identity gate could never pass its own code
+
+- **Commit / location**: `61b442f` — `.github/workflows/ci.yml` gate `rg -qi 'riara|kcse|kcpe|igcse|admission' src` (added at base `b497e0c`) vs `src/billing/plans.ts` / `processing.ts` / `pipeline/index.ts` (same merge).
+- **Violated invariant**: a check added to the repository must be satisfiable by the repository: the CI identity gate failed on the base commit itself, so no branch off main could ever go green.
+- **Minimal repro**: `rg -qi 'riara|kcse|kcpe|igcse|admission' src` →6 matches, all the billing quota vocabulary (`AdmissionKey`, "Invalid processing admission", two comments) — none school/exam identity.
+- **Expected**: gate clean (no school-identity strings).
+- **Actual**: gate red on every run → the Tests step never even completed a green pipeline.
+- **Impact**: CI has been structurally red since the base; PR #78 could not be honestly merged.
+- **Regression check**: the gate command itself (re-run after the fix → clean); typecheck + full suite confirm the rename.
+- **Fix**: the gate (an approved expectation) is untouched; the internal vocabulary was renamed instead — `AdmissionKey` → `AllowanceKey`, "Invalid processing admission" → "Invalid processing intake", comments reworded. No user-visible string, config key, or test expectation changed (verified: no test references the old identifiers).
+
 ## Resolved / not a bug (recorded so they are not re-hunted)
 
 - **Candidate (f)** `updateSupportTicket WHERE id=?` — caller is `ars-routes.ts:1147` under `requirePlatformAdmin` (platform console scope); not a tenant-isolation defect.
@@ -172,7 +194,7 @@ review notes and are never counted.
 
 ## Score
 
-**10 distinct confirmed root causes** (BH-01 … BH-10), each with a failing regression test written first and passing after the fix.
+**12 distinct confirmed root causes** (BH-01 … BH-12), each with a failing regression test (or failing gate) demonstrated first and passing after the fix.
 
 ## Review passes covered so far
 
@@ -214,3 +236,12 @@ Not deep-dived (documented gaps): Windows installer packaging (no installer sour
 - Targeted suites after BH-10: processing-allowance **9/9 PASS**; gmail-sync, gmail-sync-skip, two-organization-connections, pipeline-order-proofs, ppr-p19-generic-pipeline, webhook-ingest, billing-bughunt **110/110 PASS**; typecheck PASS.
 - Full suite after batch 5: **171 files / 1558 passed / 4 skipped / 0 failed (331.33s)** — +1 test (BH-10), 0 regressions, fresh install verified.
 - **Candidate list exhausted**: every triaged candidate (a)–(j) and (l) now has a recorded outcome — 3 promoted to findings (BH-09, BH-10, BH-07), 1 fixed as hardening ((b) timing-safe CSRF), 6 resolved not-a-bug ((a)(d)(f)(g)(h)(j)), 1 closed unreachable ((c)). No open items besides owner review of PR #78.
+
+### Pass log (batch 6 — CI-red investigation, fix, and pre-merge verification)
+
+- Every CI run on this branch (and on the base itself) failed at the `Tests` step; raw run logs are unreachable from this sandbox (GitHub's log blob host is not in the egress allowlist), so CI was reproduced locally instead.
+- Browser parity: Playwright's CDN is blocked, so a real Chromium was obtained from the npm registry (`@sparticuz/chromium` + its bundled Amazon-Linux libs for the three missing `nss/nspr` shared objects) and both browser specs were executed for the first time locally.
+- **Found BH-11**: OR-3's 360px matrix failed 28/28 (root scroll width 397 on every page) — the sidebar top-strip grid floors; fixed in `views.ts`, specs then 4/4.
+- **Found BH-12**: the base's own `rg` identity gate matched the base's own billing term "admission"; gate kept, vocabulary renamed; gate now clean.
+- Full CI step battery verified locally before push: typecheck ✓ · full suite **171/1562/0** with Chromium ✓ · `eval:synthetic` (no misclassifications) ✓ · `simulate` 409/409 ✓ · `stress` 1000/1000 ✓ · `build` ✓ · compiled-server boot gate (HTTP 200, fresh DB, all log lines framed) ✓ · `npm audit --omit=dev` (0 vulnerabilities) ✓ · identity gate ✓ · `git diff --check` ✓.
+- Environment notes for resumption: browser specs are CI-only unless `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` points at a Chromium; the sandbox copy lives at `/tmp/chromium` with `LD_LIBRARY_PATH=/tmp/al2023/lib` (both are temp-dir artifacts — recreate via `@sparticuz/chromium` if wiped).
