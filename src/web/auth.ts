@@ -7,9 +7,20 @@
  *   user  — case work within their assigned case types (OR-8 scoping)
  */
 import type { NextFunction, Request, Response } from "express";
+import { timingSafeEqual } from "crypto";
 import type { Repo } from "../db/repo";
 import type { StaffUser } from "../types";
 import { verifyPassword } from "../util/password";
+
+/** Constant-time comparison for security tokens (CSRF). Length is checked
+ *  first — timingSafeEqual throws on unequal lengths, and the length itself
+ *  is not a secret (the token format is fixed). */
+function tokenMatches(provided: unknown, expected: string): boolean {
+  if (typeof provided !== "string") return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -158,17 +169,19 @@ export function requirePlatformOwner(req: Request, res: Response, next: NextFunc
 /**
  * PLATFORM-ADMIN guard — the installation console itself.
  *
- * Stricter than `requirePlatformOwner`, and deliberately so: being the
- * administrator of the FIRST institution (the platform-owner tenant on a fresh
- * install) is not an appointment to run the service. Provisioning institutions,
- * reading other institutions' connections and releasing held mail all require
- * the explicit operator grant (`npm run platform:grant`, or the console's own
- * grant route). That grant is what makes organization #1 stop being a shortcut.
+ * Accepts the same appointments as `requirePlatformOwner` (both run
+ * `isPlatformOperator`): an EXPLICIT operator grant (`npm run platform:grant`,
+ * or the console's own grant route), or the administrator of the NAMED
+ * head-office tenant — naming `primary_organization_id` is itself the
+ * appointment (see `Repo.isPlatformOwner`). What neither accepts is being the
+ * administrator of organization #1 by default: an installation that never
+ * named a head office has no platform owner at all, which is what keeps
+ * organization #1 from being a shortcut.
  *
- * Absent the grant the answer is a plain 403: the caller is a real workspace
- * administrator (otherwise the session would not exist), so refusing them
- * honestly — rather than pretending the console is not there — is both truer
- * and easier to support.
+ * Absent an appointment the answer is a plain 403: the caller is a real
+ * workspace administrator (otherwise the session would not exist), so refusing
+ * them honestly — rather than pretending the console is not there — is both
+ * truer and easier to support.
  */
 export function requirePlatformAdmin(req: Request, res: Response, next: NextFunction): void {
   if (!req.staff) {
@@ -186,7 +199,7 @@ export function requirePlatformAdmin(req: Request, res: Response, next: NextFunc
 export function csrfCheck(req: Request, res: Response, next: NextFunction): void {
   if (req.method !== "POST") return next();
   const provided = (req.body && req.body._csrf) || req.headers["x-csrf-token"];
-  if (!req.staff || !req.csrfToken || provided !== req.csrfToken) {
+  if (!req.staff || !req.csrfToken || !tokenMatches(provided, req.csrfToken)) {
     res.status(403).send("403 — CSRF validation failed.");
     return;
   }

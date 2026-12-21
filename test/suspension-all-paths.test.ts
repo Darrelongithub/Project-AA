@@ -182,3 +182,40 @@ describe("suspension stops every path", () => {
     expect(audit?.detail).toMatch(/renewal canceled/);
   });
 });
+
+describe("BH-09 — the suspension guard exempts platform OPERATORS, not just the raw grant", () => {
+  it("a named-head-office owner passes the guard (and reaches the console) while plain staff of the same workspace are still refused", async () => {
+    // Appoint THIS workspace the head office: its admin then derives
+    // platform-owner (isPlatformOwner) with NO is_platform_admin grant —
+    // the appointment the console's own guards accept everywhere else.
+    repo.setSetting("primary_organization_id", String(orgId));
+
+    const ownerSession = await webLogin(base, "admin", "admin123");
+    expect(ownerSession.status).toBe(302);
+
+    // A second member of the same suspended workspace, not an admin →
+    // not an owner: the control that proves the exemption is the APPOINTMENT.
+    repo.createStaff("clerk", "Clerk", hashPassword("clerk1234"), "user", false, orgId);
+    const clerkSession = await webLogin(base, "clerk", "clerk1234");
+    expect(clerkSession.status).toBe(302);
+
+    // Suspend WITHOUT purging sessions — the surviving-session window this
+    // guard exists for ("a browser that was already open").
+    repo.setOrganizationSuspended(orgId, "BH-09 (test)");
+
+    const ownerHome = await fetch(`${base}/`, { headers: { cookie: ownerSession.cookie }, redirect: "manual" });
+    const clerkHome = await fetch(`${base}/`, { headers: { cookie: clerkSession.cookie }, redirect: "manual" });
+
+    // The owner is a platform operator by appointment: exempt, so they can
+    // investigate and reach the console to restore the workspace — the same
+    // access a raw-granted operator gets (the console routes run
+    // isPlatformOperator, which accepts exactly this appointment).
+    expect(ownerHome.status).toBe(200);
+    const ownerConsole = await fetch(`${base}/platform`, { headers: { cookie: ownerSession.cookie }, redirect: "manual" });
+    expect(ownerConsole.status).toBe(200);
+
+    // An ordinary staff member of the SAME suspended workspace is still
+    // refused: the guard keeps every tenant member out.
+    expect(clerkHome.status).toBe(403);
+  });
+});

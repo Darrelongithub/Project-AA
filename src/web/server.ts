@@ -233,7 +233,13 @@ export function createApp(deps: WebDeps): Express {
    */
   app.use((req, res, next) => {
     const staff = req.staff;
-    if (!staff || staff.is_platform_admin === true) return next();
+    // Platform OPERATORS are exempt — the same appointment the console's own
+    // route guards accept (isPlatformOperator: the raw operator grant OR the
+    // named head-office administrator). Checking only the raw grant locked a
+    // named-head-office owner out of the console (and of /org/switch) in the
+    // surviving-session window this guard exists for, while a raw-granted
+    // colleague could investigate and restore the workspace.
+    if (!staff || isPlatformOperator(staff)) return next();
     const organizationIdForStaff = staff.organization_id;
     if (!organizationIdForStaff) return next();
     const path = req.path.toLowerCase();
