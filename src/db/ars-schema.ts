@@ -117,6 +117,14 @@ CREATE TABLE IF NOT EXISTS scheduled_emails (
   last_error TEXT NOT NULL DEFAULT '',
   sent_at TEXT,
   provider_message_id TEXT,
+  -- Stable identity of the occurrence currently being attempted: captured on
+  -- the claim and reused across retries so the delivery ledger can recognise
+  -- already-delivered recipients instead of treating each retry (whose
+  -- scheduled time moved) as a brand-new message. NULL between occurrences.
+  attempt_anchor TEXT,
+  -- JSON subset of to_addresses still owed after a partial failure; a retry
+  -- resumes exactly these recipients instead of re-sending the whole list.
+  retry_recipients TEXT,
   idempotency_key TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -523,4 +531,6 @@ export const ARS_ADDITIONS: Array<[string, string, string]> = [
   ["staff_users", "shared_inbox_access", "INTEGER NOT NULL DEFAULT 1"],
   ["staff_users", "is_supervisor", "INTEGER NOT NULL DEFAULT 0"],
   ["emails", "department_id", "INTEGER REFERENCES departments(id) ON DELETE SET NULL"],
+  ["scheduled_emails", "attempt_anchor", "TEXT"],
+  ["scheduled_emails", "retry_recipients", "TEXT"],
 ];

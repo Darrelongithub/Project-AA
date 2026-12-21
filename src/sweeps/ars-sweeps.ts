@@ -23,6 +23,34 @@ import { executeWorkflowSteps, parseWorkflowSteps } from "../workflows/engine";
 import { checkSendRateLimit, detectStaleMailboxes, isAutomationPaused, recordOutboundSend, retryBackoffIso } from "../ops/automation-controls";
 import { createUnsubscribeToken, dispatchOutboundWebhook } from "../integrations/registry";
 
+/**
+ * Claim lease for rows a sweep has moved into an in-flight state
+ * ('running' in job_queue, 'sending' in scheduled_emails/bulk_campaigns).
+ * A crash between claim and finalize strands the row: no other sweep
+ * selects those states, and the retry/cancel/worker paths all refuse them —
+ * the work would never run again. Every sweep therefore recovers in-flight
+ * rows older than this lease back to a runnable state. Ten minutes sits
+ * comfortably above the 5s webhook dispatch timeout (src/web/webhook.ts)
+ * and above the per-send loops here, so a live peer worker is never robbed
+ * of its claim, while downtime after a restart is bounded to one lease
+ * window.
+ */
+const INFLIGHT_LEASE_MS = 10 * 60_000;
+function leaseCutoffIso(): string {
+  return new Date(Date.now() - INFLIGHT_LEASE_MS).toISOString();
+}
+
+/** Recipients still owed on a resumed attempt (JSON list written when a run
+ * ends with a subset rejected). NULL or unusable ⇒ the full recipient list. */
+function retryRecipientList(raw: string | null | undefined): string[] | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((x) => typeof x === "string")) return parsed as string[];
+  } catch { /* fall through to the full list */ }
+  return null;
+}
+
 export async function emitWebhookEvent(
   ars: ArsRepo,
   organizationId: number,
@@ -205,6 +233,21 @@ export function analyzeAndRouteInboundEmail(
 }
 
 export async function runScheduledEmailSweep(repo: Repo, ars: ArsRepo, ctx: PipelineContext, nowIso = new Date().toISOString()): Promise<number> {
+  // Recovery: a crash between claim (status='sending') and finalize would
+  // strand the row forever — due selects only 'pending', cancel and retry
+  // refuse 'sending', and nothing else ever clears it. Past-lease rows
+  // return to 'pending' for an immediate retry (the claim already consumed
+  // an attempt, so a send that keeps crashing exhausts its budget and
+  // lands in 'failed' where the operator can see it).
+  const sendCutoff = leaseCutoffIso();
+  repo.db.prepare(
+    `UPDATE scheduled_emails SET status = 'failed', last_error = 'interrupted send; retry budget spent', updated_at = datetime('now')
+     WHERE status = 'sending' AND datetime(updated_at) <= datetime(?) AND attempts >= max_attempts`,
+  ).run(sendCutoff);
+  repo.db.prepare(
+    `UPDATE scheduled_emails SET status = 'pending', last_error = 'recovered from an interrupted send', updated_at = datetime('now')
+     WHERE status = 'sending' AND datetime(updated_at) <= datetime(?)`,
+  ).run(sendCutoff);
   const due = ars.dueScheduledEmails(nowIso);
   let processed = 0;
   const billing = new BillingRepository(repo.db);
@@ -224,7 +267,10 @@ export async function runScheduledEmailSweep(repo: Repo, ars: ArsRepo, ctx: Pipe
       ars.logScheduledEmail(orgId, row.id, "skipped", row.to_addresses, null, "Billing unresolved");
       continue;
     }
-    const recipients = splitRecipients(row.to_addresses);
+    // A resumed attempt (partial failure, or a crash recovered above) sends
+    // only to the recipients that were NOT delivered yet — re-running the
+    // full list would duplicate mail that already went out (BH-02).
+    const recipients = retryRecipientList(row.retry_recipients) ?? splitRecipients(row.to_addresses);
     if (recipients.length === 0) {
       repo.db.prepare("UPDATE scheduled_emails SET status = 'failed', last_error = 'No valid recipient email addresses', next_run_at = NULL, updated_at = datetime('now') WHERE id = ?").run(row.id);
       ars.logScheduledEmail(orgId, row.id, "failed", row.to_addresses, null, "No valid recipient email addresses");
@@ -239,7 +285,13 @@ export async function runScheduledEmailSweep(repo: Repo, ars: ArsRepo, ctx: Pipe
       log(`scheduled: #${row.id} deferred — no delivering mail connection for organization #${orgId}`, "warn");
       continue;
     }
+    // One occurrence = one idempotency key. The anchor is captured on the
+    // claim and reused on every retry of this occurrence, so the delivery
+    // ledger can recognise an already-delivered recipient instead of
+    // treating each retry (whose scheduled time moved) as a brand-new
+    // message (BH-02).
     const runAt = row.next_run_at!;
+    const anchor = row.attempt_anchor ?? runAt;
     if (!ars.claimScheduledEmail(row.id, runAt)) continue;
 
     const extras: SendExtras = {
@@ -251,10 +303,11 @@ export async function runScheduledEmailSweep(repo: Repo, ars: ArsRepo, ctx: Pipe
     let allOk = true;
     let lastError = "";
     let lastMsgId: string | null = null;
+    const failedRecipients: string[] = [];
 
     for (const to of recipients) {
       try {
-        const key = `${row.idempotency_key}:${runAt}:${to}`;
+        const key = `${row.idempotency_key}:${anchor}:${to}`;
         const outcome = row.applicant_id
           ? await deliverWithLedger({
               repo,
@@ -298,39 +351,48 @@ export async function runScheduledEmailSweep(repo: Repo, ars: ArsRepo, ctx: Pipe
           // Idempotent replay — treat as succeeded so recurring mail advances cleanly.
         } else {
           allOk = false;
+          failedRecipients.push(to);
           lastError = "message" in outcome ? outcome.message : "Delivery blocked";
         }
       } catch (err) {
         allOk = false;
+        failedRecipients.push(to);
         lastError = err instanceof Error ? err.message : String(err);
       }
     }
 
     if (allOk) {
-      const nextIso = nextRecurrenceIso(runAt, row.recurrence, row.recurrence_interval, row.timezone, row.recurrence_end_at);
+      // Next occurrence derives from the anchor (this occurrence's original
+      // scheduled time), not from a retry's backoff time — retries must not
+      // drift the recurrence chain.
+      const nextIso = nextRecurrenceIso(anchor, row.recurrence, row.recurrence_interval, row.timezone, row.recurrence_end_at);
       if (nextIso) {
         repo.db.prepare(
-          `UPDATE scheduled_emails SET status = 'pending', attempts = 0, sent_at = datetime('now'), next_run_at = ?, last_error = '', provider_message_id = ?, updated_at = datetime('now') WHERE id = ?`
+          `UPDATE scheduled_emails SET status = 'pending', attempts = 0, sent_at = datetime('now'), next_run_at = ?, last_error = '', provider_message_id = ?, attempt_anchor = NULL, retry_recipients = NULL, updated_at = datetime('now') WHERE id = ?`
         ).run(nextIso, lastMsgId, row.id);
       } else {
         repo.db.prepare(
-          `UPDATE scheduled_emails SET status = 'sent', sent_at = datetime('now'), next_run_at = NULL, last_error = '', provider_message_id = ?, updated_at = datetime('now') WHERE id = ?`
+          `UPDATE scheduled_emails SET status = 'sent', sent_at = datetime('now'), next_run_at = NULL, last_error = '', provider_message_id = ?, attempt_anchor = NULL, retry_recipients = NULL, updated_at = datetime('now') WHERE id = ?`
         ).run(lastMsgId, row.id);
       }
       ars.logScheduledEmail(orgId, row.id, "sent", recipients.join(", "), lastMsgId, "");
       repo.audit(row.applicant_id, "scheduler", "scheduled_email_sent", `#${row.id} → ${recipients.join(", ")} (${row.subject})`);
       processed++;
     } else {
+      // Persist which recipients are still owed, so the retry below (and an
+      // operator's manual retry) resumes exactly the unsent subset instead
+      // of duplicating the messages this occurrence already delivered.
+      const owed = failedRecipients.length > 0 ? JSON.stringify(failedRecipients) : null;
       const attempts = row.attempts + 1;
       if (attempts >= row.max_attempts) {
         repo.db.prepare(
-          `UPDATE scheduled_emails SET status = 'failed', last_error = ?, next_run_at = NULL, updated_at = datetime('now') WHERE id = ?`
-        ).run(lastError.slice(0, 500), row.id);
+          `UPDATE scheduled_emails SET status = 'failed', last_error = ?, next_run_at = NULL, retry_recipients = ?, updated_at = datetime('now') WHERE id = ?`
+        ).run(lastError.slice(0, 500), owed, row.id);
         repo.notify("error", `Scheduled email "${row.subject}" failed after ${attempts} attempts: ${lastError.slice(0, 120)}`, row.applicant_id ?? null, row.created_by ?? null, orgId, row.demo);
       } else {
         repo.db.prepare(
-          `UPDATE scheduled_emails SET status = 'pending', last_error = ?, next_run_at = ?, updated_at = datetime('now') WHERE id = ?`
-        ).run(lastError.slice(0, 500), retryBackoffIso(attempts), row.id);
+          `UPDATE scheduled_emails SET status = 'pending', last_error = ?, next_run_at = ?, retry_recipients = ?, updated_at = datetime('now') WHERE id = ?`
+        ).run(lastError.slice(0, 500), retryBackoffIso(attempts), owed, row.id);
       }
       ars.logScheduledEmail(orgId, row.id, "failed", recipients.join(", "), lastMsgId, lastError.slice(0, 500));
     }
@@ -341,11 +403,28 @@ export async function runScheduledEmailSweep(repo: Repo, ars: ArsRepo, ctx: Pipe
 export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: PipelineContext): Promise<number> {
   let processed = 0;
   const orgs = repo.listOrganizations();
+  const billing = new BillingRepository(repo.db);
+  const enforcement = billingEnforcementMode(process.env.BILLING_ENFORCEMENT);
   for (const org of orgs) {
     if (repo.isOrganizationSuspended(org.id)) continue;
     const paused = isAutomationPaused(repo, org.id);
     const rules = ars.listFollowupRules(org.id).filter((r) => r.enabled === 1);
     const instName = organizationName(repo, org.id);
+    // Billing lockout (BH-01): under BILLING_ENFORCEMENT=enforce this sweep
+    // must defer exactly like the feature-13 ladder (followups/index.ts) and
+    // the scheduled-email sweep — "no queued mail may bypass a billing
+    // lockout" (docs/saas-billing-blueprint.md). The whole org is deferred
+    // with no reminder_history row, so its reminders fire on the first sweep
+    // after the lockout lifts instead of being burned as skipped.
+    if (
+      rules.length > 0 &&
+      enforcement === "enforce" &&
+      billingAccess(billing.get(org.id), new Date()).decision !== "full_access"
+    ) {
+      log(`followup: organization #${org.id} deferred — billing unresolved`, "warn");
+      repo.audit(null, "system", "billing_followup_blocked", `organization ${org.id}: automated ARS reminders deferred while billing is unresolved`);
+      continue;
+    }
 
     for (const rule of rules) {
       const delayMs = rule.delay_hours * 3600_000;
@@ -373,7 +452,12 @@ export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: P
         if (rule.action_mode === "send" && !paused && senderDeliversFor(ctx.adapters.sender, org.id)) {
           const rate = checkSendRateLimit(repo, org.id, 1);
           if (!rate.allowed) {
-            ars.recordReminderHistory(org.id, { rule_id: rule.id, applicant_id: opts.applicantId, payment_status_id: opts.paymentStatusId, recipient: opts.recipient, trigger_type: rule.trigger_type, dedupe_key: opts.dedupeKey, status: "skipped", subject, detail: rate.reason });
+            // Deferred, not skipped (BH-05): recording a 'skipped' row would
+            // burn the dedupe_key forever — the unique index plus the `already`
+            // guard treat ANY recorded row as handled, so the reminder would
+            // be dropped even after the rate window clears. Nothing was sent,
+            // so nothing is recorded; the guard re-evaluates next sweep.
+            log(`followup: ${rule.name} — rate limited for organization #${org.id}, deferring`, "warn");
             return;
           }
           try {
@@ -388,7 +472,22 @@ export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: P
               return;
             }
           } catch (err) {
-            ars.recordReminderHistory(org.id, { rule_id: rule.id, applicant_id: opts.applicantId, payment_status_id: opts.paymentStatusId, recipient: opts.recipient, trigger_type: rule.trigger_type, dedupe_key: opts.dedupeKey, status: "failed", subject, detail: err instanceof Error ? err.message : String(err) });
+            const detail = err instanceof Error ? err.message : String(err);
+            ars.recordReminderHistory(org.id, { rule_id: rule.id, applicant_id: opts.applicantId, payment_status_id: opts.paymentStatusId, recipient: opts.recipient, trigger_type: rule.trigger_type, dedupe_key: opts.dedupeKey, status: "failed", subject, detail });
+            // A failure must reach a person (BH-07): the feature-13 ladder
+            // holds EVERY failed reminder as a staff draft, and the
+            // scheduled-email sweep notifies on final failure. With a case we
+            // hold the draft exactly like the ladder (a throw here is a
+            // pre-wire refusal, and the ledger blocks the draft while any
+            // attempt is unresolved). A payment contact has no case to hold a
+            // draft on, so the failure is raised as a notification instead of
+            // being dropped silently behind the dedupe guard.
+            if (opts.applicantId) {
+              repo.addOutbox({ applicant_id: opts.applicantId, to_address: opts.recipient, subject, body, mode: "queued", template_key: rule.template_key || "followup_rule" });
+              repo.audit(opts.applicantId, "system", "followup_send_failed", `reminder "${subject}" to ${opts.recipient} failed, held as draft (${detail})`);
+            } else {
+              repo.notify("error", `Automated reminder "${subject}" to ${opts.recipient} failed and was not sent: ${detail}`, null, rule.created_by, org.id);
+            }
             return;
           }
         }
@@ -402,6 +501,20 @@ export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: P
             template_key: rule.template_key || "followup_rule",
             needs_approval: rule.action_mode === "approve" ? 1 : 0,
           });
+        } else if (paused || !senderDeliversFor(ctx.adapters.sender, org.id)) {
+          // No case to hold a draft on, and the condition is transient
+          // (automation paused / mailbox disconnected): DEFER without
+          // recording (BH-08). A 'drafted' row here would burn the dedupe
+          // key while claiming a draft that does not exist, so the reminder
+          // would never fire after resume or reconnect — the scheduled-email
+          // sweep defers these same conditions the same way.
+          log(`followup: ${rule.name} — deferred for ${opts.recipient} (${paused ? "automation paused" : "no delivering mail connection"})`, "warn");
+          return;
+        } else {
+          // Draft/approve mode for a recipient with no case: the history row
+          // is the only review surface, so a person is told as well instead
+          // of the row silently standing in for a draft that cannot exist.
+          repo.notify("review_needed", `A ${rule.action_mode === "approve" ? "reminder awaits approval" : "reminder draft"} for ${opts.recipient} needs staff action: ${subject}`, null, rule.created_by, org.id);
         }
         ars.recordReminderHistory(org.id, {
           rule_id: rule.id,
@@ -493,6 +606,15 @@ export async function runAutomatedFollowupSweep(repo: Repo, ars: ArsRepo, ctx: P
 }
 
 export async function runBulkCampaignSweep(repo: Repo, ars: ArsRepo, ctx: PipelineContext, nowIso = new Date().toISOString()): Promise<number> {
+  // Recovery: a crash after the claim (status='sending') strands the
+  // campaign — due selects only 'scheduled' and nothing else clears the
+  // state. Past-lease rows return to 'scheduled'; per-recipient idempotency
+  // (bulk_campaign_recipients.status) means the resumed run only sends to
+  // recipients still marked 'pending'.
+  repo.db.prepare(
+    `UPDATE bulk_campaigns SET status = 'scheduled', last_error = 'recovered from an interrupted send', updated_at = datetime('now')
+     WHERE status = 'sending' AND datetime(updated_at) <= datetime(?)`,
+  ).run(leaseCutoffIso());
   const nowNorm = nowIso.replace("T", " ").slice(0, 19);
   const due = repo.db.prepare(
     `SELECT * FROM bulk_campaigns WHERE status = 'scheduled' AND (scheduled_for IS NULL OR replace(substr(scheduled_for, 1, 19), 'T', ' ') <= ?) ORDER BY id ASC LIMIT 20`
@@ -505,7 +627,11 @@ export async function runBulkCampaignSweep(repo: Repo, ars: ArsRepo, ctx: Pipeli
     if (camp.requires_confirmation && !camp.confirmed_by) continue;
     if (!senderDeliversFor(ctx.adapters.sender, orgId)) continue;
 
-    repo.db.prepare("UPDATE bulk_campaigns SET status = 'sending', started_at = COALESCE(started_at, datetime('now')), updated_at = datetime('now') WHERE id = ? AND status = 'scheduled'").run(camp.id);
+    // CAS claim: only the worker that actually flips scheduled→sending may
+    // run the campaign (the WHERE clause plus the changes check make two
+    // concurrent sweeps mutually exclusive rather than double-sending).
+    const claimed = repo.db.prepare("UPDATE bulk_campaigns SET status = 'sending', started_at = COALESCE(started_at, datetime('now')), updated_at = datetime('now') WHERE id = ? AND status = 'scheduled'").run(camp.id).changes;
+    if (!claimed) continue;
     const recipients = repo.db.prepare(
       `SELECT * FROM bulk_campaign_recipients WHERE campaign_id = ? AND status = 'pending' ORDER BY id LIMIT ?`
     ).all(camp.id, camp.send_limit) as Array<{ id: number; email: string; name: string; rendered_subject: string; rendered_body: string; idempotency_key: string }>;
@@ -573,6 +699,21 @@ export function runStaleMailboxMonitorSweep(repo: Repo, maxStaleMinutes = 120): 
 }
 
 export async function runJobQueueSweep(repo: Repo, ars: ArsRepo): Promise<number> {
+  // Recovery: a crash between the claim (status='running') and the final
+  // update would strand the job forever — the due query below selects only
+  // 'queued', and retryJob explicitly refuses running rows. Return
+  // past-lease claims to the queue (the claim already consumed one
+  // attempt, so a job that keeps dying still reaches dead_letter), and
+  // give up on rows whose retry budget is already spent.
+  const jobCutoff = leaseCutoffIso();
+  repo.db.prepare(
+    `UPDATE job_queue SET status = 'dead_letter', last_error = 'worker lease expired after restart; retry budget spent', updated_at = datetime('now')
+     WHERE status = 'running' AND datetime(updated_at) <= datetime(?) AND attempts >= max_attempts`,
+  ).run(jobCutoff);
+  repo.db.prepare(
+    `UPDATE job_queue SET status = 'queued', next_run_at = datetime('now'), last_error = 'worker lease expired after restart', updated_at = datetime('now')
+     WHERE status = 'running' AND datetime(updated_at) <= datetime(?)`,
+  ).run(jobCutoff);
   const nowNorm = new Date().toISOString().replace("T", " ").slice(0, 19);
   const due = repo.db.prepare(
     `SELECT * FROM job_queue WHERE status = 'queued' AND replace(substr(next_run_at, 1, 19), 'T', ' ') <= ? ORDER BY id ASC LIMIT 25`

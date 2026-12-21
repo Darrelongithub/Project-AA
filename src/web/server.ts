@@ -233,7 +233,13 @@ export function createApp(deps: WebDeps): Express {
    */
   app.use((req, res, next) => {
     const staff = req.staff;
-    if (!staff || staff.is_platform_admin === true) return next();
+    // Platform OPERATORS are exempt — the same appointment the console's own
+    // route guards accept (isPlatformOperator: the raw operator grant OR the
+    // named head-office administrator). Checking only the raw grant locked a
+    // named-head-office owner out of the console (and of /org/switch) in the
+    // surviving-session window this guard exists for, while a raw-granted
+    // colleague could investigate and restore the workspace.
+    if (!staff || isPlatformOperator(staff)) return next();
     const organizationIdForStaff = staff.organization_id;
     if (!organizationIdForStaff) return next();
     const path = req.path.toLowerCase();
@@ -1037,9 +1043,12 @@ export function createApp(deps: WebDeps): Express {
     // burn the one-time code.
     if (password.length < 8) return refuse("The new password must be at least 8 characters.");
     if (password !== confirm) return refuse("The two new passwords do not match — nothing was changed.");
-    // Atomic claim: racing redemptions can't both win.
-    const ownerId = repo.consumeResetCode(code);
-    if (ownerId === null || ownerId !== member.id) {
+    // Atomic claim, scoped to this member: racing redemptions can't both
+    // win, and a submission that pairs the code with a different (existing)
+    // username cannot burn the owner's one-time code — the member match is
+    // part of the claim, so a typo costs only this refusal (BH-04).
+    const ownerId = repo.consumeResetCode(code, member.id);
+    if (ownerId === null) {
       resetThrottle.recordFail(ip); // credential guess — count it
       return refuse(GENERIC);
     }
@@ -2396,7 +2405,12 @@ export function createApp(deps: WebDeps): Express {
     if (next.length < 8) return res.redirect(accountMsg("New password must be at least 8 characters."));
     if (next !== confirm) return res.redirect(accountMsg("New passwords did not match."));
     repo.setStaffPassword(me.id, hashPassword(next));
-    repo.audit(null, me.username, "account_password_changed", "self-service password change");
+    // End every OTHER session for this member: a password change is the
+    // remedy when a session token may be compromised, so a stolen session
+    // must not outlive it — the same rule every other credential-change
+    // path already follows. The session that made the change survives.
+    const ended = repo.purgeStaffSessions(me.id, req.sessionId);
+    repo.audit(null, me.username, "account_password_changed", `self-service password change; ${ended} other session(s) ended`);
     res.redirect(accountMsg("Password changed."));
   });
 

@@ -104,14 +104,14 @@ export function processingExhaustedSince(db: Database.Database, org: number): st
   return setting(db, org, exhaustedSinceKey);
 }
 
-/** Admission, not settlement: counts every distinct message accepted into the
- * pipeline. The unique (org, UTC month, SHA-256(org:messageId)) slot is reserved
- * in an immediate transaction; retry reuses the slot, and changed attachment
- * counts under that id remain an error. */
+/** Intake-slot reservation, not settlement: counts every distinct message
+ * accepted into the pipeline. The unique (org, UTC month, SHA-256(org:messageId))
+ * slot is reserved in an immediate transaction; retry reuses the slot, and
+ * changed attachment counts under that id remain an error. */
 export function admitProcessing(db: Database.Database, org: number, messageId: string, attachments: number, now = new Date()): void {
   const terms = configuredProcessingAllowanceTerms();
   if (!terms) return;
-  if (!messageId || !Number.isSafeInteger(attachments) || attachments < 0) throw new Error("Invalid processing admission");
+  if (!messageId || !Number.isSafeInteger(attachments) || attachments < 0) throw new Error("Invalid processing intake");
   const denial = db.transaction((): PlanLimitExceededError | null => {
     pinTerms(db, terms);
     const month = usageMonth(now);
@@ -170,12 +170,16 @@ export function processingExhaustionOutcome(db: Database.Database, org: number, 
   return db.transaction(() => {
     pinTerms(db, terms);
     const used = processingUsage(db, org, now);
-    if (used.messages < terms.monthlyMessages && used.attachments < terms.monthlyAttachments) return null;
-    const meter = used.messages >= terms.monthlyMessages ? "messages" : "attachments";
-    const reset = markProcessingExhausted(db, org, terms, used, now, meter);
-    const detail = meter === "messages"
-      ? `${used.messages} of ${terms.monthlyMessages} messages`
-      : `${used.attachments} of ${terms.monthlyAttachments} attachments`;
-    return `The monthly ${meter === "messages" ? "email-processing" : "attachment-processing"} allowance is exhausted (${detail}). Mail remains in Gmail; processing resumes automatically at ${reset}.`;
+    // ONLY the message meter may stop the whole mailbox sync: when it is
+    // full, every future message is unadmittable, so listing and fetching
+    // would be pure waste. The attachment meter is deliberately per-message
+    // (admitProcessing admits attachment-free mail past a full attachment
+    // meter, and the operator notice says messages THAT NEED ATTACHMENTS
+    // "remain in Gmail" while the rest keep processing) — gating the sync on
+    // it too froze the entire inbox until the monthly reset (BH-10). Case
+    // capacity is likewise per-message and never reaches this gate.
+    if (used.messages < terms.monthlyMessages) return null;
+    const reset = markProcessingExhausted(db, org, terms, used, now, "messages");
+    return `The monthly email-processing allowance is exhausted (${used.messages} of ${terms.monthlyMessages} messages). Mail remains in Gmail; processing resumes automatically at ${reset}.`;
   }).immediate();
 }

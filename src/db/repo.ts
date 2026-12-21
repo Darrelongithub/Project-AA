@@ -2593,24 +2593,33 @@ export class Repo {
   }
 
   /**
-   * Atomically consume a code. Returns the member id it belongs to, or null
-   * when the code is unknown, revoked, expired, or already used. The UPDATE
-   * is the single point of claim, so two racing redemptions can't both win.
+   * Atomically consume a code — scoped to the member it was issued for.
+   * Returns that member id on success, or null when the code is unknown,
+   * revoked, expired, already used, or belongs to a DIFFERENT member. The
+   * single UPDATE is the point of claim, so two racing redemptions can't
+   * both win, and a submission that pairs a valid code with the wrong
+   * (existing) username cannot burn the owner's one-time code: the member
+   * check happens inside the claim, not after it.
    */
-  consumeResetCode(code: string): number | null {
+  consumeResetCode(code: string, staffId: number): number | null {
     const trimmed = code.trim().toUpperCase();
     const now = new Date().toISOString();
     const r = this.db
-      .prepare("UPDATE password_reset_codes SET used_at = ? WHERE code = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
-      .run(now, trimmed, now);
+      .prepare("UPDATE password_reset_codes SET used_at = ? WHERE code = ? AND staff_id = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
+      .run(now, trimmed, staffId, now);
     if (Number(r.changes) === 0) return null;
-    const row = this.db.prepare("SELECT staff_id FROM password_reset_codes WHERE code = ?").get(trimmed) as { staff_id: number };
-    return row.staff_id;
+    return staffId;
   }
 
   /** End every live session of a member (always run after their password changes). */
-  purgeStaffSessions(staffId: number): number {
-    const r = this.db.prepare("DELETE FROM sessions WHERE staff_id = ?").run(staffId);
+  /** End a member's sessions. `exceptToken` keeps one session alive — used by
+   *  the self-service password change, which must end every OTHER session
+   *  (a password change is the remedy when a token may be compromised)
+   *  without logging out the member who just made the change. */
+  purgeStaffSessions(staffId: number, exceptToken?: string): number {
+    const r = exceptToken
+      ? this.db.prepare("DELETE FROM sessions WHERE staff_id = ? AND token <> ?").run(staffId, exceptToken)
+      : this.db.prepare("DELETE FROM sessions WHERE staff_id = ?").run(staffId);
     return Number(r.changes);
   }
 

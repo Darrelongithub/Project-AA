@@ -67,6 +67,10 @@ export interface ScheduledEmailRow {
   last_error: string;
   sent_at: string | null;
   provider_message_id: string | null;
+  /** Stable occurrence identity for idempotency keys; set on claim, cleared when the occurrence resolves. */
+  attempt_anchor: string | null;
+  /** JSON subset of to_addresses still owed after a partial failure. */
+  retry_recipients: string | null;
   idempotency_key: string;
   created_at: string;
   updated_at: string;
@@ -573,7 +577,8 @@ export class ArsRepo {
       UPDATE scheduled_emails SET
         to_addresses = ?, cc_addresses = ?, subject = ?, body = ?, timezone = ?,
         scheduled_for = ?, next_run_at = ?, recurrence = ?, recurrence_interval = ?,
-        recurrence_end_at = ?, status = ?, last_error = '', updated_at = datetime('now')
+        recurrence_end_at = ?, status = ?, last_error = '',
+        attempt_anchor = NULL, retry_recipients = NULL, updated_at = datetime('now')
       WHERE organization_id = ? AND id = ? AND status IN ('draft','pending','failed')
     `).run(
       input.to_addresses.trim(), (input.cc_addresses ?? "").trim(), input.subject.trim(), input.body,
@@ -606,9 +611,20 @@ export class ArsRepo {
   }
 
   claimScheduledEmail(id: number, expectedNextRunAt: string): boolean {
-    return this.db.prepare(
-      `UPDATE scheduled_emails SET status = 'sending', attempts = attempts + 1, updated_at = datetime('now') WHERE id = ? AND status = 'pending' AND next_run_at = ?`
-    ).run(id, expectedNextRunAt).changes > 0;
+    const info = this.db.prepare(
+      `UPDATE scheduled_emails SET status = 'sending', attempts = attempts + 1, updated_at = datetime('now'), attempt_anchor = COALESCE(attempt_anchor, ?) WHERE id = ? AND status = 'pending' AND next_run_at = ?`
+    ).run(expectedNextRunAt, id, expectedNextRunAt);
+    if (info.changes === 0) return false;
+    // The claim was granted only if the row's scheduled time is still in the
+    // past; if the world moved past it (clock skew, a concurrent reschedule),
+    // back out of 'sending' so the row is not stranded waiting for a lease
+    // recovery that would only re-claim an impossible time.
+    const row = this.db.prepare("SELECT next_run_at FROM scheduled_emails WHERE id = ?").get(id) as { next_run_at: string | null } | undefined;
+    if (row?.next_run_at && row.next_run_at > new Date().toISOString()) {
+      this.db.prepare("UPDATE scheduled_emails SET status = 'pending', attempts = attempts - 1, updated_at = datetime('now') WHERE id = ? AND status = 'sending'").run(id);
+      return false;
+    }
+    return true;
   }
 
   logScheduledEmail(organizationId: number, scheduledEmailId: number, status: "sent" | "failed" | "skipped" | "cancelled", recipients: string, providerMessageId: string | null, error: string): void {

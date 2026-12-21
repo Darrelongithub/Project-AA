@@ -151,6 +151,57 @@ describe("owner-approved processing allowance (synthetic/stubbed; no live Gmail 
     repo.db.close();
   });
 
+  it("BH-10: a full ATTACHMENT allowance keeps processing mail without attachments — only the message cap stops the sync", async () => {
+    configureTerms(3, 1); // 3 messages/month, 1 attachment/month
+    const repo = freshRepo({ name: "Synthetic attachment-exhaustion org" });
+    const org = repo.onlyOrganizationId()!;
+    repo.saveMailConnection(org, { address: "att@example.test", clientId: "synthetic-client", clientSecret: "synthetic-secret", refreshToken: "synthetic-refresh", lifecycleState: "connected" });
+    enablePaidPeriod(repo, org);
+    const now = new Date("2026-11-10T12:00:00.000Z");
+    // Fill the ATTACHMENT meter (its only slot); the message meter still has
+    // 2 of 3 slots open.
+    admitProcessing(repo.db, org, "big-attachment", 1, now);
+    expect(processingUsage(repo.db, org, now)).toEqual({ messages: 1, attachments: 1 });
+
+    const plain = inbound("plain-mail", org);
+    const withAttachment: IncomingEmail = {
+      ...inbound("with-attachment", org),
+      attachments: [{ filename: "form.pdf", mimeType: "application/pdf", content: Buffer.from("synthetic") }],
+    };
+    const calls = { list: 0, fetch: 0 };
+    const fakeGmail = {
+      watchTarget: () => "synthetic mailbox",
+      listRecentMessageIds: async () => { calls.list++; return [plain.id, withAttachment.id]; },
+      fetchEmail: async (id: string) => { calls.fetch++; return id === plain.id ? plain : withAttachment; },
+    } as unknown as GmailClient;
+    const deps = { repo, ctx: ctxFor(repo), clientFactory: () => fakeGmail };
+    const pass = await syncOrganizationMailbox(deps, org, { now });
+
+    // The sync must run: the operator's own 100% notice promises "messages
+    // that need attachments remain in Gmail" while the rest keep processing,
+    // and admitProcessing's arithmetic deliberately admits attachment-free
+    // mail past a full attachment meter (0 > remaining is false). Pre-fix the
+    // pre-sync gate aborted the WHOLE mailbox on either meter, so no message
+    // was listed, fetched or admitted until the monthly reset.
+    expect(pass.error).toBeNull();
+    expect(pass.outcome ?? null).toBeNull();
+    expect(pass.processed).toBe(1);
+    expect(calls.list).toBe(1);
+    expect(repo.isProcessed(plain.id, org)).toBe(true);
+
+    // The attachment-bearing neighbour is denied PER MESSAGE — retryable,
+    // never dead-lettered, exactly the designed attachment-cap behavior.
+    expect(repo.isProcessed(withAttachment.id, org)).toBe(false);
+    expect(repo.isDeadLetter(withAttachment.id, org)).toBe(false);
+    expect(processingUsage(repo.db, org, now)).toEqual({ messages: 2, attachments: 1 });
+
+    // The operator still learns the attachment meter is full.
+    const notices = repo.db.prepare("SELECT message FROM notifications WHERE organization_id=? AND kind='billing_allowance'")
+      .all(org) as Array<{ message: string }>;
+    expect(notices.some(({ message }) => message.includes("attachment allowance is exhausted"))).toBe(true);
+    repo.db.close();
+  });
+
   it("retries legacy allowance dead letters but keeps actual poison mail parked", () => {
     const repo = freshRepo({ name: "Synthetic dead-letter distinction" });
     const org = repo.onlyOrganizationId()!;
