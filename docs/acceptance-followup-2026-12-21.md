@@ -19,6 +19,7 @@ Source inspection found synthetic/disposable DB tests already targeting:
 - Result: 23 test failures and 27 skipped; all failures trace to missing `better-sqlite3` native binding, so no behavioral pass/fail conclusion is available for these tests.
 - `npm rebuild better-sqlite3 --nodedir=/usr` was also attempted. The sandbox has no Node headers (`/usr/include/node/node.h` absent); system `node-gyp` fallback failed due missing `/usr/common.gypi`. Normal prebuild retrieval failed certificate verification; fetching Node headers failed due network `ECONNRESET`.
 - No code changes were needed or made from the failed test run. Continue DB acceptance when a permitted matching native build toolchain is available. Do not modify or point tests at staging.
+- PR #79 CI later produced two runs for the **same head SHA** `4e6e30027ea4b96a3dd3b2c19ea7a2bf0e35c123`: push run `50871449581` completed **success**, while pull-request run `50871464993` failed at the generic `Tests` step. GitHub check annotations expose only `Process completed with exit code 1`, not the test failure details; downloading logs failed with EOF. This split result indicates the failure was not reproducible in the same-commit push run, but does not identify or prove a particular test as flaky. Retest the updated PR head and inspect logs if it fails again; do not call the failure fixed based solely on the successful duplicate run.
 
 ### Acceptance still required
 
