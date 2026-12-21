@@ -51,11 +51,25 @@ export interface RasterOptions {
   maxPixelsPerPage?: number;
   /** Overall render time budget in ms. */
   timeoutMs?: number;
+  /**
+   * Render ONLY these 1-based pages (mixed text/scanned PDFs: the text
+   * layer already covered the rest). Out-of-range pages are ignored;
+   * `maxPages` still caps how many of them are attempted.
+   */
+  onlyPages?: number[];
 }
+
+/** Small-format pages (receipts, cards) render tiny at the default scale and
+ *  OCR badly. When the caller did not pick a scale explicitly, upscale such
+ *  pages toward this smaller-dimension floor — still inside the per-page
+ *  pixel cap, so worst-case memory is unchanged. Standard A4 at the default
+ *  scale already clears the floor and is left untouched. */
+export const RASTER_MIN_DIM_PX = 1200;
+export const RASTER_MAX_UPSCALE = 4;
 
 export const MAX_IMAGE_INPUT_PIXELS = 16_000_000;
 
-export const RASTER_DEFAULTS: Required<RasterOptions> = {
+export const RASTER_DEFAULTS: Required<Omit<RasterOptions, "onlyPages">> = {
   maxPages: envInt(process.env.RASTER_MAX_PAGES, 10),
   scale: envNum(process.env.RASTER_SCALE, 2.2),
   maxPixelsPerPage: envInt(process.env.RASTER_MAX_PIXELS, 4000 * 4000),
@@ -104,9 +118,12 @@ export async function rasterizePdf(
   const { doc, close } = await openPdfDocument(new Uint8Array(buf), "render", { canvasFactory }, openBudget);
 
   try {
-    const count = Math.min(doc.numPages, o.maxPages);
-    report.overCap += Math.max(0, doc.numPages - count);
-    for (let p = 1; p <= count; p++) {
+    const candidates = o.onlyPages
+      ? [...new Set(o.onlyPages)].filter((p) => p >= 1 && p <= doc.numPages).sort((a, b) => a - b)
+      : Array.from({ length: doc.numPages }, (_, i) => i + 1);
+    const attempted = candidates.slice(0, o.maxPages);
+    report.overCap += candidates.length - attempted.length;
+    for (const p of attempted) {
       const remaining = o.timeoutMs - (Date.now() - started);
       if (remaining <= 0) {
         report.timedOut = true;
@@ -117,15 +134,35 @@ export async function rasterizePdf(
         await promiseWithTimeout((async () => {
           const page = await doc.getPage(p);
           try {
-            let viewport = page.getViewport({ scale: o.scale });
+            // Explicit page rotation: pdf.js defaults to `page.rotate`
+            // today, but correct sideways-scan rendering must not depend on
+            // a library default surviving an upgrade.
+            let viewport = page.getViewport({ scale: o.scale, rotation: page.rotate });
             // Guard against absurd page sizes (a hostile PDF can claim 100000×…).
             while (viewport.width * viewport.height > o.maxPixelsPerPage && viewport.scale > 0.5) {
-              viewport = page.getViewport({ scale: viewport.scale * 0.8 });
+              viewport = page.getViewport({ scale: viewport.scale * 0.8, rotation: page.rotate });
             }
             if (viewport.width * viewport.height > o.maxPixelsPerPage) {
               report.skipped++;
               log(`rasterize: page ${p} skipped — still ${Math.round(viewport.width * viewport.height / 1e6)}MP at minimum scale`, "warn");
               return;
+            }
+            // Small-format pages: upscale toward the OCR-friendly minimum
+            // dimension, bounded by the same pixel cap and scale ceiling.
+            // Only when the caller left the scale to defaults — an explicit
+            // scale (e.g. Cloud Vision's) is honoured exactly.
+            if (opts.scale === undefined) {
+              while (
+                Math.min(viewport.width, viewport.height) < RASTER_MIN_DIM_PX
+                && viewport.scale < RASTER_MAX_UPSCALE
+              ) {
+                const next = page.getViewport({
+                  scale: Math.min(RASTER_MAX_UPSCALE, viewport.scale * 1.25),
+                  rotation: page.rotate,
+                });
+                if (next.width * next.height > o.maxPixelsPerPage) break;
+                viewport = next;
+              }
             }
 
             const { canvas, context } = canvasFactory.create(
