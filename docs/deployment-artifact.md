@@ -39,6 +39,14 @@ document wins (see §9 errata).
 > Note (2026-12-21): the untracked workspace copy of this tarball was lost in an
 > Arena sandbox reset. The checksum above remains its identity; rebuild it with
 > the §5 commands if needed, or supersede it with the §3 CI artifact.
+>
+> **Rejected artifact (2026-12-22):** the first owner-run CI artifact — produced
+> by the pre-fix workflow — is **rejected for standalone offline OCR**: it omits
+> `tessdata/eng.traineddata.gz`, which `src/extraction/ocr.ts` at the pin loads
+> from `<process.cwd()>/tessdata` (downloading it at runtime if absent). Retain
+> it only as superseded evidence; do not deploy it standalone. The fixed
+> workflow (§3) ships verified language data and must be re-run for a new
+> artifact/checksum.
 
 Inside: `dist/` (compiled output incl. `src/extraction/pdfjs-esm.mjs`; fonts are
 base64-inlined in `dist/src/web/fonts.js`), `package.json`, `package-lock.json`,
@@ -52,7 +60,15 @@ The packaging workflow builds the genuine article — disposable **GitHub-hosted
 `ubuntu-24.04` x64, Node 22.24.0, plain `npm ci` from the lockfile** (install
 scripts run, so every native module is downloaded/built for Ubuntu/glibc on the
 runner), then typecheck → full tests → build → forbidden-file scans → native
-smoke → manifest + tarball + checksum, uploaded as a run artifact.
+smoke → manifest + tarball + checksum, uploaded as a run artifact. It also
+fetches and verifies the English language data (`@tesseract.js-data/eng@1.0.0`,
+`4.0.0_best_int/eng.traineddata.gz`, sha256 `45b4cb34…`, 2,952,873 bytes; MIT
+package / Apache-2.0 upstream) into `tessdata/` at the artifact root, and runs a
+hard-gate OCR smoke — a synthetic “INVOICE 12345” PNG through the packaged
+`ocrImage` with external network blocked (`unshare -rn`, Node-preload fallback)
+— failing the whole packaging job if the data is absent/mismatched or OCR
+fails. Re-running produces the **new** CI artifact/checksum that supersedes the
+rejected pre-fix one (§2 note).
 
 The agent token was denied dispatch (HTTP 403 `workflow_dispatch`, re-confirmed
 2026-12-21). This workflow is added to `main` by its own small PR (workflow +
@@ -149,7 +165,10 @@ sha256sum project-aa-b497e0c-ubuntu24.04-node22.24.0.tar.gz
 
 The CI workflow (§3) differs in exactly one respect: plain `npm ci` /
 `npm ci --omit=dev` **with** scripts, on a real Ubuntu 24.04 runner — no
-`--ignore-scripts`, no manual node-gyp step.
+`--ignore-scripts`, no manual node-gyp step. (Its tessdata step is:
+`npm pack @tesseract.js-data/eng@1.0.0` → verify tarball sha512 integrity →
+copy `package/4.0.0_best_int/eng.traineddata.gz` to `tessdata/` → sha256 +
+size + `gzip -t` hard gates → offline OCR smoke.)
 
 ## 6. Compatibility verdicts (from the artifact as built)
 
@@ -158,7 +177,7 @@ The CI workflow (§3) differs in exactly one respect: plain `npm ci` /
 | better-sqlite3 | compiled here, linux-x64, ABI 127 | ≤ GLIBC_2.34 (scanned) | loads on Ubuntu 24.04 (glibc 2.39); **verify by require — failure = reject, never rebuild on-VM** |
 | sharp | upstream linux-x64 prebuild | ≤ GLIBC_2.17 | no compile needed |
 | @napi-rs/canvas | upstream linux-x64-gnu prebuild | ≤ GLIBC_2.16 | no compile needed |
-| tesseract.js | WASM core (`tesseract.js-core`) | none (platform-neutral) | no system OCR binary |
+| tesseract.js + English data | WASM core 5.1.1 **plus shipped `tessdata/eng.traineddata.gz`** (`4.0.0_best_int`, 2,952,873 B, sha256 `45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91`; decompressed 5,199,098 B sha256 `5dc5d8d6…d747` — byte-identical payload to the file tracked on `main` since PR #78) | source `@tesseract.js-data/eng@1.0.0` (npm, sha512-verified), licence MIT (package) / Apache-2.0 (upstream traineddata) | **mandatory, offline**: `ocr.ts` loads `<cwd>/tessdata` — run the server from the artifact root; absence triggers a runtime download (gates fail packaging without it) |
 | canvas (node-canvas) | source only, **native binding absent** | — | **not imported by the server** (only `test/troubleshooter.ts`); leave unbuilt |
 
 No Fedora/Windows native modules are in the artifact; everything is linux-x64.
@@ -194,9 +213,12 @@ ldd --version | head -1   # glibc >= 2.34 (Ubuntu 24.04 = 2.39)
 
 ### 8.2 Target-native smoke (gate 1)
 
-Extract into a **new directory separate from the production install**, then:
+Extract into a **new directory separate from the production install**, then
+first confirm the shipped language data (absent ⇒ reject, §2 note):
 
 ```bash
+test -s tessdata/eng.traineddata.gz
+echo "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91  tessdata/eng.traineddata.gz" | sha256sum -c -
 node -e "
 (async () => {
   const D = require('better-sqlite3'); const db = new D(':memory:');
