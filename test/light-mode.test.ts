@@ -9,8 +9,9 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(path.join(__dirname, "..", "src", "web", "views.ts"), "utf8");
-const css = source.match(/const CSS = `([\s\S]*?)`;/)?.[1] ?? "";
+// The stylesheet moved into design.ts (single authoritative stylesheet).
+const source = readFileSync(path.join(__dirname, "..", "src", "web", "design.ts"), "utf8");
+const css = source.match(/export const DESIGN_CSS = `([\s\S]*?)`;/)?.[1] ?? "";
 
 describe("dashboard theme coverage", () => {
   it("no hard near-black inset shadows remain in the design system", () => {
@@ -40,16 +41,16 @@ describe("dashboard theme coverage", () => {
   });
 
   it("provides visible keyboard focus and generous control targets", () => {
-    expect(css).toContain(".skip-link:focus { top: 12px; color: #fff; }");
+    expect(css).toContain(".skip-link:focus { top: 12px; color: var(--on); }");
     expect(css).toMatch(/outline:\s*2px solid var\(--plum-mid\)/);
     expect(css).toMatch(/\.iconbtn\s*\{[^}]*min-width:\s*44px[^}]*min-height:\s*44px/);
     expect(css).toMatch(/\.btn\s*\{[^}]*min-height:\s*44px/);
     expect(css).toMatch(/input:not\(\[type="checkbox"\]\)[^}]*min-height:\s*44px/);
   });
 
-  it("keeps the Manrope display and body font stack", () => {
+  it("keeps the Geist display and body font stack", () => {
     expect(css).not.toMatch(/font-family:\s*"Instrument Serif"/);
-    expect(css).toMatch(/--font-display:\s*"Manrope"/);
-    expect(css).toMatch(/--font-body:\s*"Manrope"/);
+    expect(css).toMatch(/--font-display:\s*"Geist"/);
+    expect(css).toMatch(/--font-body:\s*"Geist"/);
   });
 });

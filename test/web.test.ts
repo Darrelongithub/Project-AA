@@ -294,7 +294,7 @@ describe("web console", () => {
     expect(home).not.toContain('id="splash"');
     expect(home).toContain('<a class="skip-link" href="#main-content">Skip to main content</a>');
     expect(home).toContain('<main id="main-content"');
-    expect(home).toContain('class="sitehead sidebar"');
+    expect(home).toContain('class="arsheader"'); // reference floating top bar
     expect(home).toContain('class="overview-header"');
     expect(home).toContain('class="card overview-counts"');
     expect(home).toContain('class="automation-summary"');
@@ -304,15 +304,15 @@ describe("web console", () => {
     expect(home).toContain("Example Service Cooperative");
     expect(home).toContain("CASE OPERATIONS WORKSPACE"); // shell descriptor
     expect(home).toContain('data-theme="light"');
-    // The bundled type system is Manrope throughout: the redesign dropped the
-    // second display face, so both the interface and the display stack resolve
-    // to the self-hosted Manrope and no Instrument Serif is served any more.
-    expect(home).toContain("/assets/fonts/manrope.woff2");
+    // The bundled type system is Geist throughout (the reference's face): both
+    // the interface and the display stack resolve to self-hosted Geist, and no
+    // Instrument Serif is served any more.
+    expect(home).toContain("/assets/fonts/geist.woff2");
     expect(home).toContain('--display: var(--font-display)');
     expect(home).toContain("Project ARS");
     expect(home).toContain("M13.2 36 24 12l10.8 24"); // supplied ARS mark
     expect(home).not.toContain("Instrument Serif");
-    const font = await fetch(`${base}/assets/fonts/manrope.woff2`);
+    const font = await fetch(`${base}/assets/fonts/geist.woff2`);
     expect(font.status).toBe(200);
     expect(font.headers.get("content-type")).toBe("font/woff2");
 

@@ -55,6 +55,7 @@
     "tesseract.js": "^5.1.1"
   },
   "devDependencies": {
+    "@sparticuz/chromium": "^158.0.1",
     "@types/better-sqlite3": "^7.6.11",
     "@types/express": "^4.17.25",
     "@types/node": "^20.14.0",

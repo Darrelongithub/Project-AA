@@ -209,7 +209,10 @@ describe("staff UI rendering audit", () => {
       expect(officer).not.toContain('href="/settings/gmail/connect"');
       expect(officer).toContain(`<a class="case-link" href="/case/${item.id}"`);
       const admin = await html(f, "/cases");
-      expect(admin).toContain('href="/config?tab=case-types"');
+      // The register's own sidebar folded into the shared top bar, where the
+      // admin-only Configuration entry links to /config (the case-types tab
+      // remains the config page's own navigation).
+      expect(admin).toContain('href="/config"');
       expect(admin).toContain('href="/export/applicants.csv"');
       expect(admin).toContain(`<a class="case-link" href="/case/${item.id}"`);
       expect(await html(f, "/account", f.officer)).not.toContain("Your your");

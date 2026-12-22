@@ -2209,10 +2209,7 @@ export function createApp(deps: WebDeps): Express {
    */
   app.get("/cases", requireLogin, (req, res) => {
     const ctx = c(req);
-    res.send(registerPage({
-      repo, user: ctx.user, institution: ctx.institution, csrf: ctx.csrf, theme: ctx.theme, mode: ctx.mode,
-      mailDelivers: ctx.mailDelivers, gmailConfigured: ctx.gmailConfigured,
-    }, {
+    res.send(registerPage(ctx, {
       stage: req.query.stage ? String(req.query.stage) : undefined,
       q: req.query.q ? String(req.query.q) : undefined,
       assess: req.query.assess ? String(req.query.assess) : undefined,
