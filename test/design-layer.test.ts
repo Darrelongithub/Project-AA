@@ -37,19 +37,22 @@ function loggedInLayout(extra: Partial<Parameters<typeof layout>[0]> = {}, role:
 }
 
 describe("desktop design layer", () => {
-  it("loads design CSS after base CSS and before organization brand overrides", () => {
+  it("loads the single design stylesheet before organization brand overrides", () => {
     const html = loggedInLayout({
       brand: { primary: "#123456", accent: "#654321" },
     });
     const styleBlocks = Array.from(html.matchAll(/<style>([\s\S]*?)<\/style>/g), (match) => match[1]);
     expect(styleBlocks).toHaveLength(2);
     const css = styleBlocks[0];
-    const baseBrandDefinition = css.indexOf(".sitehead::before");
+    // The base and design layers now live in one stylesheet: it must carry the
+    // reference appearance modes and the migrated component fixes.
+    const modeDefinition = css.indexOf('[data-mode="obsidian"]');
     const designDefinition = css.indexOf("tr.case-row");
     const brandVariableDefinition = styleBlocks[1].indexOf(":root{--plum:");
     const brandLightDefinition = styleBlocks[1].indexOf('[data-theme="light"]{--plum:');
-    expect(baseBrandDefinition).toBeGreaterThanOrEqual(0);
-    expect(designDefinition).toBeGreaterThan(baseBrandDefinition);
+    expect(modeDefinition).toBeGreaterThanOrEqual(0);
+    expect(designDefinition).toBeGreaterThanOrEqual(0);
+    expect(css.indexOf(":root{--plum:")).toBe(-1);
     expect(brandVariableDefinition).toBeGreaterThanOrEqual(0);
     expect(brandLightDefinition).toBeGreaterThanOrEqual(0);
     // The brand overrides are in a later <style> block, so equal-specificity
@@ -76,8 +79,6 @@ describe("desktop design layer", () => {
     expect(DESIGN_CSS).toContain(".card { overflow-x: auto; }");
     expect(DESIGN_CSS).toContain(".card.nopad { overflow: hidden; }");
     expect(DESIGN_CSS).toContain(".case-ref { white-space: nowrap;");
-    expect(DESIGN_CSS).toContain(".sidebar .head-nav { flex: 1 1 auto; min-height: 0; overflow-y: auto;");
-    expect(DESIGN_CSS).toContain(".sidebar-footer { flex: none;");
   });
 
   it("does not remove nav descriptions from the DOM when only their visual display is removed", () => {
@@ -94,11 +95,14 @@ describe("desktop design layer", () => {
     expect(html).toContain('title="Your profile and access"');
   });
 
-  it("uses sentence-case workspace eyebrow while preserving the brand descriptor", () => {
+  it("uses sentence-case shell labels while preserving the brand descriptor", () => {
     const html = loggedInLayout();
-    expect(html).toContain('Workspace</span><span class="workspace-caption">Private operations</span>');
+    // The old all-caps workspace eyebrow is gone with the sidebar shell; the
+    // floating header keeps the brand descriptor and sentence-case nav labels.
     expect(html).toContain("<small>CASE OPERATIONS WORKSPACE</small>");
+    expect(html).toContain('<span class="nav-label">Overview</span>');
     expect(html).not.toContain("<i>/</i> WORKSPACE</span>");
+    expect(html).not.toContain(">WORKSPACE</span>");
   });
 
   it("moves organization switcher layout from inline style to the design layer", () => {
@@ -111,7 +115,7 @@ describe("desktop design layer", () => {
     expect(html).toContain('<form method="post" action="/org/switch" class="org-switcher" id="org-switcher">');
     expect(html).not.toContain('id="org-switcher" style="margin:0 0 10px"');
     expect(html).toContain('<label for="org-switch-select" class="small muted" style="display:block;margin-bottom:4px">Organization</label>');
-    expect(DESIGN_CSS).toContain(".sidebar-footer .org-switcher, .sidebar-footer .org-current { grid-column: 1 / -1; margin: 0 0 8px !important; }");
+    expect(DESIGN_CSS).toContain(".org-switcher { display: flex; gap: 5px; align-items: center; }");
 
     const officerHtml = loggedInLayout();
     expect(officerHtml).toContain('<div class="small muted org-current">Example Organization</div>');
@@ -124,7 +128,7 @@ describe("desktop design layer", () => {
     expect(html).toContain("pageshow");
     expect(html).toContain("6000");
     expect(DESIGN_JS).toContain("document.addEventListener('submit'");
-    expect(DESIGN_JS).toContain("b.closest('.sidebar')");
+    expect(DESIGN_JS).toContain("b.closest('.iconbtn')");
     expect(DESIGN_JS).toContain("window.addEventListener('pageshow'");
   });
 

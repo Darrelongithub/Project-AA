@@ -1,30 +1,21 @@
 /**
  * The Register screen — a faithful implementation of the supplied
- * `register-redesign.html` reference, wired to the real database.
- *
- * Everything visible comes from the repository: the counts in the stage rail,
- * the owners, the assessment letter, the checklist fill and the readability
- * score. Filters and paging are server-side query parameters so the browser's
- * back button, refresh and deep links all behave the way an operator expects.
+ * `register-redesign.html` reference, wired to the real database, on the
+ * shared console shell: `head()` wraps it in the floating top bar, mode dots,
+ * search/palette and footer every other page uses. Everything visible comes
+ * from the repository — the counts in the stage rail, the owners, the
+ * assessment letter, the checklist fill and the readability score. Filters
+ * and paging stay server-side query parameters so the browser's back button,
+ * refresh and deep links all behave the way an operator expects. The page's
+ * own components render inside a `.regapp` scope with an inline <style>, the
+ * same pattern `/platform` uses.
  */
-import type { Repo } from "../db/repo";
-import type { ApplicantRow, CaseType, StaffUser } from "../types";
+import type { ApplicantRow, CaseType } from "../types";
 import { LIFECYCLE_LABELS, LIFECYCLE_ORDER } from "../types";
 import { organizationName } from "../branding";
 import { REGISTER_CSS } from "./register-css";
-import { crest, esc, modeForTheme, type Mode } from "./views";
-
-export interface RegisterCtx {
-  repo: Repo;
-  user: StaffUser;
-  institution: string;
-  csrf: string;
-  theme?: "light" | "dark";
-  mode?: Mode;
-  /** Does this installation actually deliver mail, or only record drafts? */
-  mailDelivers?: boolean;
-  gmailConfigured?: boolean;
-}
+import { esc } from "./views";
+import { head, type Ctx } from "./pages";
 
 export interface RegisterQuery {
   stage?: string;
@@ -115,74 +106,14 @@ function stamp(opened: string): string {
   return `${day} ${month} ${time}`;
 }
 
-/** Icons copied from the reference so the sidebar reads identically. */
+/** Icons from the reference: page chrome lives in the shared shell now. */
 const ICONS = {
-  desk: `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`,
-  register: `<svg viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>`,
-  mail: `<svg viewBox="0 0 24 24"><path d="M3 13l3-8h12l3 8v6H3z"/><path d="M3 13h5l1 2h6l1-2h5"/></svg>`,
-  outbox: `<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>`,
-  caseTypes: `<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h7"/></svg>`,
-  checklists: `<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="m8 12 3 3 5-6"/></svg>`,
-  rules: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>`,
-  templates: `<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/></svg>`,
-  people: `<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.4-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.6.8 2.6 2.6 3 5.2"/></svg>`,
-  audit: `<svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg>`,
-  settings: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3.9a7 7 0 0 0-2-1.2L14 3h-4l-.6 2.6a7 7 0 0 0-2 1.2l-2.3-.9-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-.9a7 7 0 0 0 2 1.2L10 21h4l.6-2.6a7 7 0 0 0 2-1.2l2.3.9 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg>`,
-  search: `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4-4"/></svg>`,
-  bell: `<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>`,
   warn: `<svg viewBox="0 0 24 24"><path d="M12 4 2.5 20h19z"/><path d="M12 10v4M12 17v.5"/></svg>`,
+  search: `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4-4"/></svg>`,
   download: `<svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>`,
   plus: `<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>`,
   chevron: `<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>`,
-  signout: `<svg viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></svg>`,
 };
-
-function sidebar(c: RegisterCtx, active: "desk" | "register", counts: {
-  overdue: number; total: number; mail: number; outbox: number;
-}): string {
-  const name = c.user.display_name;
-  const role = c.user.role === "admin" ? "Administrator" : "Case officer";
-  const isAdmin = c.user.role === "admin";
-  const currentMode = modeForTheme(c.theme ?? "light", c.mode);
-  const modeDots = `<span class="mode-dots" role="group" aria-label="Appearance">${([
-    { mode: "obsidian" as Mode, label: "Obsidian", bg: "linear-gradient(135deg,#43435c,#0f0f17)" },
-    { mode: "ember" as Mode, label: "Ember", bg: "linear-gradient(135deg,#ff8a4c,#3a1c0d)" },
-    { mode: "paper" as Mode, label: "Paper", bg: "linear-gradient(135deg,#ffffff,#dfe3ea)" },
-  ]).map((d) => `<form method="post" action="/theme"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><input type="hidden" name="theme" value="${d.mode}"><button class="mode-dot${d.mode === currentMode ? " on" : ""}" type="submit" data-set-mode="${d.mode}" aria-pressed="${d.mode === currentMode}" aria-label="${d.label} appearance" title="${d.label} appearance" style="background:${d.bg}"></button></form>`).join("")}</span>`;
-  return `
-<aside class="side">
-  <div class="brand">${crest(34)}<div><b>Project ARS</b><span>Case operations</span></div></div>
-  <nav class="nav">
-    <h6>Work</h6>
-    <a href="/">${ICONS.desk}The desk${counts.overdue ? `<span class="n alert">${counts.overdue}</span>` : ""}</a>
-    <a href="/cases" class="${active === "register" ? "on" : ""}"${active === "register" ? ' aria-current="page"' : ""}>${ICONS.register}Register<span class="n">${counts.total}</span></a>
-    <a href="/mail">${ICONS.mail}Correspondence<span class="n">${counts.mail}</span></a>
-    <a href="/compose">${ICONS.outbox}Outbox<span class="n">${counts.outbox}</span></a>
-  </nav>
-  ${isAdmin ? `<nav class="nav">
-    <h6>Configuration</h6>
-    <a href="/config?tab=case-types">${ICONS.caseTypes}Case types</a>
-    <a href="/config?tab=requirements">${ICONS.checklists}Checklists</a>
-    <a href="/config?tab=rules">${ICONS.rules}Rules</a>
-    <a href="/config?tab=replies">${ICONS.templates}Templates</a>
-  </nav>` : ""}
-  ${isAdmin ? `<nav class="nav">
-    <h6>Institution</h6>
-    <a href="/staff">${ICONS.people}People &amp; access</a>
-    <a href="/admin/security">${ICONS.audit}Audit trail</a>
-    <a href="/settings">${ICONS.settings}Settings</a>
-  </nav>` : ""}
-  <div class="user">
-    <div class="av">${esc(initials(name))}</div>
-    <div><b>${esc(name)}</b><span>${esc(role)}</span></div>
-    ${modeDots}
-    <form method="post" action="/logout" style="margin:0">
-      <input type="hidden" name="_csrf" value="${esc(c.csrf)}">
-      <button class="iconbtn" aria-label="Sign out" title="Sign out">${ICONS.signout}</button>
-    </form>
-  </div>
-</aside>`;
-}
 
 /** The stage rail + all-cases + overdue chips. Each is a real filter link. */
 function pipeline(total: number, active: string, lateHref: string, lateOn: boolean): string {
@@ -204,7 +135,7 @@ function pipeline(total: number, active: string, lateHref: string, lateOn: boole
 </div>`;
 }
 
-export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
+export function registerPage(c: Ctx, query: RegisterQuery): string {
   const { repo } = c;
   const realm = c.user.demo;
   const scope = repo.caseScopeFor(c.user);
@@ -213,7 +144,6 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
 
   const stageCounts = repo.stageCounts(realm, scope);
   const queued = repo.queuedDraftStats(realm, scope);
-  const unread = repo.unreadCount(c.user.id, realm, scope);
   const caseTypes = repo.listCaseTypes(c.user.organization_id ?? 1);
   const messagesReceived = repo.inboundMessageCount(realm, scope);
 
@@ -395,29 +325,14 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
 
   const body = `
 <div class="regapp">
-  <div class="app">
-    ${sidebar(c, "register", {
-      overdue: lateCount,
-      total: stageCounts.total,
-      mail: messagesReceived,
-      outbox: queued.total,
-    })}
-
-    <main class="main">
-      <header class="top">
-        <div class="crumb">${esc(org)} / <b>Register</b></div>
-        <button class="search" id="searchbtn" type="button">${ICONS.search}Search cases, people, references<kbd>⌘K</kbd></button>
-        <button class="iconbtn" id="notifbtn" aria-label="Notifications" style="margin-left:0">${ICONS.bell}${unread ? '<span class="pip" style="position:absolute;width:6px;height:6px;border-radius:50%;background:#D0453A;margin:-10px 0 0 10px"></span>' : ""}</button>
-      </header>
-
-      ${banner}
+  ${banner}
 
       <div class="wrap">
         <div class="head">
           <div>
             <div class="eyebrow"><i></i>Every case, one line</div>
             <h1>Register</h1>
-            <p>${stageCounts.total} case${stageCounts.total === 1 ? "" : "s"} · every case on one line, ordered by what needs you first.</p>
+            <p>${stageCounts.total} case${stageCounts.total === 1 ? "" : "s"} · every case on one line, ordered by what needs you first · ${messagesReceived} messages received · ${queued.total} drafts in the outbox.</p>
           </div>
           <div class="actions">
             ${c.user.role === "admin" ? `<a class="btn" href="/export/applicants.csv">${ICONS.download}Export CSV</a>
@@ -432,7 +347,7 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
             ${stage !== "all" ? `<input type="hidden" name="stage" value="${esc(stage)}">` : ""}
             ${lateOnly ? `<input type="hidden" name="owner" value="late">` : ""}
             <label class="field grow">${ICONS.search}
-              <input id="q" name="q" value="${esc(q)}" placeholder="Filter by name, reference or email" autocomplete="off">
+              <input id="reg-q" name="q" value="${esc(q)}" placeholder="Filter by name, reference or email" autocomplete="off">
             </label>
             <select class="field" name="caseType" aria-label="Case type" onchange="this.form.submit()">
               <option value="">All case types</option>
@@ -475,44 +390,22 @@ export function registerPage(c: RegisterCtx, query: RegisterQuery): string {
           </div>
         </section>
       </div>
-    </main>
-  </div>
 </div>`;
 
-  return shell({
-    title: `Register — ${org}`,
-    csrf: c.csrf,
-    body,
-    pageScript: REGISTER_JS,
-    theme: c.theme,
-    mode: c.mode,
-  });
-}
-
-/** Minimal page wrapper: the register owns the viewport, so no console chrome. */
-function shell(opts: { title: string; csrf: string; body: string; pageScript: string; theme?: "light" | "dark"; mode?: Mode }): string {
-  const mode = modeForTheme(opts.theme === "light" ? "light" : "dark", opts.mode);
-  const regBg = mode === "paper" ? "#F5F3EE" : mode === "ember" ? "#0E0906" : "#0B0B10";
-  return `<!doctype html>
-<html lang="en" class="reg-shell" data-theme="${mode === "paper" ? "light" : "dark"}" data-mode="${mode}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="/assets/favicon?v=6">
-<title>${esc(opts.title)}</title>
-<style>${REGISTER_CSS}</style>
-</head>
-<body class="reg-shell" style="--reg-bg:${regBg}">
-${opts.body}
-<script>${opts.pageScript}</script>
-</body>
-</html>`;
+  // Shared shell (top bar, palette, mode dots) + this page's own stylesheet
+  // and behaviour. The filter input is `reg-q` so it never collides with the
+  // shell's global `#q` search.
+  const script = `
+  <style>${REGISTER_CSS}</style>
+  <script>${REGISTER_JS}</script>`;
+  return head(c, `Register — ${org}`, "cases", body + script);
 }
 
 /**
- * Row navigation, filter debounce and the Cmd-K hook. Deliberately small: the
- * table already works without JavaScript (each row's link is a real URL), this
- * only makes the whole row clickable the way the reference does.
+ * Row navigation and filter debounce. Deliberately small: the table already
+ * works without JavaScript (each row's link is a real URL), this only makes
+ * the whole row clickable the way the reference does. Search, notifications
+ * and the appearance dots belong to the shared shell now.
  */
 const REGISTER_JS = `
 (function(){
@@ -524,7 +417,7 @@ const REGISTER_JS = `
     };
     tr.addEventListener('click', go);
   });
-  var q = document.getElementById('q');
+  var q = document.getElementById('reg-q');
   if (q) {
     var t;
     q.addEventListener('input', function(){
@@ -532,35 +425,5 @@ const REGISTER_JS = `
       t = setTimeout(function(){ document.getElementById('filterbar').submit(); }, 380);
     });
   }
-  var sb = document.getElementById('searchbtn');
-  if (sb) sb.addEventListener('click', function(){
-    // The console-wide palette lives on other pages; here focus the filter.
-    if (q) { q.focus(); q.select(); }
-  });
-  var nb = document.getElementById('notifbtn');
-  if (nb) nb.addEventListener('click', function(){ window.location.href = '/notifications'; });
-  // Appearance dots: swap data-mode/data-theme in place and persist via /theme.
-  document.addEventListener('click', function (e) {
-    var b = e.target.closest ? e.target.closest('[data-set-mode]') : null;
-    if (!b) return;
-    var mode = b.dataset.setMode;
-    var form = b.closest('form');
-    if (!mode) return;
-    if (mode === document.documentElement.dataset.mode) { e.preventDefault(); return; }
-    e.preventDefault();
-    var body = new URLSearchParams();
-    if (form) form.querySelectorAll('input').forEach(function (i) { body.set(i.name, i.value); });
-    fetch('/theme', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(), credentials: 'same-origin' })
-      .then(function () {
-        document.documentElement.dataset.mode = mode;
-        document.documentElement.dataset.theme = mode === 'paper' ? 'light' : 'dark';
-        document.querySelectorAll('.mode-dot').forEach(function (d) {
-          var on = d.dataset.setMode === mode;
-          d.classList.toggle('on', on);
-          d.setAttribute('aria-pressed', on ? 'true' : 'false');
-        });
-      })
-      .catch(function () { if (form) form.submit(); });
-  });
 })();
 `;

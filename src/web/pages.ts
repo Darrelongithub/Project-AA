@@ -21,7 +21,7 @@ import { listInboundAttachments } from "../intake/attachments";
 import type { OnboardingChecklist } from "../onboarding/progress";
 import type { WorkflowPreview, WorkflowReferences, WorkflowVersion } from "../ai/workflow";
 import {
-  avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge, gaugeRow,
+  avatar, categoryBadge, crest, esc, flagLabel, fmtDate, gauge,
   icon, layout, lifecycleBadge, lifecycleStepper, priorityBadge, readabilityScore, slaText, triageBadge, type Theme, type Mode,
 } from "./views";
 
@@ -320,7 +320,7 @@ function weeklyDayLabels(length: number): Array<{ short: string; full: string }>
 }
 
 /** Shared dashboard heading: only backend-derived counts and send mode are shown. */
-function dashboardHeader(
+function overviewHero(
   c: Ctx,
   state: { globalMode: "auto" | "draft"; drafts: number; humanReview: number; activeCases: number; handledLastSevenDays: number }
 ): string {
@@ -331,16 +331,22 @@ function dashboardHeader(
   const deliverable = c.workspaceMailDelivers === true;
   const primaryHref = state.drafts > 0 ? "/queue" : "/applicants";
   const primaryLabel = state.drafts > 0 ? `Review ${state.drafts} saved drafts` : "Open the case queue";
+  const kicker = first ? `Good ${greeting().replace(/^Good /, "")}, ${esc(first)}` : "Workspace overview";
+  const words = ["Where", "the", "work", "is", "right", "now"]
+    .map((w, i) => `<span class="w" style="--i:${i}"><span>${w}</span></span>`)
+    .join(" ");
   return `<header class="overview-header">
     <div class="overview-title">
-      <p class="eyebrow">Workspace overview</p>
-      <h1>${first ? `Good ${greeting().replace(/^Good /, "")}, ${esc(first)}` : "Workspace overview"}</h1>
+      <p class="eyebrow">${kicker}</p>
+      <h1 aria-label="Where the work is right now">${words}</h1>
       <p class="lede">${state.drafts} saved response draft${state.drafts === 1 ? " is" : "s are"} waiting for review. ${state.humanReview} case${state.humanReview === 1 ? " needs" : "s need"} human attention.</p>
     </div>
     <div class="overview-controls">
       <span class="badge ${state.globalMode === "draft" ? "b-purple" : "b-blue"}" title="Effective global automation mode">${esc(modeLabel)}</span>
       <span class="badge ${deliverable ? "b-green" : "b-orange"}" title="Sender capability for this workspace">Outbound delivery ${deliverable ? "available" : "unavailable"}</span>
-      <a class="btn" href="${primaryHref}">${primaryLabel}</a>
+      <a class="btn pri" href="${primaryHref}">${primaryLabel}</a>
+      <a class="btn ghost" href="/applicants" data-review-next>Review next</a>
+      <a class="btn ghost" href="/compose">Compose</a>
       ${!deliverable && c.user.role === "admin" ? `<a class="btn ghost" href="/settings#connections">Review Connections</a>` : ""}
     </div>
     <dl class="overview-stats" aria-label="Workspace counts">
@@ -390,16 +396,17 @@ function mailboxViewState(connection: MailConnection | null): MailboxViewState {
   return { key: "connected", label: "Connected", badge: "b-green", connected: true };
 }
 
-function adminDashboard(c: Ctx): string {
+function overviewDashboard(c: Ctx): string {
+  const isAdmin = c.user.role === "admin";
   const { repo } = c;
   const realm = c.user.demo;
   const scope = repo.caseScopeFor(c.user);
   const s = repo.dashboardStats(realm, scope);
   const stage = repo.stageCounts(realm, scope);
   const orgId = c.user.organization_id ?? 1;
-  const team = repo.staffStats(realm, orgId).filter((t) => t.demo === realm);
+  const team = isAdmin ? repo.staffStats(realm, orgId).filter((t) => t.demo === realm) : [];
   const alerts = repo.notificationsFor(c.user.id, 6, realm, scope);
-  const all = repo.allApplicants(realm, scope);
+  const all = isAdmin ? repo.allApplicants(realm, scope) : [];
   const missingDocs = repo.commonMissingDocs(realm, scope, 5);
   const triage = repo.triageCounts(realm, scope);
   // Mail health is THIS organization's own verified lifecycle, never a credential-presence shortcut.
@@ -427,7 +434,7 @@ function adminDashboard(c: Ctx): string {
     .map((t) => `<tr${t.active ? "" : ' class="muted"'}>\n      <td><div class="nameline">${avatar(t.display_name, 26)}<span><b>${esc(t.display_name)}</b><br><span class="muted small">${esc(capFirst(t.role))}${t.active ? "" : " · deactivated"}</span></span></div></td>\n      <td>${t.assignedCases}</td>\n      <td>${t.emailsReceived} in · ${t.emailsSent} out</td>\n      <td>${t.avgResponseMinutes !== null ? `${t.avgResponseMinutes} min` : "Not recorded"}</td>\n      <td>${t.casesCompleted}</td>\n    </tr>`)
     .join("");
 
-  const completedFiles = all
+  const completedFiles = !isAdmin ? "" : all
     .filter((a) => a.lifecycle === "completed")
     .slice(0, 12)
     .map((a) => {
@@ -487,8 +494,8 @@ function adminDashboard(c: Ctx): string {
     `Overview — ${c.institution}`,
     "dashboard",
     `
-${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
-${queueSection(c)}
+${overviewHero(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
+${overviewQueue(c)}
 <div class="dashboard-content">
 ${setupCard}
 
@@ -584,7 +591,7 @@ ${triageTile(triage)}
   <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
 </section>
 
-<section class="card nopad">
+${isAdmin ? `<section class="card nopad">
   <div class="card-head"><h2>Team practice <span class="muted small" style="text-transform:none;letter-spacing:0">| How the team is carrying the work</span></h2><a class="small" href="/staff">Staff configuration →</a></div>
   ${team.length ? `<table><tr><th>Member of staff</th><th>Cases entrusted</th><th>Emails</th><th>Avg response</th><th>Files concluded</th></tr>${teamRows}</table>` : `<div class="empty"><p>No staff accounts have been established yet.</p></div>`}
 </section>
@@ -605,6 +612,8 @@ ${triageTile(triage)}
   </div>
 </section>
 
+` : ""}
+
 ${automationSummary(globalMode, c.workspaceMailDelivers, c.user.role === "admin")}
 
 </div>
@@ -613,7 +622,7 @@ ${automationSummary(globalMode, c.workspaceMailDelivers, c.user.role === "admin"
 }
 
 
-export function dashboardPage(c: Ctx): string { return c.user.role === "admin" ? adminDashboard(c) : officerDashboard(c); }
+export function dashboardPage(c: Ctx): string { return overviewDashboard(c); }
 
 // ── Cases command center (managers & officers), alerts merged in ──────
 
@@ -634,283 +643,6 @@ function triageTile(t: { green: number; orange: number; red: number }): string {
       ${item(t.red, "Red", "A matter requiring human attention", "red")}
     </div>
   </section>`;
-}
-
-function officerDashboard(c: Ctx): string {
-  const { repo } = c;
-  const realm = c.user.demo;
-  const scope = repo.caseScopeFor(c.user);
-  const s = repo.dashboardStats(realm, scope);
-  const stage = repo.stageCounts(realm, scope);
-  const orgId = c.user.organization_id ?? 1;
-  const alerts = repo.notificationsFor(c.user.id, 6, realm, scope);
-  const missingDocs = repo.commonMissingDocs(realm, scope, 5);
-  const triage = repo.triageCounts(realm, scope);
-  const globalMode = repo.globalAutomationMode(orgId);
-  const applications = Number(s.applications);
-  const completed = Number(s.completed);
-  const completion = applications > 0 ? Math.round((completed / applications) * 100) : null;
-
-  // hero stats
-  const queued = repo.queuedDraftStats(realm, scope);
-  const weekly = repo.weeklyHandled(realm, scope);
-  const weeklyTotal = weekly.reduce((a,b)=>a+b,0);
-  const queue = repo.queueView(realm, scope);
-  const unanswered = repo.unansweredCases(scope);
-  const target = envInt(repo.getOrganizationSetting(orgId, "unanswered_target_hours", "4"), 4);
-  const today = repo.todayStats(realm, scope);
-  const accuracy = repo.accuracyStats(realm, scope);
-  const categories = repo.categoryCounts(scope, realm);
-  const activeCount = Number(s.applications) - Number(s.completed);
-
-
-
-  const alertRows = alerts
-    .map((n) => `<div class="feed-row ${n.read ? "read" : ""}">\n      <span class="badge ${n.kind === "escalation" ? "b-red" : n.kind === "review_needed" ? "b-orange" : n.kind === "auto_case" ? "b-green" : "b-blue"}">${esc(kindLabel(n.kind))}</span>\n      <span class="feed-msg">${esc(n.message)}</span>\n      ${n.applicant_id ? `<a class="small nowrap" href="/case/${n.applicant_id}">open →</a>` : ""}\n      <span class="feed-when right">${esc(fmtDate(n.at))}</span>\n    </div>`)
-    .join("");
-
-  const hasCaseTypes = repo.listCaseTypes(orgId).length > 0;
-  const setupCard = c.user.role === "admin" && !hasCaseTypes ? `\n<section class="card" style="max-width:640px;margin:0 0 28px;padding:28px 32px">\n  <div class="kicker">First step</div>\n  <h2 style="margin-bottom:8px">Choose how this workspace starts</h2>\n  <p class="small muted" style="margin:0 0 16px">Pick a ready process template, or build your own. Everything stays in human review until you decide otherwise. You can change any of this later.</p>\n  <div style="display:grid;gap:12px;margin-bottom:16px">\n    ${processTemplatePicker(c)}\n  </div>\n  <p class="small muted" style="margin:0"><a href="/config?tab=case-types">Or build a custom process from scratch</a> · <a href="/config?tab=rules">Configure if/then workflow rules</a></p>\n</section>` : "";
-
-  // shared lower sections (used by both dashboards)
-  const todayAvgAuto = Number(s.avgResponseMin) > 0 ? formatDuration(Number(s.avgResponseMin)) : "no data";
-  const todayAvgReview = Number(s.avgReviewHours) > 0 ? (Number(s.avgReviewHours) < 48 ? `${s.avgReviewHours} hrs` : formatDuration(Number(s.avgReviewHours) * 60)) : "no data";
-  const reviewed = accuracy.greenCases + accuracy.watcherCatches + accuracy.humanOverrides + accuracy.sendErrors;
-  const accuracyPct = reviewed > 0 ? Math.round((accuracy.greenCases / reviewed) * 100) : 100;
-  const totalCat = categories.reduce((n, r) => n + r.n, 0) || 1;
-  const catRows = categories.slice(0,6).map(r=>{ const pct=Math.round((r.n/totalCat)*100); return `<tr><td class="small">${esc(r.category.replace(/_/g," "))}</td><td style="width:60%"><div class="barwrap"><div class="bar" style="width:${Math.max(pct,2)}%"></div></div></td><td class="small nowrap muted">${r.n} · ${pct}%</td></tr>`}).join("");
-
-
-  // attention / today / queue etc for officer parity
-  const attention = [
-    { label: "enquiries awaiting reply", n: unanswered.filter((u) => u.hours >= target).length, href: "/mail", tone: "orange" },
-    { label: "cases past their response target", n: Number(s.overdue), href: "/queue?filter=overdue", tone: "red" },
-    { label: "cases waiting for human review", n: Number(s.humanReview), href: "/queue", tone: "orange" },
-    { label: "files incomplete (documents missing)", n: Number(s.incomplete), href: "/cases?stage=documents_received", tone: "blue" },
-    { label: "replies processed automatically to date", n: Number(s.autoHandled), href: "/queue", tone: "green" },
-  ];
-  const attentionRows = attention.map((b) => `<a class="attn-row" href="${b.href}"><span class="n t-${b.tone}">${b.n}</span><span class="l">${esc(b.label)}</span><span class="arrow">→</span></a>`).join("");
-  const needsAttention = queue.slice(0,8).map((r) => {
-      const overdue = r.sla_due_at && !r.sla_handled_at && r.sla_due_at < new Date().toISOString();
-      return `<tr>\n        <td class="mono"><a href="/case/${r.id}">${esc(r.ref_number)}</a></td>\n        <td><div class="nameline">${avatar(r.full_name ?? r.ref_number, 26)}<span>${esc(r.full_name ?? "Not recorded")}</span></div></td>\n        <td>${triageBadge(r.computed_status)} ${priorityBadge(r.priority)}</td>\n        <td class="small">${esc(r.flag_summary ? humanizeFlagSummary(r.flag_summary) : "Not recorded")}</td>\n        <td class="nowrap small ${overdue ? "overdue" : "muted"}">${esc(slaText(r.sla_due_at, r.sla_handled_at)) || "Not recorded"}</td>\n      </tr>`;
-    }).join("");
-  const unansweredRows = unanswered.slice(0,8).map((u) => `<tr>\n      <td class="mono"><a href="/case/${u.applicant.id}">${esc(u.applicant.ref_number)}</a></td>\n      <td>${esc(u.applicant.full_name ?? "Not recorded")}</td>\n      <td class="nowrap ${u.hours >= target ? "overdue" : "muted"} small">${u.hours}h waiting</td>\n    </tr>`).join("");
-
-  const weeklyLabels = weeklyDayLabels(weekly.length);
-  const weeklyBarDescription = weekly.map((n, index) => `${weeklyLabels[index].full}: ${n}`).join("; ");
-  const weeklyBars = weekly.map((n) => {
-    const max = Math.max(...weekly, 1);
-    const height = Math.round(n / max * 100);
-    return `<div style="height:${Math.max(height, 6)}%"><span>${n}</span><i style="flex:1;background:var(--plum-mid)"></i></div>`;
-  }).join("");
-
-  return head(
-    c,
-    `Overview — ${c.institution}`,
-    "dashboard",
-    `
-${dashboardHeader(c, { globalMode, drafts: queued.total, humanReview: triage.red + triage.orange, activeCases: activeCount, handledLastSevenDays: weeklyTotal })}
-${queueSection(c)}
-<div class="dashboard-content">
-${setupCard}
-
-<section class="card overview-counts" aria-labelledby="overview-counts-title">
-  <div class="section-heading"><div><h2 id="overview-counts-title">Case activity</h2><p>Current counts from saved workspace records.</p></div>${c.user.role === "admin" ? `<a class="btn small ghost" href="/config">Review configuration</a>` : ""}</div>
-  <div class="overview-count-grid">${[
-    { n: stage.finished, label: "Completed", detail: completion === null ? "No case records yet" : `${completion}% of recorded cases`, href: "/cases?stage=completed" },
-    { n: stage.unfinished, label: "In progress", detail: "Active cases", href: "/cases?stage=unfinished" },
-    { n: stage.pending, label: "Awaiting review", detail: "Waiting for staff review", href: "/cases?stage=pending" },
-    { n: stage.enquiries, label: "Enquiries today", detail: "Recorded today", href: "/cases?stage=enquiries" },
-  ].map((g) => `<a class="overview-count" href="${g.href}"><span>${esc(g.label)}</span><strong>${g.n}</strong><small>${esc(g.detail)}</small></a>`).join("")}</div>
-</section>
-
-<section class="sec"><div class="sh"><div><h2>By stage</h2><p>Case progression</p></div></div><div class="gauges">${[
-    { n: stage.application_received, label: "Received", href: "/cases?stage=application_received" },
-    { n: stage.documents_received, label: "Documents received", href: "/cases?stage=documents_received" },
-    { n: stage.documents_checked, label: "Documents checked", href: "/cases?stage=documents_checked" },
-    { n: stage.awaiting_review, label: "Awaiting review", href: "/cases?stage=awaiting_review" },
-    { n: stage.verification, label: "Verification", href: "/cases?stage=verification" },
-    { n: stage.completed, label: "Completed", tone: "green", href: "/cases?stage=completed" },
-].map((g) => gauge({ ...(g as any), total: stage.application_received + stage.documents_received + stage.documents_checked + stage.awaiting_review + stage.verification + stage.completed, caption: `${g.n} of ${stage.application_received + stage.documents_received + stage.documents_checked + stage.awaiting_review + stage.verification + stage.completed}` })).join("")}</div></section>
-
-<section class="card nopad" id="alerts">
-  <div class="card-head"><h2>Notices${c.unread ? ` <span class="badge b-purple">${c.unread} new</span>` : ""}</h2>
-    ${c.unread ? `<form method="post" action="/notifications/read-all" style="margin:0"><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button class="btn small ghost">Mark every notice as read</button></form>` : ""}
-  </div>
-  ${alerts.length ? `<div class="feed">${alertRows}</div>` : `<div class="empty"><p>There are no notices at present. Escalations and newly opened cases will appear here.</p></div>`}
-</section>
-
-${missingDocs.length ? `<section class="card" id="missing-docs">\n    <h2>Most requested missing documents</h2>\n    <p class="small muted" style="margin-top:-6px">These are the documents most frequently awaited by open cases. Begin with the matters at the top of the list.</p>\n    <div class="kv">\n      ${missingDocs.map((m) => `<div><span>${esc(docLabel(m.type as DocType))}</span><b>${m.count} case${m.count === 1 ? "" : "s"}</b></div>`).join("")}\n    </div>\n  </section>` : ""}
-
-${triageTile(triage)}
-
-<section class="cols-v3">
-    <div class="card-v3 tbl-v3">
-      <div class="ch"><h3>Needs a person</h3><a href="/queue">View all ${queue.length}</a></div>
-      ${queue.slice(0,5).map(r=> `<a class="r" href="/case/${r.id}"><div><b>${esc(r.full_name ?? r.ref_number)}</b><small>${esc(r.flag_summary || r.reasoning || "Needs review")}</small></div><span class="st ${r.computed_status==="Red"?"s-r":r.computed_status==="Orange"?"s-o":"s-g"}"><i style="background:${r.computed_status==="Red"?"var(--orange)":r.computed_status==="Orange"?"var(--yellow)":"var(--green)"}"></i>${esc(r.computed_status)}</span><span class="age">${esc(slaText(r.sla_due_at,r.sla_handled_at) || "—")}</span></a>`).join("") || `<div class="empty"><p>No cases currently require human review.</p></div>`}
-    </div>
-    <div style="display:grid;gap:20px;align-content:start">
-      <div class="card-v3"><div class="ch"><h3>Cases handled · last 7 days</h3></div>
-        <div class="chart"><div class="big"><b>${weeklyTotal}</b><span>Recorded cases</span></div>
-        <div class="bars" role="img" aria-label="Cases handled per day for the last seven days: ${esc(weeklyBarDescription)}">${weeklyBars}</div>
-        <div class="days">${weeklyLabels.map((day) => `<span title="${esc(day.full)}">${esc(day.short)}</span>`).join("")}</div></div></div>
-      <div class="card-v3"><div class="ch"><h3>Case health</h3></div>
-        <div class="chart"><div class="mix"><i style="width:${Math.round(triage.green/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--green)"></i><i style="width:${Math.round(triage.orange/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--yellow)"></i><i style="width:${Math.round(triage.red/Math.max(1,triage.green+triage.orange+triage.red)*100)}%;background:var(--orange)"></i></div>
-        <div class="leg"><div><span><i class="dotk" style="background:var(--green)"></i>Green</span><b>${triage.green}</b></div><div><span><i class="dotk" style="background:var(--yellow)"></i>Orange</span><b>${triage.orange}</b></div><div><span><i class="dotk" style="background:var(--orange)"></i>Red</span><b>${triage.red}</b></div></div></div></div>
-    </div>
-  </section>
-
-<div class="cols wide">
-  <section class="card nopad">
-    <div class="card-head"><h2>Needs attention</h2><a class="small" href="/queue">View the full queue →</a></div>
-    <div>${attentionRows}</div>
-  </section>
-  <section class="card">
-    <h2>Today</h2>
-    <div class="kv">
-      <div><span>Emails today</span><b>${today.emailsToday}</b></div>
-      <div><span>Documents today</span><b>${today.docsToday}</b></div>
-      <div><span>Cases completed today</span><b>${today.completedToday}</b></div>
-      <div><span>Avg automatic response (7 days)</span><b>${esc(todayAvgAuto)}</b></div>
-      <div><span>Avg review time</span><b>${esc(todayAvgReview)}</b></div>
-    </div>
-  </section>
-</div>
-
-<section class="card nopad">
-  <div class="card-head"><h2>What needs my attention</h2><a class="small" href="/queue">Open the human review queue</a></div>
-  ${queue.length ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Verdict</th><th>Flags</th><th>SLA</th></tr>${needsAttention}</table>` : `<div class="empty"><p>The queue is clear. Every case is presently accounted for.</p></div>`}
-</section>
-
-<div class="cols wide">
-  <section class="card nopad">
-    <div class="card-head"><h2>Correspondence awaiting reply <span class="muted small">(target ${target}h)</span></h2></div>
-    ${unanswered.length ? `<table><tr><th>Ref</th><th>Correspondent</th><th>Awaiting reply</th></tr>${unansweredRows}</table>` : `<div class="empty"><p>Every enquiry has received a reply.</p></div>`}
-  </section>
-  <section class="card">
-    <h2>Where enquiries gather</h2>
-    <p class="small muted" style="margin-top:-6px">The distribution of incoming correspondence by category. Longer bars reveal where attention gathers.</p>
-    ${catRows ? `<table>${catRows}</table>` : `<p class="muted">No correspondence has been recorded yet.</p>`}
-  </section>
-</div>
-
-<section class="card">
-  <h2>Automation accuracy</h2>
-  ${reviewed > 0 ? `<p style="margin:2px 0 12px"><span style="font-family:var(--display);font-size:30px">${accuracyPct}%</span> <span class="muted small">of automation decisions stood uncorrected</span></p>` : `<p class="muted">No automated decisions have been recorded yet.</p>`}
-  <div class="kv">
-    <div><span>Clean Greens</span><b>${accuracy.greenCases}</b></div>
-    <div><span>Watcher catches</span><b>${accuracy.watcherCatches}</b></div>
-    <div><span>Human overrides</span><b>${accuracy.humanOverrides}</b></div>
-    <div><span>Send errors</span><b ${accuracy.sendErrors > 0 ? 'style="color:var(--red)"' : ""}>${accuracy.sendErrors}</b></div>
-  </div>
-  <p class="small muted" style="margin-bottom:0">${accuracy.autoSends} automated sends vs ${accuracy.humanSends} human sends · ${accuracy.reopened} cases reopened</p>
-</section>
-
-${automationSummary(globalMode, c.workspaceMailDelivers, c.user.role === "admin")}
-
-</div>
-`
-  );
-}
-
-
-// ── Cases: the pipeline split into its levels ──────────────────────────
-
-const STAGE_TABS: Array<{ key: string; label: string }> = [
-  { key: "all", label: "All" },
-  { key: "application_received", label: "Received" },
-  { key: "documents_received", label: "Documents received" },
-  { key: "documents_checked", label: "Documents checked" },
-  { key: "awaiting_review", label: "Awaiting review" },
-  { key: "verification", label: "Verification" },
-  { key: "pending", label: "Awaiting review" },
-  { key: "completed", label: "Completed" },
-];
-
-export function casesPage(c: Ctx, stage: string): string {
-  const { repo } = c;
-  const realm = c.user.demo;
-  // OR-8: levels count only this staff member's case types.
-  const scope = repo.caseScopeFor(c.user);
-  const counts = repo.stageCounts(realm, scope);
-  const start = new Date(); start.setHours(0, 0, 0, 0);
-  // ONE query for today's enquiry applicants — never one per applicant.
-  const enquiryIds = repo.enquiryApplicantIdsToday(start.toISOString(), scope, realm);
-  const all = repo.allApplicants(realm, scope);
-  const enquiriesToday = all.filter((a) => enquiryIds.has(a.id));
-
-  // H-2: names/assignees resolve inside the acting user's organization.
-  const staffById = new Map(repo.listStaff(c.user.organization_id ?? 1).map((m) => [m.id, m.display_name]));
-  const validStages = new Set(STAGE_TABS.map((t) => t.key));
-  const active = validStages.has(stage) ? stage : "all";
-
-  let rows = all;
-  if (active === "unfinished") rows = rows.filter((a) => ["application_received", "documents_received", "documents_checked"].includes(a.lifecycle));
-  else if (active === "pending") rows = rows.filter((a) => ["awaiting_review", "verification"].includes(a.lifecycle));
-  else if (active === "enquiries") rows = enquiriesToday;
-  else if (active !== "all") rows = rows.filter((a) => a.lifecycle === active);
-  rows = rows.slice().sort((x, y) => (y.updated_at ?? "").localeCompare(x.updated_at ?? ""));
-
-  const countFor = (key: string): number => {
-    if (key === "all") return counts.total;
-    if (key === "unfinished") return counts.unfinished;
-    if (key === "enquiries") return enquiriesToday.length;
-    return (counts as unknown as Record<string, number>)[key] ?? 0;
-  };
-
-  const tableRows = rows
-    .slice(0, 300)
-    .map((a) => {
-      const owner = a.assigned_to ? staffById.get(a.assigned_to) : null;
-      const legacyOwner = a.case_type_code ? repo.programmeByCode(a.case_type_code)?.owner_name : null;
-      const stageTone = a.lifecycle === "completed" ? "green" : a.lifecycle === "awaiting_review" ? "orange" : a.lifecycle === "verification" ? "blue" : "purple";
-      return `<tr class="case-row b-${stageTone}">
-        <td><a class="case-ref" href="/case/${a.id}">${esc(a.ref_number)}</a></td>
-        <td><div class="case-person">${avatar(a.full_name ?? a.ref_number, 34)}<span><b>${esc(a.full_name ?? "Unknown")}</b><span class="muted small">${esc(a.email_address)}</span></span></div></td>
-        <td>${a.case_type_code ? `<b>${esc(a.case_type_code)}</b>` : `<span class="muted">Not recorded</span>`}<br><span class="muted small">${esc(a.intake ?? "awaiting intake")}</span></td>
-        <td><span class="queue-state"><i class="state-dot" aria-hidden="true"></i>${esc(LIFECYCLE_LABELS[a.lifecycle])}</span></td>
-        <td class="small nowrap muted" title="Received">${tsCell(a.created_at)}</td>
-        <td class="small">${owner ? esc(owner) : legacyOwner ? `<span class="muted">case owner: ${esc(legacyOwner)}</span>` : `<span class="muted">unassigned</span>`}</td>
-        <td class="nowrap">
-          <a class="btn small ghost" href="/case/${a.id}">Open</a>
-          <a class="btn small" href="/case/${a.id}/compose?template=missing_documents" title="A prepared request | edit if you like, then send">Request documents</a>
-        </td>
-      </tr>`;
-    })
-    .join("");
-
-  return head(
-    c,
-    `Cases — ${c.institution}`,
-    "cases",
-    `
-<h1>Cases</h1>
-<div class="sub">Each case occupies one stage of the register. Completed matters are recorded at completion, while active matters remain where their work currently stands. Open a case to continue.</div>
-
-<div style="margin-bottom:26px">
-  ${gaugeRow([
-    { n: counts.finished, label: "Finished", tone: "green", href: "/cases?stage=completed", total: counts.finished + counts.unfinished },
-    { n: counts.unfinished, label: "In progress", tone: "orange", href: "/cases?stage=unfinished", total: counts.finished + counts.unfinished },
-    { n: counts.pending, label: "Awaiting review", tone: "purple", href: "/cases?stage=pending", total: counts.finished + counts.unfinished },
-    { n: enquiriesToday.length, label: "Enquiries today", tone: "blue", href: "/cases?stage=enquiries", total: counts.finished + counts.unfinished },
-  ])}
-</div>
-
-<div class="tabs">
-  ${STAGE_TABS.concat([{ key: "unfinished", label: "In progress" }, { key: "enquiries", label: "Enquiries" }])
-    .map((t) => `<a href="/cases?stage=${t.key}" class="${active === t.key ? "on" : ""}">${esc(t.label)}<span class="cnt">${countFor(t.key)}</span></a>`)
-    .join("")}
-</div>
-
-<section class="card nopad">
-  ${rows.length
-    ? `<table>
-        <tr><th>Ref</th><th>Correspondent</th><th>Received for</th><th>Level</th><th>Received</th><th>Attended by</th><th></th></tr>
-        ${tableRows}
-      </table>`
-    : `<div class="empty"><p>There are no matters at this stage.</p><p class="small muted">New applications begin at <b>Received</b> and progress as the team attends to them.</p></div>`}
-</section>`
-  );
 }
 
 // ── Applicants (features 2, 18, 19) ────────────────────────────────────────
@@ -999,37 +731,261 @@ function placedCases(c: Ctx): Array<{ row: ReturnType<Repo["searchApplicants"]>[
   }));
 }
 
-/** Dashboard queues section: proportional rings + a live preview of the
- * human-review queue. Rings and sub-filter pills link to the real Queues
- * page, which applies the same filter server-side. */
-function queueSection(c: Ctx): string {
+/** Rows shown in the Overview queue, one shape for the server render and the
+ * client re-render: every field comes from the saved record. */
+type OverviewRow = {
+  id: number; ref: string; name: string; email: string; avatar: string;
+  sub: string; note: string; wait: string; stale: boolean; hot: boolean; stage: number;
+};
+
+function overviewRowHtml(r: OverviewRow, i: number, slotKey: QueueKey): string {
+  const tone = QUEUE_RING_TONE[Math.max(0, QUEUES.findIndex((q) => q.key === slotKey))];
+  const segs = [0, 1, 2, 3, 4, 5].map((s) => `<i class="${s <= r.stage ? "f" : ""}"></i>`).join("");
+  return `<div class="qrow" data-row tabindex="-1" data-slot="${slotKey}" data-href="/case/${r.id}" style="--i:${i};--k:var(--${tone})">
+    <span class="who">${r.avatar}<span class="nmwrap"><a class="nm" href="/case/${r.id}">${esc(r.name)}</a><small class="rsub">${esc(r.ref)}</small></span></span>
+    <span class="note">${esc(r.note)}</span>
+    <span class="qtrack" aria-hidden="true">${segs}</span>
+    <span class="wait ts ${r.stale ? "ts-old" : "ts-fresh"}${r.hot ? " hot" : ""}">${esc(r.wait)}</span>
+    <span class="expand" aria-hidden="true">›</span>
+    <span class="more"><span class="rsub-chip">${esc(r.sub)}</span><span class="muted">${esc(r.email)}</span><a href="/case/${r.id}">Open file</a><a href="/case/${r.id}/compose">Compose reply</a><a href="/case/${r.id}/compose?template=missing_documents">Request documents</a><a href="/case/${r.id}/replay">Replay decision</a></span>
+  </div>`;
+}
+
+/** Compact wait: "2d 3h", "5h 20m", "40m" — the reference's queue column. */
+function overviewWait(iso: string, now = Date.now()): { text: string; stale: boolean; hot: boolean } {
+  const ms = Math.max(0, now - new Date(iso).getTime());
+  const d = Math.floor(ms / 864e5);
+  const h = Math.floor(ms / 36e5) % 24;
+  const m = Math.floor(ms / 6e4) % 60;
+  const text = d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
+  return { text, stale: ms > 24 * 36e5, hot: ms > 7 * 864e5 };
+}
+
+/** Overview queue: the reference's five ring gauges over the live queue. The
+ * rings are real links to the Queues page (no-JS path); with scripting they
+ * pin the ring to the centre and filter the rows below. */
+function overviewQueue(c: Ctx): string {
   const placed = placedCases(c);
   const total = placed.length;
   const counts = new Map<QueueKey, number>();
   for (const p of placed) counts.set(p.place.queue, (counts.get(p.place.queue) ?? 0) + 1);
   const activeKey: QueueKey = "human_review";
-  const active = QUEUES.find((qm) => qm.key === activeKey)!;
-  const inActive = placed.filter((p) => p.place.queue === activeKey);
-  const subCounts = new Map<string, number>();
-  for (const p of inActive) subCounts.set(p.place.sub, (subCounts.get(p.place.sub) ?? 0) + 1);
-  const chips = active.subs.map((s) => `<a class="chip subpill" href="/applicants?queue=${activeKey}&amp;sub=${s.key}"><i aria-hidden="true"></i>${esc(s.label)} <b>(${subCounts.get(s.key) ?? 0})</b></a>`).join("");
-  const rowsHtml = inActive.slice(0, 6).map(({ row: r, place }, idx) => `<div class="qrow" style="--i:${idx}">
-      <span class="bar" aria-hidden="true"></span>
-      <span class="ref mono">${esc(r.ref_number)}</span>
-      <span class="who">${avatar(r.full_name ?? r.ref_number, 34)}<span><b>${esc(r.full_name ?? "Not recorded")}</b><small>${esc(r.email_address)}</small></span></span>
-      <span class="qstate"><span class="queue-state"><i class="state-dot" aria-hidden="true"></i>${esc(SUB_LABELS[place.sub] ?? place.sub)}</span></span>
-      <span class="wait">${tsCell(r.created_at)}</span>
-      <a class="btn small ghost" href="/case/${r.id}">Open</a>
-    </div>`).join("");
-  return `<section class="card gauges-card" aria-label="Case queues">
-    ${queueRings(counts, total, activeKey, (k) => `/applicants?queue=${k}`)}
-    <div class="subs" style="--k:var(--k3)">${chips}</div>
-  </section>
+  const active = QUEUES.find((q) => q.key === activeKey)!;
+  const now = Date.now();
 
-  <section class="card queue-preview" style="--k:var(--k3)" aria-label="${esc(active.label)} preview">
-    <div class="qh"><h2><i aria-hidden="true"></i>${esc(active.label)} <small>${esc(active.caption)}</small></h2><a class="clear" href="/applicants?queue=${activeKey}">Open queue →</a></div>
-    ${inActive.length ? `<div class="qrows">${rowsHtml}</div>` : `<div class="empty"><p>This queue is presently clear.</p></div>`}
-  </section>`;
+  const rowsFor = (key: QueueKey): OverviewRow[] =>
+    placed.filter((p) => p.place.queue === key).slice(0, 8).map(({ row: r, place }) => {
+      const wait = overviewWait(r.created_at, now);
+      const subLabel = SUB_LABELS[place.sub] ?? place.sub;
+      return {
+        id: r.id,
+        ref: r.ref_number,
+        name: r.full_name ?? "Not recorded",
+        email: r.email_address,
+        avatar: avatar(r.full_name ?? r.ref_number, 26),
+        sub: subLabel,
+        note: place.sub === "escalated" ? "Escalated — needs a person" : subLabel,
+        wait: wait.text,
+        stale: wait.stale,
+        hot: wait.hot || r.escalated === 1,
+        stage: Math.max(0, LIFECYCLE_ORDER.indexOf(r.lifecycle)),
+      };
+    });
+
+  const slotHtml = QUEUES.map((qm, i) => {
+    const n = counts.get(qm.key) ?? 0;
+    const frac = ringFrac(n, total);
+    const isActive = qm.key === activeKey;
+    return `<a class="slot${isActive ? " f" : ""}" data-slot="${qm.key}" style="--i:${i};--k:var(--${QUEUE_RING_TONE[i]})" href="/applicants?queue=${qm.key}" aria-label="${esc(qm.label)}: ${n} of ${total} cases" title="${esc(qm.caption)}"${isActive ? ' aria-current="true"' : ""}>
+      <svg class="ring" viewBox="0 0 140 140" aria-hidden="true">
+        <circle class="track" cx="70" cy="70" r="60"></circle>
+        <circle class="value" cx="70" cy="70" r="60" style="--v:${frac.toFixed(4)}"></circle>
+        <text class="ring-t" x="70" y="119">${qm.key}</text>
+        <text class="ring-v" x="70" y="76">${n}</text>
+      </svg>
+      <span class="nm">${esc(qm.label)}</span>
+      <span class="cnt">${n} of ${total}</span>
+    </a>`;
+  }).join("");
+
+  const initialRows = rowsFor(activeKey);
+  const initialHtml = initialRows.length
+    ? initialRows.map((r, i) => overviewRowHtml(r, i, activeKey)).join("")
+    : `<div class="q-empty">This queue is presently clear.</div>`;
+
+  const data = {
+    total,
+    slots: QUEUES.map((qm, i) => ({
+      key: qm.key, label: qm.label, caption: qm.caption, tone: QUEUE_RING_TONE[i],
+      total: counts.get(qm.key) ?? 0,
+    })),
+    rows: Object.fromEntries(QUEUES.map((qm) => [qm.key, rowsFor(qm.key)])),
+  };
+
+  return `<div class="qrings" id="rings" aria-label="Queue gauges">${slotHtml}</div>
+
+<section class="card queue-preview reveal" id="queue" style="--i:1;--k:var(--k3)" aria-label="Live queue">
+  <div class="qh"><h2 id="qtitle"><i aria-hidden="true"></i><span id="qtitle-label">${esc(active.label)}</span> <small id="qtitle-caption">${esc(active.caption)} · ${initialRows.length} of ${total}</small></h2><button type="button" class="btn small ghost" id="qclear" hidden>Clear filters</button></div>
+  <div class="qbody" id="qbody">${initialHtml}</div>
+  <div class="keys-hint"><span><b>1–5</b> queues</span><span><b>J/K</b> rows</span><span><b>Enter</b> expand</span><span><b>N</b> next review</span><span><b>C</b> compose</span><span><b>/</b> search</span><span><b>⌘K</b> commands</span></div>
+</section>
+${overviewScript(data)}`;
+}
+
+/** Client half of the Overview queue: pinning, filtering, keys. Mirrors the
+ * server render exactly; data is embedded from the same records. */
+function overviewScript(data: unknown): string {
+  const json = JSON.stringify(data).replace(/</g, "\\u003c");
+  return `<script>(function () {
+  var D = ${json};
+  var rings = document.getElementById('rings');
+  var qbody = document.getElementById('qbody');
+  if (!rings || !qbody) return;
+  var keys = D.slots.map(function (s) { return s.key; });
+  var qtitle = document.getElementById('qtitle-label');
+  var qcaption = document.getElementById('qtitle-caption');
+  var qclear = document.getElementById('qclear');
+  var qinput = document.getElementById('q');
+  var pinned = 'human_review';
+  var shown = 'human_review';
+  var hoverTimer = null;
+  var leaveTimer = null;
+  var sel = -1;
+
+  function slotOf(key) { for (var i = 0; i < D.slots.length; i++) if (D.slots[i].key === key) return D.slots[i]; return D.slots[0]; }
+  function toneOf(key) { var s = slotOf(key); return s.tone; }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+
+  function rowHtml(r, i, slotKey) {
+    var segs = '';
+    for (var s = 0; s < 6; s++) segs += '<i class="' + (s <= r.stage ? 'f' : '') + '"></i>';
+    return '<div class="qrow" data-row tabindex="-1" data-slot="' + slotKey + '" data-href="/case/' + r.id + '" style="--i:' + i + ';--k:var(--' + toneOf(slotKey) + ')">' +
+      '<span class="who">' + r.avatar + '<span class="nmwrap"><a class="nm" href="/case/' + r.id + '">' + esc(r.name) + '</a><small class="rsub">' + esc(r.ref) + '</small></span></span>' +
+      '<span class="note">' + esc(r.note) + '</span>' +
+      '<span class="qtrack" aria-hidden="true">' + segs + '</span>' +
+      '<span class="wait ts ' + (r.stale ? 'ts-old' : 'ts-fresh') + (r.hot ? ' hot' : '') + '">' + esc(r.wait) + '</span>' +
+      '<span class="expand" aria-hidden="true">›</span>' +
+      '<span class="more"><span class="rsub-chip">' + esc(r.sub) + '</span><span class="muted">' + esc(r.email) + '</span><a href="/case/' + r.id + '">Open file</a><a href="/case/' + r.id + '/compose">Compose reply</a><a href="/case/' + r.id + '/compose?template=missing_documents">Request documents</a><a href="/case/' + r.id + '/replay">Replay decision</a></span></div>';
+  }
+
+  function render(key) {
+    shown = key;
+    var s = slotOf(key);
+    Array.prototype.forEach.call(rings.querySelectorAll('.slot'), function (el) {
+      el.classList.toggle('f', el.getAttribute('data-slot') === key);
+      if (el.getAttribute('data-slot') === key) el.setAttribute('aria-current', 'true'); else el.removeAttribute('aria-current');
+    });
+    document.documentElement.style.setProperty('--fk', 'var(--' + toneOf(key) + ')');
+    if (qtitle) qtitle.textContent = s.label;
+    if (qcaption) qcaption.textContent = s.caption + ' · ' + s.total + ' of ' + D.total;
+    if (qclear) qclear.hidden = key === 'human_review';
+    var rows = D.rows[key] || [];
+    var term = qinput && qinput.value ? qinput.value.trim().toLowerCase() : '';
+    var html = '';
+    var shownCount = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (term && (r.name + ' ' + r.ref + ' ' + r.note).toLowerCase().indexOf(term) < 0) continue;
+      html += rowHtml(r, shownCount, key);
+      shownCount++;
+    }
+    qbody.innerHTML = rows.length === 0
+      ? '<div class="q-empty">This queue is presently clear.</div>'
+      : (shownCount === 0 ? '<div class="q-empty">No rows match that search.</div>' : html);
+    sel = -1;
+    bindRows();
+  }
+
+  function bindRows() {
+    Array.prototype.forEach.call(qbody.querySelectorAll('.qrow'), function (row) {
+      row.addEventListener('click', function (e) {
+        if (e.target.closest && e.target.closest('a, button')) return;
+        var slot = row.getAttribute('data-slot');
+        if (slot !== shown) { pinned = slot; render(pinned); return; }
+        pinned = slot;
+        row.classList.toggle('open');
+      });
+    });
+  }
+
+  function rows() { return Array.prototype.slice.call(qbody.querySelectorAll('.qrow')); }
+  function select(delta) {
+    var list = rows();
+    if (!list.length) return;
+    sel = Math.max(0, Math.min(list.length - 1, sel + delta));
+    list.forEach(function (el, i) { el.classList.toggle('sel', i === sel); });
+    list[sel].focus();
+    list[sel].scrollIntoView({ block: 'nearest' });
+  }
+  function toggleSel(open) {
+    var list = rows();
+    if (sel < 0 || sel >= list.length) return;
+    if (open === undefined) list[sel].classList.toggle('open');
+    else list[sel].classList.toggle('open', open);
+  }
+
+  Array.prototype.forEach.call(rings.querySelectorAll('.slot'), function (slot) {
+    slot.addEventListener('click', function (e) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      pinned = slot.getAttribute('data-slot');
+      render(pinned);
+    });
+    slot.addEventListener('mouseenter', function () {
+      clearTimeout(leaveTimer);
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(function () { render(slot.getAttribute('data-slot')); }, 110);
+    });
+  });
+  rings.addEventListener('mouseleave', function () {
+    clearTimeout(hoverTimer);
+    leaveTimer = setTimeout(function () { render(pinned); }, 200);
+  });
+  if (qclear) qclear.addEventListener('click', function () {
+    pinned = 'human_review';
+    if (qinput) qinput.value = '';
+    render(pinned);
+  });
+  if (qinput) qinput.addEventListener('input', function () { render(shown); });
+
+  var reviewNext = document.querySelector('[data-review-next]');
+  if (reviewNext) reviewNext.addEventListener('click', function (e) {
+    e.preventDefault();
+    var list = rows();
+    if (list.length) { sel = 0; list[0].classList.add('open'); list[0].focus(); list[0].scrollIntoView({ block: 'center' }); }
+  });
+
+  document.addEventListener('keydown', function (e) {
+    var pal = document.getElementById('palette');
+    if (pal && pal.classList.contains('open')) return;
+    var tag = (e.target && e.target.tagName) || '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+    if (typing) return;
+    if (e.key >= '1' && e.key <= '5') {
+      var k = keys[Number(e.key) - 1];
+      if (k) { pinned = k; render(pinned); }
+      return;
+    }
+    if (e.key === 'n' || e.key === 'N') {
+      e.preventDefault();
+      var list = rows();
+      if (list.length) { sel = 0; list.forEach(function (el, i) { el.classList.toggle('sel', i === 0); }); list[0].classList.add('open'); list[0].focus(); list[0].scrollIntoView({ block: 'center' }); }
+      return;
+    }
+    if (e.key === 'c' || e.key === 'C') {
+      var compose = document.querySelector('.overview-controls a[href="/compose"]');
+      if (compose) location.href = compose.getAttribute('href');
+      return;
+    }
+    if (e.key === 'j' || e.key === 'J') { e.preventDefault(); select(sel < 0 ? 0 : 1); return; }
+    if (e.key === 'k' || e.key === 'K') { e.preventDefault(); select(-1); return; }
+    if (e.key === 'Enter') { toggleSel(); return; }
+    if (e.key === 'Escape') { toggleSel(false); return; }
+  });
+
+  bindRows();
+  document.documentElement.style.setProperty('--fk', 'var(--' + toneOf(pinned) + ')');
+})();</script>`;
 }
 
 export function applicantsPage(
@@ -1282,11 +1238,6 @@ export function terminologyFor(c: Ctx, a?: ApplicantRow): { case: string; contac
 }
 
 /** PPR P1-2: a profile's stage labels override the shipped ones (ids stable). */
-export function stageLabelFor(c: Ctx, a: ApplicantRow): string {
-  const caseType = c.repo.caseTypeForCase(a.id);
-  const custom = caseType?.stages?.find((s) => s.id === a.lifecycle);
-  return custom?.label ?? LIFECYCLE_LABELS[a.lifecycle];
-}
 
 function evaluationPanel(c: Ctx, a: ApplicantRow): string {
   const requirements = c.repo.effectiveRequirements(a);
