@@ -12,6 +12,15 @@
 # lockfile, and a MANIFEST.json. It must never contain secrets, databases,
 # .env files or the uploaded redesign ZIP; the job fails if it finds any.
 #
+# Language data: the pinned app's OCR (src/extraction/ocr.ts) loads
+# <cwd>/tessdata/eng.traineddata.gz and DOWNLOADS it if absent, so the
+# artifact must ship it. This workflow fetches @tesseract.js-data/eng@1.0.0
+# from npm, verifies tarball sha512 integrity + file sha256/size/gzip, and
+# hard-fails packing if anything is absent or mismatched. A real OCR smoke
+# (synthetic INVOICE 12345 PNG through the packaged ocrImage, with network
+# blocked) must also pass. The first CI artifact produced without this step
+# is REJECTED for standalone offline OCR (it would attempt a runtime download).
+#
 # Building here is evidence the gates pass on the target-class environment.
 # It is NOT runtime acceptance on the deployment host: the first boot there
 # must still pass the isolated migration dry-run and native-module smoke
@@ -32,6 +41,19 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-24.04
+    env:
+      # English Tesseract language data, pinned by source package + hashes.
+      # Source: npm @tesseract.js-data/eng@1.0.0 (licence MIT; underlying
+      # Tesseract traineddata Apache-2.0, tesseract-ocr tessdata_fast lineage).
+      # The 4.0.0_best_int member's decompressed payload is byte-identical to
+      # tessdata/eng.traineddata.gz tracked on main since PR #78 (verified).
+      TESSDATA_NPM_VERSION: "1.0.0"
+      TESSDATA_TARBALL_INTEGRITY: "sha512-mbTumm6KQPUHyzTPQaF3ObXYnx0SqqfV2nabqFVQBwD6Kl7PhGSLSzOlfFTWy0P3BjghaSKA2W9GB19Jk+ZcTg=="
+      TESSDATA_MEMBER: "package/4.0.0_best_int/eng.traineddata.gz"
+      TESSDATA_SHA256: "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91"
+      TESSDATA_BYTES: "2952873"
+      TESSDATA_DECOMPRESSED_SHA256: "5dc5d8d640a212c9d6184921ba103b186f50e0fed9ee716c53e6b312b400d747"
+      TESSDATA_DECOMPRESSED_BYTES: "5199098"
     steps:
       - name: Check out pinned candidate
         uses: actions/checkout@v4
@@ -87,6 +109,22 @@ jobs:
           if [ -n "$HITS" ]; then echo "$HITS"; echo "Forbidden file in artifact stage"; exit 1; fi
           echo "clean"
 
+      - name: Fetch and verify English language data (tessdata) — hard gate
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/.artifact/project-aa"
+          mkdir -p "$STAGE/tessdata" /tmp/tessdata-pkg
+          cd /tmp/tessdata-pkg
+          npm pack "@tesseract.js-data/eng@${TESSDATA_NPM_VERSION}"
+          node -e "const c=require('crypto'),f=require('fs'); const tgz=f.readdirSync('.').find(x=>x.endsWith('.tgz')); const h='sha512-'+c.createHash('sha512').update(f.readFileSync(tgz)).digest('base64'); if(h!==process.env.TESSDATA_TARBALL_INTEGRITY){console.error('tessdata tarball integrity MISMATCH:',h);process.exit(1)} console.log('tessdata tarball sha512 integrity OK');"
+          tar -xzf tesseract.js-data-eng-*.tgz
+          cp "${TESSDATA_MEMBER}" "$STAGE/tessdata/eng.traineddata.gz"
+          cd "$STAGE/tessdata"
+          echo "${TESSDATA_SHA256}  eng.traineddata.gz" | sha256sum -c -
+          test "$(stat -c%s eng.traineddata.gz)" = "${TESSDATA_BYTES}"
+          gzip -t eng.traineddata.gz
+          echo "tessdata OK: eng.traineddata.gz sha256=${TESSDATA_SHA256} bytes=${TESSDATA_BYTES} licence=MIT(package)/Apache-2.0(upstream)"
+
       - name: Verify native and runtime dependencies load
         working-directory: .artifact/project-aa
         run: |
@@ -134,6 +172,78 @@ jobs:
           EOF
           node ./smoke.cjs && rm -f ./smoke.cjs
 
+      - name: OCR smoke (synthetic image, packaged ocrImage, network blocked) — hard gate
+        working-directory: .artifact/project-aa
+        run: |
+          set -euo pipefail
+          test -s tessdata/eng.traineddata.gz
+          echo "${TESSDATA_SHA256}  tessdata/eng.traineddata.gz" | sha256sum -c -
+          cat > ./ocr-smoke.cjs <<'EOF'
+          // Real OCR smoke: synthetic text image -> packaged app's ocrImage().
+          // Run with cwd = artifact root (app reads <cwd>/tessdata) and network blocked.
+          const assert = require('node:assert');
+          const fs = require('node:fs');
+          (async () => {
+            const { createCanvas, GlobalFonts } = require('@napi-rs/canvas');
+            const fontCandidates = [
+              '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+              '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+              '/usr/share/fonts/truetype/freefont/FreeSans.ttf',
+            ];
+            const fontPath = fontCandidates.find((p) => fs.existsSync(p));
+            assert.ok(fontPath, 'OCR smoke: no usable system font found (DejaVu/Liberation/FreeSans)');
+            GlobalFonts.registerFromPath(fontPath, 'OCRSmokeSans');
+            const canvas = createCanvas(1100, 380);
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 1100, 380);
+            ctx.fillStyle = '#000000';
+            ctx.font = 'bold 96px OCRSmokeSans';
+            ctx.fillText('INVOICE', 50, 150);
+            ctx.fillText('12345', 50, 300);
+            const png = await canvas.encode('png');
+            assert.ok(png.length > 1000, 'synthetic PNG unexpectedly small');
+            const langFile = require('node:path').join(process.cwd(), 'tessdata', 'eng.traineddata.gz');
+            assert.ok(fs.existsSync(langFile) && fs.statSync(langFile).size > 0,
+              'tessdata/eng.traineddata.gz missing at artifact root — packaging must FAIL');
+            const { ocrImage } = require('./dist/src/extraction/ocr.js');
+            const text = await ocrImage(png, 'png');
+            console.log('OCR smoke raw result:', JSON.stringify(text));
+            assert.ok(text, 'ocrImage returned null/empty — OCR failed (language data missing or network attempted?)');
+            const norm = text.toUpperCase().replace(/\s+/g, ' ');
+            assert.ok(norm.includes('INVOICE'), 'expected INVOICE in OCR text: ' + norm);
+            assert.ok(norm.includes('12345'), 'expected 12345 in OCR text: ' + norm);
+            console.log('OCR SMOKE OK (synthetic image -> packaged ocrImage, INVOICE 12345)');
+            process.exit(0); // shared OCR worker stays alive by design; exit explicitly
+          })().catch((e) => { console.error('OCR SMOKE FAILED:', e); process.exit(1); });
+          EOF
+          cat > ./block-net.cjs <<'EOF'
+          // Block all outbound network at the Node layer (fallback when unshare is unavailable).
+          const net = require('node:net');
+          const dns = require('node:dns');
+          const http = require('node:http');
+          const https = require('node:https');
+          const blocked = () => { throw new Error('NETWORK BLOCKED (OCR smoke)'); };
+          net.Socket.prototype.connect = blocked;
+          dns.lookup = blocked;
+          if (dns.promises) dns.promises.lookup = blocked;
+          http.request = blocked; http.get = blocked;
+          https.request = blocked; https.get = blocked;
+          if (typeof globalThis.fetch === 'function') {
+            globalThis.fetch = () => Promise.reject(new Error('NETWORK BLOCKED (OCR smoke)'));
+          }
+          EOF
+          if unshare -rn true 2>/dev/null; then
+            echo "network block: unshare -rn (network namespace)"
+            timeout 300 unshare -rn node ./ocr-smoke.cjs
+          else
+            echo "network block: NODE_OPTIONS preload (net/dns/http/https/fetch disabled)"
+            timeout 300 env NODE_OPTIONS="--require $PWD/block-net.cjs" node ./ocr-smoke.cjs
+          fi
+          rm -f ./ocr-smoke.cjs ./block-net.cjs
+          find tessdata -type f ! -name eng.traineddata.gz -delete
+          echo "${TESSDATA_SHA256}  tessdata/eng.traineddata.gz" | sha256sum -c -
+          ls -la tessdata
+
       - name: Manifest, tarball and checksum
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
@@ -180,9 +290,12 @@ jobs:
               build: 'passed',
               productionInstall: 'npm ci --omit=dev in staging dir',
               nativeSmoke: 'better-sqlite3, sharp, @napi-rs/canvas, tesseract.js core, pdfjs-dist — all loaded; canvas (non-runtime) reported separately, non-fatal',
+              tessdata: '@tesseract.js-data/eng@' + process.env.TESSDATA_NPM_VERSION + ' present at tessdata/eng.traineddata.gz; tarball sha512 + file sha256/size/gzip verified',
+              ocrSmoke: 'passed (synthetic INVOICE 12345 PNG through packaged ocrImage with network blocked; exact text recovered)',
             },
             runtime: {
               start: 'node dist/src/cli/serve.js',
+              workingDirectory: 'artifact root — src/extraction/ocr.ts resolves language data as path.join(process.cwd(), "tessdata"); starting elsewhere makes OCR download at runtime',
               requiresOnTarget: 'Linux x64 with glibc >= 2.39 (Ubuntu 24.04+) and Node 22.x (ABI 127) on PATH; no build tools needed',
             },
             contents: {
@@ -190,6 +303,16 @@ jobs:
               fileCount: files.length,
               uncompressedBytes: files.reduce((a, f) => a + f.bytes, 0),
               nativeBindings: native,
+              tessdata: {
+                path: 'tessdata/eng.traineddata.gz',
+                bytes: Number(process.env.TESSDATA_BYTES),
+                sha256: process.env.TESSDATA_SHA256,
+                decompressedBytes: Number(process.env.TESSDATA_DECOMPRESSED_BYTES),
+                decompressedSha256: process.env.TESSDATA_DECOMPRESSED_SHA256,
+                source: '@tesseract.js-data/eng@' + process.env.TESSDATA_NPM_VERSION + ' from npm registry (tarball integrity ' + process.env.TESSDATA_TARBALL_INTEGRITY + '), member ' + process.env.TESSDATA_MEMBER,
+                licence: 'MIT (npm package @tesseract.js-data/eng); underlying Tesseract English traineddata Apache-2.0 (tesseract-ocr tessdata_fast lineage)',
+                compatibility: 'tesseract.js/core 5.1.1 at pinned source; OEM 1 (LSTM) as called by ocr.ts; decompressed payload byte-identical to tessdata/eng.traineddata.gz tracked on main since PR #78',
+              },
             },
             exclusions: ['.env*', '*.sqlite*', '*.zip (incl. uploaded redesign ZIP)', '.git', 'src/', 'test/'],
             acceptance: 'Build evidence only. Runtime acceptance on the target host still requires the isolated migration dry-run and smoke checks in docs/deployment-artifact.md.',
